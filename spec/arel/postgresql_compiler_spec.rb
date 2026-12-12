@@ -38,6 +38,8 @@ RSpec.describe "PostgreSQL Arel compiler and binds" do
       end
 
       typed = ValueRecord::Arel::BindValue.wrap("hello", name: :greeting, type: serializer)
+      expect(ValueRecord::Arel::BindValue.wrap(typed, name: :greeting, type: serializer)).to equal(typed)
+      expect(ValueRecord::Arel::BindValue.wrap(typed, name: :greeting)).to equal(typed)
       expect(typed.value_for_database).to eq("HELLO")
       expect(typed.value).to eq("hello")
       expect(typed.unboundable?).to be(false)
@@ -374,6 +376,25 @@ RSpec.describe "PostgreSQL Arel compiler and binds" do
       custom_compiled = ValueRecord::Arel::Compiler.compile(query, quoter: custom_quoter)
       expect(custom_compiled.sql).to eq("SELECT <users>.<id> FROM <users> WHERE <users>.<email> = $1 AND <users>.<org_id> = $2")
       expect(custom_compiled.binds).to eq(["alice@example.com", 42])
+    end
+
+    it "marks parameterized queries preparable and variable IN arrays, SqlLiteral, and inline literals non-preparable" do
+      users = ValueRecord::Arel::Table.new(:users)
+      bind = ValueRecord::Arel::Nodes::BindParam.new(ValueRecord::Arel::BindValue.wrap("alice@example.com"))
+
+      bound_query = users.from.project(users[ValueRecord::Arel.star]).where(users[:email].eq(bind))
+      nil_query = users.from.project(users[:id]).where(users[:deleted_at].eq(nil))
+      in_query = users.from.project(users[:id]).where(users[:id].in([bind]))
+      not_in_query = users.from.project(users[:id]).where(users[:id].not_in([bind]))
+      inline_literal_query = users.from.project(users[:id]).where(users[:email].eq("alice@example.com"))
+      raw_sql_query = users.from.project(users[:id]).where(ValueRecord::Arel.sql("1 = 1"))
+
+      expect(ValueRecord::Arel::Compiler.compile(bound_query)).to be_preparable
+      expect(ValueRecord::Arel::Compiler.compile(nil_query)).to be_preparable
+      expect(ValueRecord::Arel::Compiler.compile(in_query)).not_to be_preparable
+      expect(ValueRecord::Arel::Compiler.compile(not_in_query)).not_to be_preparable
+      expect(ValueRecord::Arel::Compiler.compile(inline_literal_query)).not_to be_preparable
+      expect(ValueRecord::Arel::Compiler.compile(raw_sql_query)).not_to be_preparable
     end
   end
 

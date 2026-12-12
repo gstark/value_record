@@ -60,12 +60,11 @@ module ReferenceComparison
     # Existence checks compile directly, bypassing the relation executor.
     # Observe the compiler once in this subprocess, before it serializes binds.
     module RecordingCompiler
-      def accept_ast(ast_or_manager)
-        sql, raw_binds = super
+      def compile(ast_or_manager)
         unless RecordingCompiler.suppress_point_template?
-          RecordingCompiler.queries << ValueRecord::Arel::CompiledQuery.new(sql: sql.dup.freeze, binds: raw_binds.dup.freeze)
+          RecordingCompiler.queries << compile_with_bind_values(ast_or_manager)
         end
-        [sql, raw_binds]
+        super
       end
 
       def self.queries

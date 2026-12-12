@@ -159,6 +159,8 @@ module ValueRecord
       private_constant :ARRAY_WITH_EMPTY_STRING
 
       def non_empty_predicates
+        return predicates unless predicates.include?("")
+
         predicates - ARRAY_WITH_EMPTY_STRING
       end
 
@@ -174,6 +176,8 @@ module ValueRecord
       end
 
       def wrap_sql_literals(nodes)
+        return nodes unless nodes.any? { |node| node.is_a?(::String) }
+
         nodes.map do |node|
           case node
           when Arel::Nodes::SqlLiteral

@@ -60,7 +60,8 @@ module ValueRecord
 
           # Bind literal predicates on writes without changing how a shared SELECT tree compiles.
           collector << " WHERE "
-          self.class.new(@quoter, bind_literals: true).accept(Nodes::And.new(wheres), collector)
+          visitor = @bind_literals ? self : (@bound_literal_visitor ||= self.class.new(@quoter, bind_literals: true))
+          visitor.accept(Nodes::And.new(wheres), collector)
         end
 
         def visit_Arel_Nodes_InsertStatement(o, collector)
@@ -124,6 +125,7 @@ module ValueRecord
         def visit_Arel_Nodes_Casted(o, collector)
           return visit_write_value(o.value_for_database, collector) if @bind_literals
 
+          collector.preparable = false
           collector << quote(o.value_for_database).to_s
         end
         alias_method :visit_Arel_Nodes_Quoted, :visit_Arel_Nodes_Casted
@@ -203,7 +205,12 @@ module ValueRecord
 
         def visit_Arel_Nodes_Lateral(o, collector)
           collector << "LATERAL "
-          grouping_parentheses(o.expr, collector)
+          if o.expr.is_a?(Nodes::SelectStatement)
+            collector << "("
+            visit(o.expr, collector) << ")"
+          else
+            visit(o.expr, collector)
+          end
         end
 
         def visit_Arel_Nodes_Offset(o, collector)
@@ -291,85 +298,31 @@ module ValueRecord
         end
 
         def visit_Arel_Nodes_Between(o, collector)
-          collector = visit(o.left, collector)
-          collector << " BETWEEN "
-          visit(o.right, collector)
+          infix_value(o, collector, " BETWEEN ")
         end
 
         def visit_Arel_Nodes_GreaterThanOrEqual(o, collector)
-          case unboundable?(o.right)
-          when 1
-            return collector << "1=0"
-          when -1
-            return collector << "1=1"
-          end
-
-          collector = visit(o.left, collector)
-          collector << " >= "
-          visit(o.right, collector)
+          visit_ordered_comparison(o, collector, " >= ", "1=0", "1=1")
         end
 
         def visit_Arel_Nodes_GreaterThan(o, collector)
-          case unboundable?(o.right)
-          when 1
-            return collector << "1=0"
-          when -1
-            return collector << "1=1"
-          end
-
-          collector = visit(o.left, collector)
-          collector << " > "
-          visit(o.right, collector)
+          visit_ordered_comparison(o, collector, " > ", "1=0", "1=1")
         end
 
         def visit_Arel_Nodes_LessThanOrEqual(o, collector)
-          case unboundable?(o.right)
-          when 1
-            return collector << "1=1"
-          when -1
-            return collector << "1=0"
-          end
-
-          collector = visit(o.left, collector)
-          collector << " <= "
-          visit(o.right, collector)
+          visit_ordered_comparison(o, collector, " <= ", "1=1", "1=0")
         end
 
         def visit_Arel_Nodes_LessThan(o, collector)
-          case unboundable?(o.right)
-          when 1
-            return collector << "1=1"
-          when -1
-            return collector << "1=0"
-          end
-
-          collector = visit(o.left, collector)
-          collector << " < "
-          visit(o.right, collector)
+          visit_ordered_comparison(o, collector, " < ", "1=1", "1=0")
         end
 
         def visit_Arel_Nodes_Matches(o, collector)
-          collector = visit(o.left, collector)
-          collector << " LIKE "
-          collector = visit(o.right, collector)
-          if o.escape
-            collector << " ESCAPE "
-            visit(o.escape, collector)
-          else
-            collector
-          end
+          visit_match(o, collector, " LIKE ")
         end
 
         def visit_Arel_Nodes_DoesNotMatch(o, collector)
-          collector = visit(o.left, collector)
-          collector << " NOT LIKE "
-          collector = visit(o.right, collector)
-          if o.escape
-            collector << " ESCAPE "
-            visit(o.escape, collector)
-          else
-            collector
-          end
+          visit_match(o, collector, " NOT LIKE ")
         end
 
         def visit_Arel_Nodes_JoinSource(o, collector)
@@ -388,47 +341,19 @@ module ValueRecord
         end
 
         def visit_Arel_Nodes_FullOuterJoin(o, collector)
-          collector << "FULL OUTER JOIN "
-          collector = visit(o.left, collector)
-          if o.right
-            collector << " "
-            visit(o.right, collector)
-          else
-            collector
-          end
+          visit_join(o, collector, "FULL OUTER JOIN ")
         end
 
         def visit_Arel_Nodes_OuterJoin(o, collector)
-          collector << "LEFT OUTER JOIN "
-          collector = visit(o.left, collector)
-          if o.right
-            collector << " "
-            visit(o.right, collector)
-          else
-            collector
-          end
+          visit_join(o, collector, "LEFT OUTER JOIN ")
         end
 
         def visit_Arel_Nodes_RightOuterJoin(o, collector)
-          collector << "RIGHT OUTER JOIN "
-          collector = visit(o.left, collector)
-          if o.right
-            collector << " "
-            visit(o.right, collector)
-          else
-            collector
-          end
+          visit_join(o, collector, "RIGHT OUTER JOIN ")
         end
 
         def visit_Arel_Nodes_InnerJoin(o, collector)
-          collector << "INNER JOIN "
-          collector = visit(o.left, collector)
-          if o.right
-            collector << " "
-            visit(o.right, collector)
-          else
-            collector
-          end
+          visit_join(o, collector, "INNER JOIN ")
         end
 
         def visit_Arel_Nodes_On(o, collector)
@@ -456,31 +381,11 @@ module ValueRecord
         end
 
         def visit_Arel_Nodes_In(o, collector)
-          attr = o.left
-          values = o.right
-
-          if values.is_a?(Array)
-            collector.preparable = false
-            values = values.reject { |value| unboundable?(value) }
-            return collector << "1=0" if values.empty?
-          end
-
-          visit(attr, collector) << " IN ("
-          visit(values, collector) << ")"
+          visit_in_predicate(o, collector, " IN (", "1=0")
         end
 
         def visit_Arel_Nodes_NotIn(o, collector)
-          attr = o.left
-          values = o.right
-
-          if values.is_a?(Array)
-            collector.preparable = false
-            values = values.reject { |value| unboundable?(value) }
-            return collector << "1=1" if values.empty?
-          end
-
-          visit(attr, collector) << " NOT IN ("
-          visit(values, collector) << ")"
+          visit_in_predicate(o, collector, " NOT IN (", "1=1")
         end
 
         def visit_Arel_Nodes_And(o, collector)
@@ -501,57 +406,23 @@ module ValueRecord
         end
 
         def visit_Arel_Nodes_Equality(o, collector)
-          right = o.right
-          return collector << "1=0" if unboundable?(right)
-
-          collector = visit(o.left, collector)
-
-          if right.nil?
-            collector << " IS NULL"
-          else
-            collector << " = "
-            visit(right, collector)
-          end
+          visit_equality(o, collector, " = ", " IS NULL", "1=0")
         end
 
         def visit_Arel_Nodes_IsNotDistinctFrom(o, collector)
-          if o.right.nil?
-            collector = visit(o.left, collector)
-            collector << " IS NULL"
-          else
-            collector = is_distinct_from(o, collector)
-            collector << " = 0"
-          end
+          visit_distinct_from(o, collector, " IS NULL", " = 0")
         end
 
         def visit_Arel_Nodes_IsDistinctFrom(o, collector)
-          if o.right.nil?
-            collector = visit(o.left, collector)
-            collector << " IS NOT NULL"
-          else
-            collector = is_distinct_from(o, collector)
-            collector << " = 1"
-          end
+          visit_distinct_from(o, collector, " IS NOT NULL", " = 1")
         end
 
         def visit_Arel_Nodes_NotEqual(o, collector)
-          right = o.right
-          return collector << "1=1" if unboundable?(right)
-
-          collector = visit(o.left, collector)
-
-          if right.nil?
-            collector << " IS NOT NULL"
-          else
-            collector << " != "
-            visit(right, collector)
-          end
+          visit_equality(o, collector, " != ", " IS NOT NULL", "1=1")
         end
 
         def visit_Arel_Nodes_As(o, collector)
-          collector = visit(o.left, collector)
-          collector << " AS "
-          visit(o.right, collector)
+          infix_value(o, collector, " AS ")
         end
 
         def visit_Arel_Attributes_Attribute(o, collector)
@@ -655,7 +526,15 @@ module ValueRecord
         end
 
         def unboundable?(value)
-          value.respond_to?(:unboundable?) && value.unboundable?
+          case value
+          when Nodes::BindParam
+            inner = value.value
+            inner.is_a?(BindValue) ? inner.unboundable? : (inner.respond_to?(:unboundable?) && inner.unboundable?)
+          when Nodes::Casted, Nodes::Quoted, Integer, String, Symbol, nil, true, false
+            false
+          else
+            value.respond_to?(:unboundable?) && value.unboundable?
+          end
         end
 
         def infix_value(o, collector, value)
@@ -664,19 +543,80 @@ module ValueRecord
           visit(o.right, collector)
         end
 
-        def grouping_parentheses(o, collector, always_wrap_selects = true)
-          if o.is_a?(Nodes::SelectStatement) && (always_wrap_selects || require_parentheses?(o))
-            collector << "("
-            visit(o, collector)
-            collector << ")"
-            collector
+        def visit_ordered_comparison(o, collector, operator, positive_sql, negative_sql)
+          case unboundable?(o.right)
+          when 1 then return collector << positive_sql
+          when -1 then return collector << negative_sql
+          end
+
+          infix_value(o, collector, operator)
+        end
+
+        def visit_match(o, collector, operator)
+          collector = infix_value(o, collector, operator)
+          if o.escape
+            collector << " ESCAPE "
+            visit(o.escape, collector)
           else
-            visit(o, collector)
+            collector
           end
         end
 
-        def require_parentheses?(o)
-          !o.orders.empty? || o.limit || o.offset
+        def visit_join(o, collector, keyword)
+          collector << keyword
+          collector = visit(o.left, collector)
+          if o.right
+            collector << " "
+            visit(o.right, collector)
+          else
+            collector
+          end
+        end
+
+        def visit_in_predicate(o, collector, operator, empty_sql)
+          values = o.right
+
+          if values.is_a?(Array)
+            collector.preparable = false
+            if values.any? { |value| unboundable?(value) }
+              values = values.reject { |value| unboundable?(value) }
+            end
+            return collector << empty_sql if values.empty?
+
+            visit(o.left, collector) << operator
+            if values.all? { |value| value.instance_of?(Nodes::BindParam) }
+              values.each_with_index do |param, index|
+                collector << ", " unless index == 0
+                collector.add_bind(param.value, &bind_block)
+              end
+              return collector << ")"
+            end
+            return visit(values, collector) << ")"
+          end
+
+          visit(o.left, collector) << operator
+          visit(values, collector) << ")"
+        end
+
+        def visit_equality(o, collector, operator, null_sql, unboundable_sql)
+          right = o.right
+          return collector << unboundable_sql if unboundable?(right)
+
+          collector = visit(o.left, collector)
+          if right.nil?
+            collector << null_sql
+          else
+            collector << operator
+            visit(right, collector)
+          end
+        end
+
+        def visit_distinct_from(o, collector, null_sql, result_sql)
+          if o.right.nil?
+            visit(o.left, collector) << null_sql
+          else
+            is_distinct_from(o, collector) << result_sql
+          end
         end
 
         def aggregate(name, o, collector)

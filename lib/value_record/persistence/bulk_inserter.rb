@@ -26,7 +26,7 @@ module ValueRecord
 
         values = normalize_rows(rows)
         @target = InsertTarget.new(@model)
-        @quoter = Arel::Quoter.new
+        @quoter = Arel::Quoter.default
         @skip_duplicates = skip_duplicates
         @returning = returning_columns(returning)
         serialize_rows!(values)

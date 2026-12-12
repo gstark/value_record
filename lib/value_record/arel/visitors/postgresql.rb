@@ -14,25 +14,11 @@ module ValueRecord
         private
 
         def visit_Arel_Nodes_Matches(o, collector)
-          op = o.case_sensitive ? " LIKE " : " ILIKE "
-          collector = infix_value(o, collector, op)
-          if o.escape
-            collector << " ESCAPE "
-            visit(o.escape, collector)
-          else
-            collector
-          end
+          visit_match(o, collector, o.case_sensitive ? " LIKE " : " ILIKE ")
         end
 
         def visit_Arel_Nodes_DoesNotMatch(o, collector)
-          op = o.case_sensitive ? " NOT LIKE " : " NOT ILIKE "
-          collector = infix_value(o, collector, op)
-          if o.escape
-            collector << " ESCAPE "
-            visit(o.escape, collector)
-          else
-            collector
-          end
+          visit_match(o, collector, o.case_sensitive ? " NOT LIKE " : " NOT ILIKE ")
         end
 
         def visit_Arel_Nodes_DistinctOn(o, collector)
@@ -48,23 +34,16 @@ module ValueRecord
         end
 
         def visit_Arel_Nodes_IsNotDistinctFrom(o, collector)
-          collector = visit(o.left, collector)
-          collector << " IS NOT DISTINCT FROM "
-          if o.right.equal?(nil)
-            collector << "NULL"
-          else
-            visit(o.right, collector)
-          end
+          visit_pg_distinct_from(o, collector, " IS NOT DISTINCT FROM ")
         end
 
         def visit_Arel_Nodes_IsDistinctFrom(o, collector)
-          collector = visit(o.left, collector)
-          collector << " IS DISTINCT FROM "
-          if o.right.equal?(nil)
-            collector << "NULL"
-          else
-            visit(o.right, collector)
-          end
+          visit_pg_distinct_from(o, collector, " IS DISTINCT FROM ")
+        end
+
+        def visit_pg_distinct_from(o, collector, operator)
+          collector = visit(o.left, collector) << operator
+          o.right.equal?(nil) ? (collector << "NULL") : visit(o.right, collector)
         end
 
         BIND_BLOCK = proc { |i| "$#{i}" }

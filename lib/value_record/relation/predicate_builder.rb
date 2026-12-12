@@ -11,6 +11,7 @@ require "value_record/relation/predicate_builder/basic_object_handler"
 require "value_record/relation/predicate_builder/range_handler"
 require "value_record/relation/predicate_builder/relation_handler"
 require "value_record/types"
+require "value_record/value_freezer"
 
 module ValueRecord
   class UnknownColumnError < ArgumentError
@@ -22,13 +23,19 @@ module ValueRecord
         @table = table
         columns = {}
         attributes = {}
+        nil_equalities = {}
         table_metadata.columns.each do |column|
           columns[column.name] = column
           columns[column.name.name] = column
-          attributes[column.name] = table[column.name].freeze
+          attr = table[column.name].freeze
+          attributes[column.name] = attr
+          nil_eq = Arel::Nodes::Equality.new(attr, Arel::Nodes::Casted.new(nil, attr).freeze).freeze
+          nil_equalities[column.name] = nil_eq
+          nil_equalities[column.name.name] = nil_eq
         end
         @columns = columns.freeze
         @attributes = attributes.freeze
+        @nil_equalities = nil_equalities.freeze
         @type_registry = type_registry
         @codecs = {}
         if type_registry.respond_to?(:resolve_or_nil)
@@ -79,11 +86,23 @@ module ValueRecord
         @codecs.fetch(column.name) { @type_registry.for_column(column) }
       end
 
+      def nil_equality_for(attribute)
+        cached = @nil_equalities[attribute.name]
+        return cached if cached && cached.left.equal?(attribute)
+
+        Arel::Nodes::Equality.new(attribute, Arel::Nodes::Casted.new(nil, attribute).freeze).freeze
+      end
+
       def build_bind_attribute(column_name, value)
         column = column_for(column_name)
         codec = @codecs.fetch(column.name) { @type_registry.for_column(column) }
-        cast = codec.cast(value, field: column.name)
-        bind = Arel::BindValue.new(name: column.name, value: cast, type: codec)
+        build_bind_attribute_with_codec(column.name, value, codec)
+      end
+
+      def build_bind_attribute_with_codec(column_name, value, codec)
+        cast = codec.cast(value, field: column_name)
+        frozen_cast = ValueFreezer.freeze_copy(cast)
+        bind = Arel::BindValue.new(name: column_name, value: frozen_cast, type: codec)
         Arel::Nodes::BindParam.new(bind).freeze
       end
 

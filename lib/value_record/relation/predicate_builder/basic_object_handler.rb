@@ -14,10 +14,10 @@ module ValueRecord
         end
 
         def call(attribute, value)
-          return attribute.eq(nil).freeze if value.nil?
+          return @predicate_builder.nil_equality_for(attribute) if value.nil?
 
           bind = @predicate_builder.build_bind_attribute(attribute.name, value)
-          attribute.eq(bind).freeze
+          Arel::Nodes::Equality.new(attribute, bind).freeze
         end
       end
     end

@@ -482,6 +482,46 @@ RSpec.describe ValueRecord::Relation do
       expect(predicates.first.right).to be_frozen
       expect(predicates.first.right.value).to eq("secret").and be_frozen
     end
+
+    it "deep-freezes Casted values, Matches escape strings, and SelectStatement subqueries" do
+      user_class = Class.new(ValueRecord::Record) do
+        def self.table_name
+          "users"
+        end
+      end
+
+      table = ValueRecord::Arel::Table.new(:users)
+
+      mutable_email = +"alice@example.com"
+      casted_relation = described_class.new(user_class).where(table[:email].eq(mutable_email))
+      mutable_email.replace("mallory@example.com")
+      expect(casted_relation.to_sql).to include("'alice@example.com'")
+      expect(casted_relation.to_sql).not_to include("mallory")
+
+      mutable_escape = +"\\"
+      mutable_pattern = +"a%"
+      matches_relation = described_class.new(user_class).where(table[:email].matches(mutable_pattern, mutable_escape, true))
+      mutable_escape.replace("!")
+      mutable_pattern.replace("z%")
+      expect(matches_relation.to_sql).to include("LIKE 'a%' ESCAPE '\\'")
+      expect(matches_relation.where_clause.predicates.first.escape).to be_frozen
+      expect(matches_relation.where_clause.predicates.first.escape.value).to be_frozen
+
+      subquery_table = ValueRecord::Arel::Table.new(+"posts")
+      subquery_manager = subquery_table.from.project(subquery_table[:user_id]).where(subquery_table[:status].eq(+"published"))
+      frozen_subquery = subquery_manager.ast.freeze
+      subquery_relation = described_class.new(user_class).where(table[:id].in(frozen_subquery))
+      subquery_manager.where(subquery_table[:id].gt(999))
+      subquery_table.name.replace("hacked")
+
+      expect(subquery_relation.to_sql).to eq(
+        'SELECT "users".* FROM "users" WHERE "users"."id" IN (SELECT "posts"."user_id" FROM "posts" WHERE "posts"."status" = \'published\')'
+      )
+      frozen_in_subquery = subquery_relation.where_clause.predicates.first.right
+      expect(frozen_in_subquery).to be_frozen
+      expect(frozen_in_subquery.cores).to be_frozen
+      expect(frozen_in_subquery.cores.first.wheres).to be_frozen
+    end
   end
 
   describe ValueRecord::Querying do

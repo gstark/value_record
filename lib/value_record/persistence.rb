@@ -105,7 +105,7 @@ module ValueRecord
       def execute_write_and_map(compiled, category:, mode:, persisted: true)
         row_mapper = mapper(mode)
         if adapter.respond_to?(:execute_raw)
-          adapter.execute_raw(compiled.sql, compiled.binds, category:, preparable: true) do |pg_result|
+          adapter.execute_raw(compiled.sql, compiled.binds, category:, preparable: compiled.preparable?) do |pg_result|
             row_mapper.map_pg_result(pg_result, persisted:)
           end
         else
@@ -135,7 +135,7 @@ module ValueRecord
       def bind(name, value, assignment: true)
         codec = assignment ? insert_codec!(name) : registry.for_column(column!(name))
         coerced = cast_value(codec, value, name)
-        Arel::BindValue.new(name: name.to_s, value: coerced, type: codec)
+        Arel::BindValue.new(name: name.is_a?(Symbol) ? name.name : name.to_s, value: coerced, type: codec)
       end
 
       private
@@ -188,7 +188,7 @@ module ValueRecord
         compiled = Arel::WriteCompiler.compile_insert(
           table: target.table_name,
           values: bound_values,
-          returning: [Arel.sql("*")]
+          returning: :*
         )
         rows = target.execute_write_and_map(compiled, category: :insert, mode: :record)
 

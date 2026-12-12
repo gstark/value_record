@@ -9,26 +9,33 @@ module ValueRecord
   class Relation
     class PredicateBuilder
       class ArrayHandler
+        EMPTY_ARRAY = [].freeze
+        private_constant :EMPTY_ARRAY
+
         def initialize(predicate_builder)
           @predicate_builder = predicate_builder
         end
 
         def call(attribute, value)
           codec = @predicate_builder.column_codec(attribute.name)
+          field_name = attribute.name.to_sym
           if codec.is_a?(Types::ArrayCodec)
-            return attribute.eq(@predicate_builder.build_bind_attribute(attribute.name, value))
+            bind = @predicate_builder.build_bind_attribute_with_codec(field_name, value, codec)
+            return Arel::Nodes::Equality.new(attribute, bind).freeze
           end
-          return attribute.in([]) if value.empty?
+          return Arel::Nodes::In.new(attribute, EMPTY_ARRAY).freeze if value.empty?
           if value.any?(Array)
-            raise Types::CastError.new(type_name: codec.type_name, field: attribute.name.to_sym)
+            raise Types::CastError.new(type_name: codec.type_name, field: field_name)
           end
 
           values = value.compact
-          return attribute.eq(nil) if values.empty?
+          return @predicate_builder.nil_equality_for(attribute) if values.empty?
 
-          binds = values.map { |item| @predicate_builder.build_bind_attribute(attribute.name, item) }
-          predicate = (binds.length == 1) ? attribute.eq(binds.first) : attribute.in(binds)
-          (values.length == value.length) ? predicate : predicate.or(attribute.eq(nil))
+          binds = values.map do |item|
+            @predicate_builder.build_bind_attribute_with_codec(field_name, item, codec)
+          end.freeze
+          predicate = (binds.length == 1) ? Arel::Nodes::Equality.new(attribute, binds.first).freeze : Arel::Nodes::In.new(attribute, binds).freeze
+          (values.length == value.length) ? predicate : predicate.or(@predicate_builder.nil_equality_for(attribute))
         end
       end
     end

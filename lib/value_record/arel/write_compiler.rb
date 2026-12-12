@@ -11,37 +11,65 @@ require "value_record/arel/update_manager"
 module ValueRecord
   module Arel
     class WriteCompiler
-      def self.compile_insert(quoter: Quoter.new, **options)
+      PLACEHOLDERS = Array.new(1024) { |i| "$#{i + 1}".freeze }.freeze
+      EMPTY_BINDS = [].freeze
+      EMPTY_TYPES = {}.freeze
+      private_constant :PLACEHOLDERS, :EMPTY_BINDS, :EMPTY_TYPES
+
+      def self.default
+        @default ||= new(quoter: Quoter.default)
+      end
+
+      def self.compile_insert(quoter: Quoter.default, **options)
+        return default.compile_insert(**options) if quoter.equal?(Quoter.default)
+
         new(quoter: quoter).compile_insert(**options)
       end
 
-      def self.compile_update(quoter: Quoter.new, **options)
+      def self.compile_update(quoter: Quoter.default, **options)
+        return default.compile_update(**options) if quoter.equal?(Quoter.default)
+
         new(quoter: quoter).compile_update(**options)
       end
 
-      def self.compile_delete(quoter: Quoter.new, **options)
+      def self.compile_delete(quoter: Quoter.default, **options)
+        return default.compile_delete(**options) if quoter.equal?(Quoter.default)
+
         new(quoter: quoter).compile_delete(**options)
       end
 
-      def initialize(quoter: Quoter.new)
-        @compiler = Compiler.new(quoter: quoter)
+      def initialize(quoter: Quoter.default)
+        @quoter = quoter
+        @compiler = quoter.equal?(Quoter.default) ? Compiler.default : Compiler.new(quoter: quoter)
       end
 
-      def compile_insert(table:, values: {}, returning: nil, types: {})
+      def compile_insert(table:, values: EMPTY_TYPES, returning: nil, types: EMPTY_TYPES)
+        if simple_table?(table)
+          return compile_direct_insert(table, values, returning, types)
+        end
+
         table = normalize_table(table)
         manager = InsertManager.new(table).insert(bound_fields(table, values, types))
         @compiler.compile(manager.returning(*returning))
       end
 
-      def compile_update(table:, assignments:, where: nil, returning: nil, types: {})
+      def compile_update(table:, assignments:, where: nil, returning: nil, types: EMPTY_TYPES)
         Nodes::UpdateStatement.validate_assignments!(assignments)
+        if simple_table?(table) && (where.nil? || where.is_a?(Hash))
+          return compile_direct_update(table, assignments, where, returning, types)
+        end
+
         table = normalize_table(table)
         manager = UpdateManager.new(table).set(bound_fields(table, assignments, types))
         manager.wheres = predicates(table, where, types)
         @compiler.compile(manager.returning(*returning))
       end
 
-      def compile_delete(table:, where: nil, returning: nil, types: {})
+      def compile_delete(table:, where: nil, returning: nil, types: EMPTY_TYPES)
+        if simple_table?(table) && (where.nil? || where.is_a?(Hash))
+          return compile_direct_delete(table, where, returning, types)
+        end
+
         table = normalize_table(table)
         manager = DeleteManager.new(table)
         manager.wheres = predicates(table, where, types)
@@ -49,6 +77,159 @@ module ValueRecord
       end
 
       private
+
+      def simple_table?(table)
+        !(table.is_a?(Table) && (table.name.is_a?(Nodes::Node) || table.table_alias))
+      end
+
+      def compile_direct_insert(table, values, returning, types)
+        quoted_table = quote_table(table)
+        if values.empty?
+          sql = +"INSERT INTO " << quoted_table << " DEFAULT VALUES"
+          append_returning(sql, returning)
+          return CompiledQuery.new(sql: sql.freeze, binds: EMPTY_BINDS)
+        end
+
+        sql = +"INSERT INTO " << quoted_table << " ("
+        binds = []
+        values.each do |column, value|
+          name = column.is_a?(Symbol) ? column.name : column.to_s
+          sql << ", " unless binds.empty?
+          sql << @quoter.quote_column_name(name)
+          binds << serialize_write_value(value, name, types)
+        end
+        sql << ") VALUES ("
+        binds.length.times do |index|
+          sql << ", " unless index == 0
+          sql << placeholder(index)
+        end
+        sql << ")"
+        append_returning(sql, returning)
+        CompiledQuery.new(sql: sql.freeze, binds: binds.freeze)
+      end
+
+      def compile_direct_update(table, assignments, where, returning, types)
+        quoted_table = quote_table(table)
+        sql = +"UPDATE " << quoted_table << " SET "
+        binds = []
+        assignments.each do |column, value|
+          name = column.is_a?(Symbol) ? column.name : column.to_s
+          sql << ", " unless binds.empty?
+          sql << @quoter.quote_column_name(name) << " = " << placeholder(binds.length)
+          binds << serialize_write_value(value, name, types)
+        end
+        append_hash_where(sql, quoted_table, where, types, binds) if where && !where.empty?
+        append_returning(sql, returning)
+        CompiledQuery.new(sql: sql.freeze, binds: binds.freeze)
+      end
+
+      def compile_direct_delete(table, where, returning, types)
+        quoted_table = quote_table(table)
+        sql = +"DELETE FROM " << quoted_table
+        binds = nil
+        if where && !where.empty?
+          binds = []
+          append_hash_where(sql, quoted_table, where, types, binds)
+        end
+        append_returning(sql, returning)
+        CompiledQuery.new(sql: sql.freeze, binds: (binds && !binds.empty?) ? binds.freeze : EMPTY_BINDS)
+      end
+
+      def quote_table(table)
+        name = if table.is_a?(Table)
+          table.name
+        elsif table.is_a?(Symbol)
+          table.name
+        else
+          table.to_s
+        end
+        @quoter.quote_table_name(name)
+      end
+
+      def placeholder(index)
+        PLACEHOLDERS[index] || "$#{index + 1}"
+      end
+
+      def serialize_write_value(value, name, types)
+        type = types.empty? ? nil : types[name.to_sym]
+        if value.is_a?(BindValue)
+          if type.nil? || type.equal?(value.type)
+            value.value_for_database
+          elsif type.respond_to?(:serialize)
+            type.serialize(value.value)
+          else
+            value.value
+          end
+        elsif type.respond_to?(:serialize)
+          type.serialize(value)
+        else
+          value
+        end
+      end
+
+      def write_where_unboundable?(value, name, types)
+        type = types.empty? ? nil : types[name.to_sym]
+        if type
+          raw = value.is_a?(BindValue) ? value.value : value
+          return type.respond_to?(:unboundable?) && type.unboundable?(raw)
+        end
+
+        value.is_a?(BindValue) ? value.unboundable? : false
+      end
+
+      def append_hash_where(sql, quoted_table, where, types, binds)
+        sql << " WHERE "
+        first = true
+        where.each do |column, value|
+          sql << " AND " unless first
+          first = false
+          name = column.is_a?(Symbol) ? column.name : column.to_s
+          if write_where_unboundable?(value, name, types)
+            sql << "1=0"
+          elsif value.nil? || (value.is_a?(BindValue) && value.nil?)
+            sql << quoted_table << "." << @quoter.quote_column_name(name) << " IS NULL"
+          else
+            sql << quoted_table << "." << @quoter.quote_column_name(name) << " = " << placeholder(binds.length)
+            binds << serialize_write_value(value, name, types)
+          end
+        end
+      end
+
+      def append_returning(sql, returning)
+        return if returning.nil?
+
+        if returning == :* || returning == "*"
+          sql << " RETURNING *"
+          return
+        end
+
+        if returning.is_a?(Array)
+          return if returning.empty?
+
+          if returning.size == 1 && star_column?(returning[0])
+            sql << " RETURNING *"
+            return
+          end
+
+          sql << " RETURNING "
+          returning.each_with_index do |column, index|
+            sql << ", " unless index == 0
+            sql << quote_returning_column(column)
+          end
+        else
+          sql << " RETURNING " << quote_returning_column(returning)
+        end
+      end
+
+      def star_column?(column)
+        column == :* || column == "*" || (column.is_a?(Nodes::SqlLiteral) && column == "*")
+      end
+
+      def quote_returning_column(column)
+        name = column.is_a?(Attributes::Attribute) ? column.name : column
+        str = name.is_a?(Symbol) ? name.name : name.to_s
+        (str == "*") ? "*" : @quoter.quote_column_name(str)
+      end
 
       def normalize_table(table)
         table.is_a?(Table) ? table : Table.new(table.to_s)
@@ -67,7 +248,7 @@ module ValueRecord
 
       def bound_fields(table, fields, types)
         fields.map do |column, value|
-          name = column.to_s
+          name = column.is_a?(Symbol) ? column.name : column.to_s
           bind = BindValue.wrap(value, name: name, type: types[name.to_sym])
           [table[name], Nodes::BindParam.new(bind)]
         end

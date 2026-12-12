@@ -112,7 +112,7 @@ module ValueRecord
 
         values = normalize_rows(rows)
         @target = InsertTarget.new(@model)
-        @quoter = Arel::Quoter.new
+        @quoter = Arel::Quoter.default
         @conflict_target = resolve_conflict_target(unique_spec)
         codecs = @columns.to_h { |name| [name, @target.insert_codec!(name)] }
         @update_columns = resolve_update_columns(explicit_updates)

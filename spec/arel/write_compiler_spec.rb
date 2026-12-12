@@ -206,4 +206,33 @@ RSpec.describe ValueRecord::Arel::WriteCompiler do
       expect { ValueRecord::Arel::Compiler.compile(manager) }.to raise_error(ArgumentError, /LIMIT/)
     end
   end
+
+  it "handles unboundable values, nil BindValues, and SqlLiteral values in direct hash where clauses" do
+    bounded = Object.new
+    def bounded.unboundable?(value) = (value == :out_of_range) ? 1 : false
+
+    nil_bind = ValueRecord::Arel::BindValue.wrap(nil, name: :deleted_at)
+    sql_val = ValueRecord::Arel.sql("now()")
+
+    update = described_class.compile_update(
+      table: :users,
+      assignments: {email: nil_bind, note: sql_val},
+      where: {id: :out_of_range, deleted_at: nil_bind, note: sql_val},
+      types: {id: bounded},
+      returning: :*
+    )
+    expect(update.sql).to eq(
+      'UPDATE "users" SET "email" = $1, "note" = $2 ' \
+      'WHERE 1=0 AND "users"."deleted_at" IS NULL AND "users"."note" = $3 RETURNING *'
+    )
+    expect(update.binds).to eq([nil, sql_val, sql_val])
+
+    unboundable_bind = ValueRecord::Arel::BindValue.wrap(:out_of_range, name: :id, type: bounded)
+    delete = described_class.compile_delete(
+      table: :users,
+      where: {id: unboundable_bind}
+    )
+    expect(delete.sql).to eq('DELETE FROM "users" WHERE 1=0')
+    expect(delete.binds).to eq([])
+  end
 end

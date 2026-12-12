@@ -1,8 +1,6 @@
 # frozen_string_literal: true
 
-require "value_record/arel/collectors/bind"
-require "value_record/arel/collectors/composite"
-require "value_record/arel/collectors/sql_string"
+require "value_record/arel/bind_value"
 require "value_record/arel/quoter"
 require "value_record/arel/tree_manager"
 require "value_record/arel/visitors/postgresql"
@@ -10,11 +8,15 @@ require "value_record/arel/visitors/postgresql"
 module ValueRecord
   module Arel
     # Immutable compiled PostgreSQL statement with ordered positional bind values.
-    CompiledQuery = Data.define(:sql, :binds) do
-      def initialize(sql:, binds:)
+    CompiledQuery = Data.define(:sql, :binds, :preparable) do
+      def initialize(sql:, binds:, preparable: true)
         frozen_sql = sql.frozen? ? sql : sql.dup.freeze
         frozen_binds = binds.frozen? ? binds : binds.dup.freeze
-        super(sql: frozen_sql, binds: frozen_binds)
+        super(sql: frozen_sql, binds: frozen_binds, preparable: !!preparable)
+      end
+
+      def preparable?
+        preparable
       end
 
       def inspect
@@ -25,43 +27,98 @@ module ValueRecord
 
     # Compiles ValueRecord::Arel ASTs and TreeManagers into PostgreSQL SQL and ordered binds.
     class Compiler
-      def self.compile(ast_or_manager, quoter: Quoter.new)
+      class PostgreSQLCollector
+        PLACEHOLDERS = Array.new(1024) { |i| "$#{i + 1}".freeze }.freeze
+        EMPTY_BINDS = [].freeze
+        private_constant :PLACEHOLDERS, :EMPTY_BINDS
+
+        attr_accessor :retryable, :preparable
+        attr_reader :binds
+
+        def initialize(unwrap:)
+          @sql = +""
+          @binds = nil
+          @unwrap = unwrap
+          @retryable = true
+          @preparable = true
+        end
+
+        def <<(str)
+          @sql << str
+          self
+        end
+
+        def add_bind(bind)
+          binds = (@binds ||= [])
+          index = binds.length
+          binds << unwrap_bind(bind)
+          @sql << (PLACEHOLDERS[index] || "$#{index + 1}")
+          self
+        end
+
+        def add_binds(binds, _proc_for_binds = nil)
+          last = binds.length - 1
+          binds.each_with_index do |bind, i|
+            add_bind(bind)
+            @sql << ", " unless i == last
+          end
+          self
+        end
+
+        def to_compiled_query
+          CompiledQuery.new(
+            sql: @sql.freeze,
+            binds: @binds ? @binds.freeze : EMPTY_BINDS,
+            preparable: @preparable != false
+          )
+        end
+
+        private
+
+        def unwrap_bind(bind)
+          return bind unless @unwrap
+          return bind.value_for_database if bind.is_a?(BindValue) || bind.respond_to?(:value_for_database)
+
+          bind
+        end
+      end
+      private_constant :PostgreSQLCollector
+
+      def self.default
+        @default ||= new(quoter: Quoter.default)
+      end
+
+      def self.compile(ast_or_manager, quoter: Quoter.default)
+        return default.compile(ast_or_manager) if quoter.equal?(Quoter.default)
+
         new(quoter: quoter).compile(ast_or_manager)
       end
 
-      def self.compile_with_bind_values(ast_or_manager, quoter: Quoter.new)
+      def self.compile_with_bind_values(ast_or_manager, quoter: Quoter.default)
+        return default.compile_with_bind_values(ast_or_manager) if quoter.equal?(Quoter.default)
+
         new(quoter: quoter).compile_with_bind_values(ast_or_manager)
       end
 
-      def initialize(quoter: Quoter.new)
+      def initialize(quoter: Quoter.default)
         @visitor = Visitors::PostgreSQL.new(quoter)
       end
 
       def compile(ast_or_manager)
-        sql, raw_binds = accept_ast(ast_or_manager)
-        unwrapped_binds = raw_binds.map { |bind| unwrap_bind(bind) }.freeze
-        CompiledQuery.new(sql: sql.freeze, binds: unwrapped_binds)
+        accept_ast(ast_or_manager, unwrap: true)
       end
 
       def compile_with_bind_values(ast_or_manager)
-        sql, raw_binds = accept_ast(ast_or_manager)
-        CompiledQuery.new(sql: sql.freeze, binds: raw_binds.freeze)
+        accept_ast(ast_or_manager, unwrap: false)
       end
 
       private
 
-      def accept_ast(ast_or_manager)
+      def accept_ast(ast_or_manager, unwrap:)
         node = ast_or_manager.is_a?(TreeManager) ? ast_or_manager.ast : ast_or_manager
-        collector = Collectors::Composite.new(Collectors::SQLString.new, Collectors::Bind.new)
-        @visitor.accept(node, collector).value
-      end
-
-      def unwrap_bind(bind)
-        if bind.respond_to?(:value_for_database)
-          bind.value_for_database
-        else
-          bind
-        end
+        collector = PostgreSQLCollector.new(unwrap: unwrap)
+        @visitor.accept(node, collector)
+        collector.to_compiled_query
       end
     end
   end

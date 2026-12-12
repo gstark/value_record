@@ -15,6 +15,7 @@ module ValueRecord
       EMPTY_BINDS = [].freeze
       EMPTY_RESULT = [].freeze
       EMPTY_SQL = ""
+      STAR = Arel.star.freeze
       NULL_PREDICATE = Arel::Nodes::In.new(Arel::Nodes::SqlLiteral.new("1").freeze, [].freeze).freeze
       class PointTemplateCache
         def initialize
@@ -38,7 +39,7 @@ module ValueRecord
           sql = @find_sql
           unless sql
             bind = Arel::Nodes::BindParam.new(Arel::BindValue.wrap(1, name: @pk))
-            sql = compiler.compile(table.from.project(table[Arel.star]).where(table[@pk].eq(bind)).take(1)).sql
+            sql = compiler.compile(table.from.project(table[STAR]).where(table[@pk].eq(bind)).take(1)).sql
             @find_sql = sql
           end
           [@pk, @pk_codec, sql, @mapper]
@@ -50,7 +51,7 @@ module ValueRecord
 
           sql = @first_sql
           unless sql
-            sql = compiler.compile(table.from.project(table[Arel.star]).order(table[@pk].asc).take(1)).sql
+            sql = compiler.compile(table.from.project(table[STAR]).order(table[@pk].asc).take(1)).sql
             @first_sql = sql
           end
           [sql, @mapper]
@@ -60,7 +61,7 @@ module ValueRecord
           ensure_context(model, table, metadata, registry)
           sql = @take_sql
           unless sql
-            sql = compiler.compile(table.from.project(table[Arel.star]).take(1)).sql
+            sql = compiler.compile(table.from.project(table[STAR]).take(1)).sql
             @take_sql = sql
           end
           [sql, @mapper]
@@ -95,7 +96,7 @@ module ValueRecord
           end
         end
       end
-      private_constant :EMPTY_BINDS, :EMPTY_RESULT, :EMPTY_SQL, :NULL_PREDICATE, :PointTemplateCache
+      private_constant :EMPTY_BINDS, :EMPTY_RESULT, :EMPTY_SQL, :NULL_PREDICATE, :PointTemplateCache, :STAR
 
       attr_reader :model, :adapter, :schema_cache, :type_registry, :primary_key
 
@@ -106,7 +107,7 @@ module ValueRecord
 
         table = relation.table
         manager = Arel::SelectManager.new(table)
-        projections = relation.select_values.empty? ? [table[Arel.star]] : relation.select_values
+        projections = relation.select_values.empty? ? [table[STAR]] : relation.select_values
         manager.project(*projections)
         Associations::JoinBuilder.apply(manager, table, relation.joins_values)
         manager.distinct(true) if relation.distinct_value == true
@@ -123,11 +124,11 @@ module ValueRecord
         manager
       end
 
-      def self.compile(relation, quoter: Arel::Quoter.new)
+      def self.compile(relation, quoter: Arel::Quoter.default)
         Arel::Compiler.compile(build_select_manager(relation), quoter: quoter)
       end
 
-      def self.to_sql(relation, quoter: Arel::Quoter.new)
+      def self.to_sql(relation, quoter: Arel::Quoter.default)
         unless relation.is_a?(Relation)
           raise ArgumentError, "relation must be a ValueRecord::Relation"
         end
@@ -136,7 +137,7 @@ module ValueRecord
         compile(relation, quoter: quoter).sql
       end
 
-      def initialize(model:, adapter:, schema_cache: nil, type_registry: Types.default_registry, primary_key: nil, quoter: Arel::Quoter.new)
+      def initialize(model:, adapter:, schema_cache: nil, type_registry: Types.default_registry, primary_key: nil, quoter: Arel::Quoter.default)
         unless adapter.respond_to?(:execute)
           raise ArgumentError, "adapter must respond to #execute"
         end
@@ -154,7 +155,7 @@ module ValueRecord
         @schema_cache = resolved_cache
         @type_registry = type_registry
         @primary_key = primary_key
-        @compiler = Arel::Compiler.new(quoter: quoter)
+        @compiler = quoter.equal?(Arel::Quoter.default) ? Arel::Compiler.default : Arel::Compiler.new(quoter: quoter)
         @point_templates = PointTemplateCache.new
         freeze
       end
@@ -196,7 +197,7 @@ module ValueRecord
           registry: @type_registry,
           mode: mode
         )
-        records = execute_mapped(compiled.sql, compiled.binds, mapper, preparable: true)
+        records = execute_mapped(compiled.sql, compiled.binds, mapper, preparable: compiled.preparable?)
 
         return records if eager_loads.empty? || records.empty?
 

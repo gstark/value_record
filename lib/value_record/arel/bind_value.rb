@@ -6,19 +6,18 @@ module ValueRecord
     BindValue = Data.define(:name, :value, :type) do
       def self.wrap(value, name: nil, type: nil)
         if value.is_a?(self)
-          return value if name.nil? && type.nil?
+          resolved_name = name.nil? ? value.name : name
+          resolved_type = type.nil? ? value.type : type
+          return value if resolved_name == value.name && resolved_type.equal?(value.type)
 
-          return value.with(
-            name: name.nil? ? value.name : name,
-            type: type.nil? ? value.type : type
-          )
+          return value.with(name: resolved_name, type: resolved_type)
         end
 
         new(name: name, value: value, type: type)
       end
 
       def initialize(value:, name: nil, type: nil)
-        super(name: name, value: value, type: type)
+        super
       end
 
       def value_for_database
@@ -42,11 +41,9 @@ module ValueRecord
       end
 
       def unboundable?
-        if type.respond_to?(:unboundable?)
-          type.unboundable?(value)
-        else
-          false
-        end
+        return false if type.nil?
+
+        type.respond_to?(:unboundable?) && type.unboundable?(value)
       end
     end
   end

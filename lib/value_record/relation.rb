@@ -237,26 +237,57 @@ module ValueRecord
         case node
         when nil, true, false, Integer, Float, Symbol
           true
-        when String
+        when Arel::Nodes::SqlLiteral, String
           node.frozen?
         when Arel::BindValue
-          node.frozen? && deeply_frozen?(node.value)
+          node.frozen? && deeply_frozen?(node.name) && deeply_frozen?(node.value)
         when Arel::Nodes::BindParam
           node.frozen? && deeply_frozen?(node.value)
+        when Arel::Nodes::Casted
+          node.frozen? && deeply_frozen?(node.value) && deeply_frozen?(node.attribute)
+        when Arel::Nodes::Matches
+          node.frozen? && deeply_frozen?(node.left) && deeply_frozen?(node.right) && deeply_frozen?(node.escape)
+        when Arel::Nodes::Binary
+          node.frozen? && deeply_frozen?(node.left) && deeply_frozen?(node.right)
         when Arel::Nodes::Unary
           node.frozen? && deeply_frozen?(node.expr)
         when Arel::Nodes::Nary
           node.frozen? && node.children.frozen? && node.children.all? { |child| deeply_frozen?(child) }
-        when Arel::Nodes::Binary
-          node.frozen? && deeply_frozen?(node.left) && deeply_frozen?(node.right)
+        when Arel::Nodes::NamedFunction
+          node.frozen? && deeply_frozen?(node.expressions) && deeply_frozen?(node.name)
         when Arel::Nodes::Function
-          node.frozen? && deeply_frozen?(node.expressions) && (!node.respond_to?(:name) || deeply_frozen?(node.name))
+          node.frozen? && deeply_frozen?(node.expressions)
         when Arel::Attributes::Attribute
-          node.frozen? && deeply_frozen?(node.name) && node.relation.frozen?
+          node.frozen? && deeply_frozen?(node.name) && deeply_frozen?(node.relation)
+        when Arel::Table
+          node.frozen? && deeply_frozen?(node.name) && deeply_frozen?(node.table_alias)
+        when Arel::SelectManager
+          node.frozen? && deeply_frozen?(node.ast)
+        when Arel::Nodes::SelectStatement
+          node.frozen? &&
+            deeply_frozen?(node.cores) &&
+            deeply_frozen?(node.orders) &&
+            deeply_frozen?(node.limit) &&
+            deeply_frozen?(node.offset) &&
+            deeply_frozen?(node.lock) &&
+            deeply_frozen?(node.with)
+        when Arel::Nodes::SelectCore
+          node.frozen? &&
+            deeply_frozen?(node.source) &&
+            deeply_frozen?(node.set_quantifier) &&
+            deeply_frozen?(node.optimizer_hints) &&
+            deeply_frozen?(node.projections) &&
+            deeply_frozen?(node.wheres) &&
+            deeply_frozen?(node.groups) &&
+            deeply_frozen?(node.havings) &&
+            deeply_frozen?(node.windows) &&
+            deeply_frozen?(node.comment)
         when Array
           node.frozen? && node.all? { |item| deeply_frozen?(item) }
-        when Arel::Nodes::Node
+        when Arel::Nodes::BoundSqlLiteral, Arel::Nodes::True, Arel::Nodes::False, Arel::Nodes::Distinct
           node.frozen?
+        when Arel::Nodes::Node
+          node.frozen? && node.instance_variables.all? { |ivar| deeply_frozen?(node.instance_variable_get(ivar)) }
         else
           false
         end
@@ -264,38 +295,79 @@ module ValueRecord
 
       def copy_node(node)
         case node
-        when Arel::Nodes::Unary
-          copy = node.dup
-          copy.expr = yield(copy.expr)
-          copy.freeze
-        when Arel::Nodes::Nary
-          copy = node.dup
-          copy.children.map! { |child| yield(child) }
-          copy.children.freeze
-          copy.freeze
+        when Arel::Nodes::SqlLiteral
+          Arel::Nodes::SqlLiteral.new(node, retryable: node.retryable).freeze
+        when Arel::Nodes::Casted
+          Arel::Nodes::Casted.new(yield(node.value), yield(node.attribute)).freeze
+        when Arel::Nodes::Matches
+          escape = node.escape ? yield(node.escape) : nil
+          node.class.new(yield(node.left), yield(node.right), escape, node.case_sensitive).freeze
         when Arel::Nodes::Binary
-          copy = node.dup
-          copy.left = yield(copy.left)
-          copy.right = yield(copy.right)
+          node.class.new(yield(node.left), yield(node.right)).freeze
+        when Arel::Nodes::Unary
+          node.class.new(yield(node.expr)).freeze
+        when Arel::Nodes::Nary
+          node.class.new(node.children.map { |child| yield(child) }.freeze).freeze
+        when Arel::Nodes::NamedFunction
+          copy = node.class.new(yield(node.name), yield(node.expressions))
+          copy.distinct = node.distinct
           copy.freeze
         when Arel::Nodes::Function
-          copy = node.dup
-          copy.expressions = yield(copy.expressions)
-          copy.name = freeze_node(copy.name) if copy.respond_to?(:name=)
+          copy = node.class.new(yield(node.expressions))
+          copy.distinct = node.distinct
           copy.freeze
         when Arel::Attributes::Attribute
-          copy = node.dup
-          copy.name = freeze_node(node.name)
-          copy.relation = copy.relation.frozen? ? copy.relation : copy.relation.dup.freeze
+          node.class.new(yield(node.relation), yield(node.name)).freeze
+        when Arel::Table
+          copy = node.class.allocate
+          copy.instance_variable_set(:@name, yield(node.name))
+          copy.instance_variable_set(:@table_alias, node.table_alias ? yield(node.table_alias) : nil)
+          copy.instance_variable_set(:@type_caster, node.instance_variable_get(:@type_caster))
+          copy.freeze
+        when Arel::SelectManager
+          copy = node.class.allocate
+          ast = yield(node.ast)
+          copy.instance_variable_set(:@ast, ast)
+          copy.instance_variable_set(:@ctx, ast.cores.last)
+          copy.freeze
+        when Arel::Nodes::SelectStatement
+          copy = node.class.allocate
+          copy.instance_variable_set(:@cores, yield(node.cores))
+          copy.instance_variable_set(:@orders, yield(node.orders))
+          copy.instance_variable_set(:@limit, yield(node.limit))
+          copy.instance_variable_set(:@offset, yield(node.offset))
+          copy.instance_variable_set(:@lock, yield(node.lock))
+          copy.instance_variable_set(:@with, yield(node.with))
+          copy.freeze
+        when Arel::Nodes::SelectCore
+          copy = node.class.allocate
+          copy.instance_variable_set(:@source, yield(node.source))
+          copy.instance_variable_set(:@set_quantifier, yield(node.set_quantifier))
+          copy.instance_variable_set(:@optimizer_hints, yield(node.optimizer_hints))
+          copy.instance_variable_set(:@projections, yield(node.projections))
+          copy.instance_variable_set(:@wheres, yield(node.wheres))
+          copy.instance_variable_set(:@groups, yield(node.groups))
+          copy.instance_variable_set(:@havings, yield(node.havings))
+          copy.instance_variable_set(:@windows, yield(node.windows))
+          copy.instance_variable_set(:@comment, yield(node.comment))
           copy.freeze
         when Array
           node.map { |item| yield(item) }.freeze
         when Arel::Nodes::BindParam
           Arel::Nodes::BindParam.new(yield(node.value)).freeze
         when Arel::BindValue
-          node.with(value: ValueFreezer.freeze_copy(node.value))
-        when Arel::Nodes::Node
+          node.with(
+            name: ValueFreezer.freeze_copy(node.name),
+            value: ValueFreezer.freeze_copy(node.value)
+          )
+        when Arel::Nodes::BoundSqlLiteral, Arel::Nodes::True, Arel::Nodes::False, Arel::Nodes::Distinct
           node.dup.freeze
+        when Arel::Nodes::Node
+          copy = node.class.allocate
+          node.instance_variables.each do |ivar|
+            copy.instance_variable_set(ivar, yield(node.instance_variable_get(ivar)))
+          end
+          copy.freeze
         else
           ValueFreezer.freeze_copy(node)
         end
@@ -955,10 +1027,14 @@ module ValueRecord
       predicates = build_where_predicates(args, kwargs)
       return self if predicates.empty?
 
-      inverted = WhereClause.from_trusted(predicates.freeze).invert.predicates
-      frozen_inverted = inverted.map { |node| freeze_node(node) }
+      frozen_inverted = if predicates.size == 1 && (single = predicates.first).instance_of?(Arel::Nodes::Equality)
+        [Arel::Nodes::NotEqual.new(single.left, single.right).freeze].freeze
+      else
+        inverted = WhereClause.from_trusted(predicates.freeze).invert.predicates
+        inverted.map { |node| freeze_node(node) }.freeze
+      end
       existing = @state.where_clause.predicates
-      combined = existing.empty? ? frozen_inverted.freeze : (existing + frozen_inverted).freeze
+      combined = existing.empty? ? frozen_inverted : (existing + frozen_inverted).freeze
       with_state(@state.replace_where_clause(WhereClause.from_trusted(combined)))
     end
 
@@ -1091,15 +1167,20 @@ module ValueRecord
 
     def wrap_predicates(built)
       nodes = built.is_a?(Array) ? built : [built]
+      return nodes if nodes.all? { |node| NodeFreezer.deeply_frozen?(node) }
+
       nodes.map { |node| freeze_node(node) }
     end
 
     def validate_column_name(column)
-      unless column.is_a?(Symbol) || column.is_a?(String)
+      column_name = if column.is_a?(Symbol)
+        column.name
+      elsif column.is_a?(String)
+        column
+      else
         raise ArgumentError, "invalid column name: #{column.inspect} (expected Symbol or String)"
       end
 
-      column_name = column.to_s
       if column_name.empty?
         raise ArgumentError, "column name cannot be empty"
       end
@@ -1207,7 +1288,7 @@ module ValueRecord
       end
 
       validated = validate_column_name(name)
-      if validated == "*" || validated.include?("\0") || validated.strip.empty?
+      if validated == "*" || validated.include?("\0") || !/\S/.match?(validated)
         raise ArgumentError, "invalid #{clause} column: #{name.inspect}"
       end
     end
@@ -1336,7 +1417,7 @@ module ValueRecord
 
     def validate_order_column(column)
       name = validate_column_name(column)
-      if column.is_a?(Arel::Nodes::SqlLiteral) || name == "*" || name.include?("\0") || name.strip.empty?
+      if column.is_a?(Arel::Nodes::SqlLiteral) || name == "*" || name.include?("\0") || !/\S/.match?(name)
         raise ArgumentError, "invalid order column: #{column.inspect}"
       end
 
@@ -1346,12 +1427,12 @@ module ValueRecord
     def build_order_node(column, direction)
       column_name = validate_order_column(column)
       normalized_direction = validate_order_direction(direction)
-      attribute = @table[-column_name].freeze
+      attribute = @table[column_name.frozen? ? column_name : -column_name].freeze
 
       if normalized_direction == :asc
-        attribute.asc.freeze
+        Arel::Nodes::Ascending.new(attribute).freeze
       else
-        attribute.desc.freeze
+        Arel::Nodes::Descending.new(attribute).freeze
       end
     end
 

@@ -9,6 +9,10 @@ module ValueRecord
       CACHE_LIMIT = 512
       private_constant :CACHE_LIMIT
 
+      def self.default
+        @default ||= new
+      end
+
       def initialize
         @table_cache = {}.freeze
         @column_cache = {}.freeze

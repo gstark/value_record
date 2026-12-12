@@ -217,6 +217,22 @@ RSpec.describe "ValueRecord::Relation execution" do
       expect(sql).not_to include(secret)
       expect(sql).not_to include("secret-token-xyz")
     end
+
+    it "skips server-side prepared statements for variable-size IN lists and inline Arel literals" do
+      with_seeded_adapter do |adapter, connection|
+        user_class = build_user_class(adapter: adapter)
+        user_class.table_metadata
+
+        expect(connection.exec("SELECT name FROM pg_prepared_statements").ntuples).to eq(0)
+
+        expect(user_class.where(id: [42, 43]).order(id: :asc).to_a.map(&:id)).to eq([42, 43])
+        expect(user_class.where(user_class.arel_table[:email].eq("sam@example.com")).to_a.map(&:id)).to eq([42])
+        expect(connection.exec("SELECT name FROM pg_prepared_statements").ntuples).to eq(0)
+
+        expect(user_class.where(active: true).order(id: :asc).to_a.map(&:id)).to eq([42, 43, 45, 46])
+        expect(connection.exec("SELECT name FROM pg_prepared_statements").ntuples).to eq(1)
+      end
+    end
   end
 
   describe "stable query reuse, #each, and branching" do

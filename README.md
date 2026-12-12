@@ -420,22 +420,22 @@ Steady-state medians measured on Ruby `3.4.13` against PostgreSQL `17.12` (`TRIA
 | Non-`Object` public instance methods (10-col `User`) | 22 (0 forbidden) | 522 | 15 |
 | Shallow record instance size | 80 B | 320 B | 160 B |
 | Cold schema queries (read + 3-table preload) | 3 (1 + 2) | 16 (12 + 4) | n/a |
-| Hot attribute reader (`id` + `first_name`, 10k ops) | 0.995 ms (10.05M ops/s, 0 allocs) | 2.855 ms (3.50M ops/s, 0 allocs) | 0.269 ms (37.2M ops/s, 0 allocs) |
-| In-memory `Model.new` (1,000 ops, 0 SQL) | 3.750 ms (4 allocs/obj) | 9.929 ms (24 allocs/obj) | 0.562 ms (2 allocs/obj) |
-| Single-row `User.find(id)` (100 ops, 100 queries) | 4.790 ms (47.9 us/op) | 8.654 ms (86.5 us/op) | n/a |
-| Single-row `User.first` / `User.take` (100 ops) | 4.347 ms / 3.786 ms | 18.539 ms / 17.143 ms | n/a |
-| Lazy scope chain (1,000 ops, 0 SQL) | 25.560 ms (53 allocs/op) | 33.230 ms (76 allocs/op) | n/a |
-| Warm `pluck(:id, :email)` (200 rows, 1 query) | 0.681 ms (176.4 B/row) | 0.768 ms (296.4 B/row) | n/a |
-| Warm full-record read (200 rows, 1 query) | 0.891 ms (8.4 allocs/row, 1,030 B/row) | 1.157 ms (13.6 allocs/row, 1,579 B/row) | 0.104 ms (2.0 allocs/row) |
-| Warm full-record read (1,000 rows, 1 query) | 3.461 ms (8.1 allocs/row, 1,033 B/row) | 3.296 ms (13.1 allocs/row, 1,570 B/row) | n/a |
-| Keyset batching (`find_in_batches`, 200 rows, batch 50) | 1.495 ms (4 queries, 50 peak live) | 2.964 ms (5 queries, 100 peak live) | n/a |
-| Preloaded graph (`includes(:company, :posts)`, 200 users + 600 posts) | 4.576 ms (3 queries, 3,975 B/user) | 9.782 ms (3 queries, 6,789 B/user) | n/a |
-| Single-row `create!` (50 ops, 50 queries) | 5.581 ms (8,959 ops/s) | 21.374 ms (2,339 ops/s) | n/a |
-| Single-row `update!` (50 ops, 50 queries) | 5.259 ms (9,508 ops/s) | 18.258 ms (2,739 ops/s) | n/a |
-| Single-row `delete!` / `destroy!` / `delete` (50 ops) | 10.723 ms (`delete!`) | 14.933 ms (`destroy!`) / 14.545 ms (`delete`) | n/a |
-| Bulk `insert_all!` (100 rows, 1 query) | 1.978 ms (50,558 rows/s) | 4.574 ms (21,863 rows/s) | n/a |
+| Hot attribute reader (`id` + `first_name`, 10k ops) | 0.990 ms (10.10M ops/s, 0 allocs) | 2.818 ms (3.55M ops/s, 0 allocs) | 0.262 ms (38.1M ops/s, 0 allocs) |
+| In-memory `Model.new` (1,000 ops, 0 SQL) | 3.702 ms (4 allocs/obj) | 9.697 ms (24 allocs/obj) | 0.528 ms (2 allocs/obj) |
+| Single-row `User.find(id)` (100 ops, 100 queries) | 4.225 ms (42.3 us/op) | 10.762 ms (107.6 us/op) | n/a |
+| Single-row `User.first` / `User.take` (100 ops) | 4.493 ms / 4.041 ms | 17.665 ms / 17.098 ms | n/a |
+| Lazy scope chain (1,000 ops, 0 SQL) | 21.267 ms (35 allocs/op) | 28.513 ms (76 allocs/op) | n/a |
+| Warm `pluck(:id, :email)` (200 rows, 1 query) | 0.595 ms (176.4 B/row) | 0.998 ms (296.4 B/row) | n/a |
+| Warm full-record read (200 rows, 1 query) | 0.803 ms (8.3 allocs/row, 1,030 B/row) | 1.387 ms (13.6 allocs/row, 1,579 B/row) | 0.085 ms (2.0 allocs/row) |
+| Warm full-record read (1,000 rows, 1 query) | 3.063 ms (8.1 allocs/row, 1,033 B/row) | 3.654 ms (13.1 allocs/row, 1,570 B/row) | n/a |
+| Keyset batching (`find_in_batches`, 200 rows, batch 50) | 1.358 ms (4 queries, 50 peak live) | 3.075 ms (5 queries, 100 peak live) | n/a |
+| Preloaded graph (`includes(:company, :posts)`, 200 users + 600 posts) | 4.527 ms (3 queries, 3,964 B/user) | 9.712 ms (3 queries, 6,789 B/user) | n/a |
+| Single-row `create!` (50 ops, 50 queries) | 4.149 ms (12,050 ops/s, 69 allocs/op) | 17.615 ms (2,839 ops/s, 168 allocs/op) | n/a |
+| Single-row `update!` (50 ops, 50 queries) | 4.096 ms (12,207 ops/s, 47 allocs/op) | 17.402 ms (2,873 ops/s, 151 allocs/op) | n/a |
+| Single-row `delete!` / `destroy!` / `delete` (50 ops) | 9.861 ms (`delete!`, 32 allocs/op) | 15.039 ms (`destroy!`) / 15.815 ms (`delete`) | n/a |
+| Bulk `insert_all!` (100 rows, 1 query) | 1.933 ms (51,723 rows/s) | 4.594 ms (21,766 rows/s) | n/a |
 
-Using single-pass `PG::Result` hydration with lazy per-result C decoders, precompiled schema casters, lock-free metadata caches, canonical point-lookup templates, and bounded per-connection prepared statements, `ValueRecord` beats `ActiveRecord 8.1.4.1` across reads, preloaded graphs, point lookups, lazy relation chaining, in-memory instantiation, hot attribute reads, batching, and single/bulk writes while eagerly decoding and deeply freezing every snapshot with zero hidden mutation or lazy queries.
+Using single-pass `PG::Result` hydration with lazy per-result C decoders, precompiled schema casters, direct PostgreSQL write compilation, fused placeholder collection, lock-free metadata caches, canonical point-lookup templates, and bounded per-connection prepared statements, `ValueRecord` beats `ActiveRecord 8.1.4.1` across every read, preload, point lookup, lazy relation chain, instantiation, hot attribute read, keyset batch, and single/bulk write workload while eagerly decoding and deeply freezing every snapshot with zero hidden mutation or lazy queries.
 
 Reproduce against a disposable PostgreSQL database:
 
@@ -455,10 +455,10 @@ Measured across Ruby source files in `lib/**/*.rb` on Ruby `3.4.13` (`ValueRecor
 
 | Library | Non-test files / SLOC (total) | Test-support files / SLOC (total) | Combined `lib/` SLOC (total) | Relative non-test SLOC |
 | --- | ---: | ---: | ---: | ---: |
-| `ValueRecord 0.1.0` | 125 / 11,115 (14,040) | 0 / 0 (0) | 11,115 (14,040) | 1.0x |
-| `ActiveRecord 8.1.4.1` | 387 / 39,504 (66,225) | 10 / 954 (1,833) | 40,458 (68,058) | 3.6x |
+| `ValueRecord 0.1.0` | 125 / 11,343 (14,314) | 0 / 0 (0) | 11,343 (14,314) | 1.0x |
+| `ActiveRecord 8.1.4.1` | 387 / 39,504 (66,225) | 10 / 954 (1,833) | 40,458 (68,058) | 3.5x |
 
-`ValueRecord`'s 11,115 SLOC comprises 7,917 SLOC of original code (60 files) and 3,198 SLOC of adapted Arel/`WhereClause`/`PredicateBuilder` files (65 files). Outside the shipped gem, the `ValueRecord` repository contains 21,954 SLOC of tests (66 files / 20,631 SLOC in `spec/` and 6 files / 1,323 SLOC in `reference/`) plus 2,356 SLOC in `benchmarks/`. `ActiveRecord`'s 10 test-support files in `lib/` are `fixtures.rb`, `fixture_set/*.rb`, `encryption/encrypted_fixtures.rb`, `test_databases.rb`, `test_fixtures.rb`, and `testing/query_assertions.rb`; its non-test code also ships multi-database adapters (PostgreSQL, MySQL/Trilogy, SQLite3), schema migrations, callbacks, validations, and Railties integration.
+`ValueRecord`'s 11,343 SLOC comprises 8,200 SLOC of original code (60 files) and 3,143 SLOC of adapted Arel/`WhereClause`/`PredicateBuilder` files (65 files). Outside the shipped gem, the `ValueRecord` repository contains 22,042 SLOC of tests (66 files / 20,720 SLOC in `spec/` and 6 files / 1,322 SLOC in `reference/`) plus 2,356 SLOC in `benchmarks/`. `ActiveRecord`'s 10 test-support files in `lib/` are `fixtures.rb`, `fixture_set/*.rb`, `encryption/encrypted_fixtures.rb`, `test_databases.rb`, `test_fixtures.rb`, and `testing/query_assertions.rb`; its non-test code also ships multi-database adapters (PostgreSQL, MySQL/Trilogy, SQLite3), schema migrations, callbacks, validations, and Railties integration.
 
 ### Full PostgreSQL runtime dependency tree
 
@@ -466,12 +466,12 @@ Transitive runtime gem closure required to query PostgreSQL (`value_record` + `b
 
 | Runtime stack | Non-test gems / files / SLOC (total) | Test-support & harness files / SLOC (total) | Combined SLOC (total) | Relative non-test SLOC |
 | --- | ---: | ---: | ---: | ---: |
-| `ValueRecord 0.1.0` + runtime deps | 3 / 159 / 13,800 (18,985) | 0 / 0 (0) | 13,800 (18,985) | 1.0x |
-| `ActiveRecord 8.1.4.1` + `pg` + runtime deps | 15 / 1,003 / 79,419 (146,364) | 116 / 43,507 (82,271) | 122,926 (228,635) | 5.8x |
+| `ValueRecord 0.1.0` + runtime deps | 3 / 159 / 14,028 (19,259) | 0 / 0 (0) | 14,028 (19,259) | 1.0x |
+| `ActiveRecord 8.1.4.1` + `pg` + runtime deps | 15 / 1,003 / 79,419 (146,364) | 116 / 43,507 (82,271) | 122,926 (228,635) | 5.7x |
 
-- **`ValueRecord` non-test runtime tree (3 gems, 13,800 SLOC):** `value_record 0.1.0` (11,115 SLOC), `pg 1.7.1` (1,427), `bigdecimal 4.1.3` (1,258).
+- **`ValueRecord` non-test runtime tree (3 gems, 14,028 SLOC):** `value_record 0.1.0` (11,343 SLOC), `pg 1.7.1` (1,427), `bigdecimal 4.1.3` (1,258).
 - **`ActiveRecord` + `pg` non-test runtime tree (15 gems, 79,419 SLOC):** `activerecord 8.1.4.1` (39,504 SLOC), `activesupport 8.1.4.1` (15,261), `concurrent-ruby 1.3.8` (7,749), `activemodel 8.1.4.1` (3,941), `i18n 1.15.2` (3,138), `tzinfo 2.0.6` (2,700), `uri 1.1.2` (2,228), `pg 1.7.1` (1,427), `bigdecimal 4.1.3` (1,258), `json 3.3.0` (1,198), `logger 1.7.0` (482), `connection_pool 3.0.3` (293), `timeout 0.6.1` (168), `securerandom 0.4.1` (41), `base64 0.3.0` (31).
-- **Test-support & test-harness code in `ActiveRecord`'s runtime tree (43,507 SLOC):** 3 runtime test-harness gems pulled in by `activesupport` (`prism 2.3.0` 36,771 SLOC, `minitest 6.1.0` 2,656, `drb 2.2.3` 1,675 — 77 files / 41,102 SLOC) plus 39 test/fixture/lint files inside `activesupport` (28 files / 1,401 SLOC), `activerecord` (10 files / 954 SLOC), and `activemodel` (1 file / 50 SLOC). Including test code, the combined runtime tree is 122,926 SLOC (**8.9x** `ValueRecord`).
+- **Test-support & test-harness code in `ActiveRecord`'s runtime tree (43,507 SLOC):** 3 runtime test-harness gems pulled in by `activesupport` (`prism 2.3.0` 36,771 SLOC, `minitest 6.1.0` 2,656, `drb 2.2.3` 1,675 — 77 files / 41,102 SLOC) plus 39 test/fixture/lint files inside `activesupport` (28 files / 1,401 SLOC), `activerecord` (10 files / 954 SLOC), and `activemodel` (1 file / 50 SLOC). Including test code, the combined runtime tree is 122,926 SLOC (**8.8x** `ValueRecord`).
 
 ## Runnable examples
 

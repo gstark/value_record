@@ -14,7 +14,8 @@ module ValueRecord
       CALCULATION_ALIAS = "__vr_calc"
       SUBQUERY_COLUMN_ALIAS = "__vr_calc_col"
       INTEGER_PATTERN = /\A[+-]?\d+\z/
-      private_constant :NUMERIC_OID, :EMPTY_GROUPED_RESULT, :CALCULATION_ALIAS, :SUBQUERY_COLUMN_ALIAS, :INTEGER_PATTERN
+      STAR = Arel.star.freeze
+      private_constant :NUMERIC_OID, :EMPTY_GROUPED_RESULT, :CALCULATION_ALIAS, :SUBQUERY_COLUMN_ALIAS, :INTEGER_PATTERN, :STAR
 
       def count(column_name = UNSPECIFIED, &block)
         if block
@@ -55,7 +56,7 @@ module ValueRecord
         compiled = with_state(@state.with(select_values: columns)).compiled_query
         adapter = executor.adapter
         result = if adapter.is_a?(Adapter)
-          adapter.execute(compiled.sql, compiled.binds, category: :select, preparable: true)
+          adapter.execute(compiled.sql, compiled.binds, category: :select, preparable: compiled.preparable?)
         else
           adapter.execute(compiled.sql, compiled.binds, category: :select)
         end
@@ -218,12 +219,12 @@ module ValueRecord
               alias_calculation_projection(unwrap_alias_node(node), "__vr_col_#{index}")
             end
           end
-          wrap_count_subquery(inner_manager, Arel::Nodes::Count.new([Arel.star], false))
+          wrap_count_subquery(inner_manager, Arel::Nodes::Count.new([STAR], false))
         elsif limit_value || offset_value
           inner_manager = Executor.build_select_manager(except(:select, :distinct, :having))
           if mode == :rows
             inner_manager.projections = [Arel.sql("1 AS one")]
-            wrap_count_subquery(inner_manager, Arel::Nodes::Count.new([Arel.star], false))
+            wrap_count_subquery(inner_manager, Arel::Nodes::Count.new([STAR], false))
           else
             inner_manager.projections = [alias_calculation_projection(expr, SUBQUERY_COLUMN_ALIAS)]
             subquery = inner_manager.as("subquery_for_count")
@@ -285,14 +286,14 @@ module ValueRecord
         elsif !grouped
           [:selected_rows_subquery, nil, distinct]
         elsif !distinct
-          [:rows, Arel.star, false]
+          [:rows, STAR, false]
         else
           [:column, @table[resolve_primary_key!].freeze, true]
         end
       end
 
       def resolve_wildcard_count_mode(distinct:, grouped:, preserve_selected_distinct:)
-        return [:rows, Arel.star, false] unless distinct
+        return [:rows, STAR, false] unless distinct
 
         if !grouped && (limit_value || offset_value || preserve_selected_distinct)
           return [:distinct_rows_subquery, nil, true]

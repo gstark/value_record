@@ -7,7 +7,8 @@ module ValueRecord
   module Persistence
     class Updater
       NON_SCALAR_KEY_TYPES = [Record, Projection, Hash, Array, Range].freeze
-      private_constant :NON_SCALAR_KEY_TYPES
+      STAR = Arel.star.freeze
+      private_constant :NON_SCALAR_KEY_TYPES, :STAR
 
       def initialize(model)
         @model = model
@@ -46,7 +47,7 @@ module ValueRecord
           table: target.table_name,
           assignments:,
           where:,
-          returning: [Arel.sql("*")]
+          returning: :*
         )
         rows = target.execute_write_and_map(compiled, category: :update, mode: :auto)
         target.raise_write_miss!(:update, where) if rows.empty?
@@ -90,7 +91,7 @@ module ValueRecord
         column = target.locking_column
         unless column
           return Arel::WriteCompiler.compile_update(
-            table: target.table_name, assignments:, where: {pk => pk_bind}, returning: [Arel.sql("*")]
+            table: target.table_name, assignments:, where: {pk => pk_bind}, returning: :*
           )
         end
 
@@ -99,12 +100,12 @@ module ValueRecord
         table = Arel::Table.new(target.table_name)
         manager = Arel::UpdateManager.new(table)
         manager.set(assignments.map { |name, bind| [table[name], bind] })
-        quoter = Arel::Quoter.new
+        quoter = Arel::Quoter.default
         version = quoter.quote_column_name(column)
         source = quoter.quote_table_name(target.table_name)
         manager.ast.values << Arel.sql("#{version} = #{source}.#{version} + 1")
         manager.where(table[pk].eq(Arel::Nodes::BindParam.new(pk_bind)))
-        Arel::Compiler.compile(manager.returning(Arel.star))
+        Arel::Compiler.compile(manager.returning(STAR))
       end
 
       def reject_version_edit!(attributes)

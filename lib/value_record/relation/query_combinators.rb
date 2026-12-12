@@ -204,6 +204,8 @@ module ValueRecord
         case node
         when Arel::Attributes::Attribute
           (node.relation == source) ? target[node.name].freeze : node
+        when Arel::Nodes::SelectStatement, Arel::SelectManager
+          NodeFreezer.freeze_node(node)
         when Arel::Nodes::BoundSqlLiteral, Arel::Nodes::SqlLiteral
           raise ArgumentError, "cannot qualify literal SQL with a join alias"
         else
@@ -236,7 +238,7 @@ module ValueRecord
 
       def freeze_where_clause(clause)
         return WhereClause.empty if clause.empty?
-        return clause if clause.predicates.all?(&:frozen?)
+        return clause if clause.predicates.all? { |node| NodeFreezer.deeply_frozen?(node) }
 
         WhereClause.new(clause.predicates.map { |node| freeze_node(node) })
       end

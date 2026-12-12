@@ -63,7 +63,7 @@ module ValueRecord
         compiled = Arel::WriteCompiler.compile_delete(
           table: write_target.table_name,
           where:,
-          returning: [Arel.sql("*")]
+          returning: :*
         )
         # Return a deeply frozen snapshot marked unpersisted because the row no longer exists in PostgreSQL.
         rows = write_target.execute_write_and_map(compiled, category: :delete, mode: :record, persisted: false)
