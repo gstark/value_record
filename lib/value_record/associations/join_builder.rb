@@ -2,6 +2,7 @@
 
 require "value_record/arel"
 require "value_record/associations/errors"
+require "value_record/associations/naming"
 
 module ValueRecord
   module Associations
@@ -10,17 +11,60 @@ module ValueRecord
 
     class JoinBuilder
       JOIN_CLASSES = {inner: Arel::Nodes::InnerJoin, left: Arel::Nodes::OuterJoin}.freeze
-      private_constant :JOIN_CLASSES
+      EMPTY_PATH = [].freeze
+      private_constant :JOIN_CLASSES, :EMPTY_PATH
 
-      Join = Data.define(:name, :type, :table, :owner_key, :target_key) do
-        def initialize(name:, type:, table:, owner_key:, target_key:)
-          unless JOIN_CLASSES.key?(type) && [name, owner_key, target_key].all?(Symbol)
+      def self.frozen_relation?(relation)
+        case relation
+        when Arel::Table
+          relation.frozen? &&
+            relation.name.instance_of?(String) && relation.name.frozen? &&
+            (relation.table_alias.nil? || (relation.table_alias.instance_of?(String) && relation.table_alias.frozen?))
+        when Arel::Nodes::TableAlias
+          relation.frozen? &&
+            frozen_relation?(relation.relation) &&
+            relation.name.instance_of?(String) && relation.name.frozen?
+        else
+          false
+        end
+      end
+
+      Join = Data.define(:path, :type, :table, :parent, :owner_key, :target_key) do
+        def initialize(path:, type:, table:, parent:, owner_key:, target_key:)
+          unless JOIN_CLASSES.key?(type) && [owner_key, target_key].all?(Symbol)
             raise ArgumentError, "invalid association join"
           end
-          unless table.is_a?(Arel::Table) && table.frozen? && table.name.instance_of?(String) && table.name.frozen?
+          unless path.is_a?(Array) && !path.empty? && path.frozen? && path.all?(Symbol)
+            raise ArgumentError, "expected a frozen non-empty association path"
+          end
+          unless JoinBuilder.frozen_relation?(table) && JoinBuilder.frozen_relation?(parent)
             raise ArgumentError, "expected a frozen join table"
           end
           super
+        end
+
+        def name
+          path.last
+        end
+
+        def table_name
+          table.is_a?(Arel::Nodes::TableAlias) ? table.relation.name : table.name
+        end
+
+        def table_alias
+          table.table_alias
+        end
+
+        def effective_name
+          table.table_alias || table.name
+        end
+
+        def arel_table
+          table
+        end
+
+        def parent_alias
+          parent.table_alias || parent.name
         end
       end
 
@@ -30,45 +74,164 @@ module ValueRecord
       end
 
       def build(existing, associations, type)
-        additions = associations.map do |name|
-          reflection = reflection_for(name)
-          target = Arel::Table.new(-reflection.table_name.to_s).freeze
-          Join.new(name: reflection.name, type:, table: target, **reflection.join_keys)
+        joins = existing.dup
+        by_path = joins.each_with_object({}) { |join, map| map[join.path] = join }
+        used_names = {@table.name => true}
+        joins.each { |join| used_names[join.effective_name] = true }
+
+        associations.each do |spec|
+          walk_spec(spec, @model, EMPTY_PATH, @table, type, joins, by_path, used_names)
         end
-        combine(existing, additions)
+
+        joins.freeze
       end
 
       def combine(existing, additions)
         return existing if additions.empty?
 
-        tables = {@table.name => true}
-        (existing | additions).each do |join|
-          if tables.key?(join.table.name)
-            raise ArgumentError, "joining #{join.table.name} more than once requires a table alias"
+        joins = existing.dup
+        by_path = joins.each_with_object({}) { |join, map| map[join.path] = join }
+        used_names = {@table.name => true}
+        joins.each { |join| used_names[join.effective_name] = true }
+
+        additions.each do |join|
+          if (current = by_path[join.path])
+            if current.type != join.type
+              raise ArgumentError, "conflicting join types for #{join.path.join(".")}: cannot combine #{current.type} and #{join.type}"
+            end
+            next
           end
-          tables[join.table.name] = true
+
+          parent = parent_table_for(join.path, by_path)
+          table = resolve_combined_table(join, parent, used_names)
+          resolved = (table == join.table && parent == join.parent) ? join : join.with(table:, parent:)
+          joins << resolved
+          by_path[resolved.path] = resolved
+          used_names[resolved.effective_name] = true
         end
+
+        joins.freeze
       end
 
-      def self.apply(manager, table, joins)
+      def self.apply(manager, _table, joins)
         joins.each do |join|
-          condition = join.table[join.target_key].eq(table[join.owner_key])
+          condition = join.table[join.target_key].eq(join.parent[join.owner_key])
           manager.join(join.table, JOIN_CLASSES.fetch(join.type)).on(condition)
         end
       end
 
       private
 
-      def reflection_for(name)
-        unless association_name?(name)
-          raise ArgumentError, "expected a direct association name, got #{name.inspect}"
+      def walk_spec(spec, model, parent_path, parent_table, type, joins, by_path, used_names)
+        case spec
+        when Symbol, String
+          add_hop(spec, model, parent_path, parent_table, type, leaf: true, joins:, by_path:, used_names:)
+        when Array
+          raise ArgumentError, "join association array cannot be empty" if spec.empty?
+
+          spec.each do |entry|
+            walk_spec(entry, model, parent_path, parent_table, type, joins, by_path, used_names)
+          end
+        when Hash
+          raise ArgumentError, "join association hash cannot be empty" if spec.empty?
+
+          spec.each do |key, nested|
+            join, reflection = add_hop(key, model, parent_path, parent_table, type, leaf: false, joins:, by_path:, used_names:)
+            walk_spec(nested, reflection.target_class, join.path, join.table, type, joins, by_path, used_names)
+          end
+        else
+          raise ArgumentError, "expected an association name, Array, or Hash, got #{spec.inspect}"
         end
-        unless @model.respond_to?(:reflect_on_association)
-          raise ArgumentError, "#{@model} does not declare associations"
+      end
+
+      def add_hop(name, model, parent_path, parent_table, type, leaf:, joins:, by_path:, used_names:)
+        reflection = reflection_for(model, name)
+        path = (parent_path + [reflection.name]).freeze
+
+        if (current = by_path[path])
+          if leaf && current.type != type
+            raise ArgumentError, "conflicting join types for #{path.join(".")}: cannot combine #{current.type} and #{type}"
+          end
+          return [current, reflection]
         end
 
-        @model.reflect_on_association(name) ||
-          raise(UnknownAssociationError, "association #{name.inspect} is not declared on #{@model}")
+        target_name = -reflection.table_name.to_s
+        target = allocate_table(target_name, reflection, parent_table, used_names)
+        join = Join.new(path:, type:, table: target, parent: parent_table, **reflection.join_keys)
+        joins << join
+        by_path[path] = join
+        used_names[join.effective_name] = true
+        [join, reflection]
+      end
+
+      def parent_table_for(path, by_path)
+        return @table if path.size == 1
+
+        parent_path = path[0...-1]
+        parent_join = by_path[parent_path]
+        unless parent_join
+          raise ArgumentError, "missing parent join for #{path.join(".")}"
+        end
+
+        parent_join.table
+      end
+
+      def resolve_combined_table(join, parent, used_names)
+        target_name = join.table_name
+        return Arel::Table.new(-target_name).freeze unless used_names.key?(target_name)
+
+        reflection = reflection_for_path(join.path)
+        allocate_table(target_name, reflection, parent, used_names)
+      end
+
+      def allocate_table(target_name, reflection, parent_table, used_names)
+        base_table = Arel::Table.new(-target_name).freeze
+        return base_table unless used_names.key?(target_name)
+
+        alias_name = allocate_alias(reflection, parent_table, used_names)
+        Arel::Nodes::TableAlias.new(base_table, -alias_name).freeze
+      end
+
+      def allocate_alias(reflection, parent_table, used_names)
+        association_segment = reflection.has_many? ? reflection.name.to_s : Naming.pluralize(reflection.name.to_s)
+        parent_table_name = real_table_name(parent_table)
+        base_alias = "#{association_segment}_#{parent_table_name}"
+        return base_alias unless used_names.key?(base_alias)
+
+        suffix = 2
+        loop do
+          candidate = "#{base_alias}_#{suffix}"
+          return candidate unless used_names.key?(candidate)
+
+          suffix += 1
+        end
+      end
+
+      def real_table_name(relation)
+        relation.is_a?(Arel::Nodes::TableAlias) ? relation.relation.name : relation.name
+      end
+
+      def reflection_for_path(path)
+        model = @model
+        last_index = path.size - 1
+        reflection = nil
+        path.each_with_index do |segment, index|
+          reflection = reflection_for(model, segment)
+          model = reflection.target_class if index < last_index
+        end
+        reflection
+      end
+
+      def reflection_for(model, name)
+        unless association_name?(name)
+          raise ArgumentError, "expected an association name, got #{name.inspect}"
+        end
+        unless model.respond_to?(:reflect_on_association)
+          raise ArgumentError, "#{model} does not declare associations"
+        end
+
+        model.reflect_on_association(name) ||
+          raise(UnknownAssociationError, "association #{name.inspect} is not declared on #{model}")
       end
 
       def association_name?(name)

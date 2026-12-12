@@ -68,8 +68,8 @@ RSpec.describe "Direct association joins" do
     expect { state.with(joins_values: [join.with(table: join.table.dup)]) }.to raise_error(ArgumentError)
   end
 
-  it "rejects malformed names, SQL and nested specifications at chain time" do
-    [nil, "", " ", "JOIN posts ON true", {posts: :user}, [:posts], ValueRecord::Arel.sql("posts")].each do |invalid|
+  it "rejects malformed names, SQL and empty nested specifications at chain time" do
+    [nil, "", " ", "JOIN posts ON true", {}, [], ValueRecord::Arel.sql("posts")].each do |invalid|
       expect { User.joins(invalid) }.to raise_error(ArgumentError)
     end
     expect { User.left_joins(:missing) }.to raise_error(ValueRecord::Associations::UnknownAssociationError, /missing.*User/)
@@ -78,13 +78,9 @@ RSpec.describe "Direct association joins" do
     expect { plain.joins(:posts) }.to raise_error(ArgumentError, /association/)
   end
 
-  it "rejects conflicting types and joins that require a table alias" do
-    User.has_one :post
-    User.belongs_to :manager, class_name: "User"
+  it "rejects conflicting join types for the same association" do
     expect { User.joins(:posts).left_joins(:posts) }.to raise_error(ArgumentError, /posts/)
     expect { User.left_joins(:posts).joins(:posts) }.to raise_error(ArgumentError, /posts/)
-    expect { User.joins(:posts, :post) }.to raise_error(ArgumentError, /alias/)
-    expect { User.joins(:manager) }.to raise_error(ArgumentError, /alias/)
   end
 
   it "qualifies offline predicates only for tables in the relation" do

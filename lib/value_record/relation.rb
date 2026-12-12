@@ -429,7 +429,7 @@ module ValueRecord
 
       seen = {}
       conditions.flat_map do |key, value|
-        target = value.is_a?(Hash) && predicate_table(key)
+        target, real_table_name = value.is_a?(Hash) ? resolve_predicate_target(key) : nil
         attributes = target ? value : {key => value}
         table = target || @table
         attributes.each_key do |column|
@@ -438,17 +438,24 @@ module ValueRecord
 
           seen[attribute] = true
         end
-        builder = (table == @table) ? @predicate_builder : joined_predicate_builder(table)
+        builder = (table == @table) ? @predicate_builder : joined_predicate_builder(table, real_table_name)
         build_table_predicates(table, attributes, builder)
       end
     end
 
-    def predicate_table(key)
+    def resolve_predicate_target(key)
       name = validate_column_name(key)
-      return @table if name == @table.name
+      return [@table, @table.name] if name == @table.name
 
-      join = joins_values.find { |entry| entry.table.name == name }
-      return join.table if join
+      aliased = joins_values.find { |entry| entry.table_alias == name }
+      return [aliased.table, aliased.table_name] if aliased
+
+      matching = joins_values.select { |entry| entry.table_name == name }
+      if matching.size > 1
+        aliases = matching.map(&:effective_name).join(", ")
+        raise ArgumentError, "Ambiguous table reference #{name.inspect}: joined via multiple paths (#{aliases})"
+      end
+      return [matching.first.table, matching.first.table_name] if matching.one?
 
       # Let the base builder validate Hash values for columns such as jsonb.
       return if @predicate_builder
@@ -456,12 +463,12 @@ module ValueRecord
       raise UnknownColumnError, "Unknown table #{name.inspect}"
     end
 
-    def joined_predicate_builder(table)
+    def joined_predicate_builder(table, table_name)
       source = @executor.is_a?(Executor) ? @executor : @model
       cache = source.schema_cache if source.respond_to?(:schema_cache)
       return unless cache
 
-      PredicateBuilder.new(table, cache.fetch(table.name), type_registry: source.type_registry)
+      PredicateBuilder.new(table, cache.fetch(table_name), type_registry: source.type_registry)
     end
 
     def build_table_predicates(table, conditions, builder)
