@@ -2,11 +2,13 @@
 
 require "value_record/errors"
 require "value_record/relation/batches"
+require "value_record/relation/bulk_mutations"
 
 module ValueRecord
   class Relation
     module FinderMethods
       include Batches
+      include BulkMutations
 
       def find(*ids)
         raise_missing_primary_key! if explicitly_keyless_model?

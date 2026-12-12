@@ -340,6 +340,14 @@ module ValueRecord
       Deleter.new(self).call(target)
     end
 
+    def update_all(...)
+      all.update_all(...)
+    end
+
+    def delete_all(...)
+      all.delete_all(...)
+    end
+
     # Skip rows that conflict with a unique constraint. All rows must have the
     # same columns. PostgreSQL supplies defaults for omitted columns.
     # batch_size can reduce the number of rows per statement. Multiple
