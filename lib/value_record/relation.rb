@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "value_record/arel"
+require "value_record/associations/join_builder"
 require "value_record/errors"
 require "value_record/relation/executor"
 require "value_record/relation/finder_methods"
@@ -53,7 +54,7 @@ module ValueRecord
     end
     private_constant :NodeFreezer
 
-    QueryState = Data.define(:where_clause, :select_values, :order_values, :limit_value, :offset_value, :distinct_value, :null_relation) do
+    QueryState = Data.define(:where_clause, :select_values, :joins_values, :order_values, :limit_value, :offset_value, :distinct_value, :null_relation) do
       def self.empty
         @empty ||= new(
           where_clause: WhereClause.empty,
@@ -69,6 +70,7 @@ module ValueRecord
         order_values:,
         limit_value:,
         select_values: [].freeze,
+        joins_values: [].freeze,
         offset_value: nil,
         distinct_value: nil,
         null_relation: false
@@ -78,6 +80,9 @@ module ValueRecord
         end
         unless select_values.is_a?(Array)
           raise ArgumentError, "select_values must be an Array"
+        end
+        unless joins_values.is_a?(Array) && joins_values.all?(Associations::JoinBuilder::Join)
+          raise ArgumentError, "joins_values must be an Array of association joins"
         end
         unless order_values.is_a?(Array)
           raise ArgumentError, "order_values must be an Array"
@@ -96,6 +101,7 @@ module ValueRecord
         super(
           where_clause: where_clause,
           select_values: frozen_selects,
+          joins_values: joins_values.dup.freeze,
           order_values: frozen_orders,
           limit_value: limit_value,
           offset_value: offset_value,
@@ -172,6 +178,10 @@ module ValueRecord
       @state.select_values
     end
 
+    def joins_values
+      @state.joins_values
+    end
+
     def order_values
       @state.order_values
     end
@@ -195,6 +205,15 @@ module ValueRecord
     def all
       self
     end
+
+    def joins(*associations)
+      add_joins(associations, :inner)
+    end
+
+    def left_joins(*associations)
+      add_joins(associations, :left)
+    end
+    alias_method :left_outer_joins, :left_joins
 
     def where(*args, **kwargs)
       return WhereChain.new(self) if args.empty? && kwargs.empty?
@@ -336,6 +355,7 @@ module ValueRecord
     def inspect
       parts = ["model=#{model_label}", "table=#{@table.name.inspect}"]
       parts << "select=#{@state.select_values.size}" unless @state.select_values.empty?
+      parts << "joins=#{joins_values.size}" unless joins_values.empty?
       parts << "where=#{@state.where_clause.predicates.size}" unless @state.where_clause.empty?
       parts << "order=#{@state.order_values.size}" unless @state.order_values.empty?
       parts << "limit=#{@state.limit_value.inspect}" unless @state.limit_value.nil?
@@ -350,6 +370,17 @@ module ValueRecord
 
     def model_label
       @model.respond_to?(:name) ? (@model.name || @model.inspect) : @model.inspect
+    end
+
+    def join_builder
+      Associations::JoinBuilder.new(@model, @table)
+    end
+
+    def add_joins(associations, type)
+      return self if associations.empty?
+
+      joins = join_builder.build(joins_values, associations, type)
+      with_state(@state.with(joins_values: joins))
     end
 
     def where_not(args, kwargs)
@@ -392,21 +423,62 @@ module ValueRecord
 
     def build_hash_predicates(conditions)
       return [] if conditions.empty?
+      unless conditions.any? { |_, value| value.is_a?(Hash) }
+        return build_table_predicates(@table, conditions, @predicate_builder)
+      end
 
-      if @predicate_builder.nil?
+      seen = {}
+      conditions.flat_map do |key, value|
+        target = value.is_a?(Hash) && predicate_table(key)
+        attributes = target ? value : {key => value}
+        table = target || @table
+        attributes.each_key do |column|
+          attribute = table[validate_column_name(column)]
+          raise ArgumentError, "Duplicate column #{column} on #{table.name}" if seen[attribute]
+
+          seen[attribute] = true
+        end
+        builder = (table == @table) ? @predicate_builder : joined_predicate_builder(table)
+        build_table_predicates(table, attributes, builder)
+      end
+    end
+
+    def predicate_table(key)
+      name = validate_column_name(key)
+      return @table if name == @table.name
+
+      join = joins_values.find { |entry| entry.table.name == name }
+      return join.table if join
+
+      # Let the base builder validate Hash values for columns such as jsonb.
+      return if @predicate_builder
+
+      raise UnknownColumnError, "Unknown table #{name.inspect}"
+    end
+
+    def joined_predicate_builder(table)
+      source = @executor.is_a?(Executor) ? @executor : @model
+      cache = source.schema_cache if source.respond_to?(:schema_cache)
+      return unless cache
+
+      PredicateBuilder.new(table, cache.fetch(table.name), type_registry: source.type_registry)
+    end
+
+    def build_table_predicates(table, conditions, builder)
+      if builder.nil?
         conditions.map do |column, value|
-          column_name = validate_column_name(column)
+          column_name = -validate_column_name(column)
           frozen_value = ValueFreezer.freeze_copy(value)
           bind_value = Arel::BindValue.new(name: column_name, value: frozen_value)
           bind_param = Arel::Nodes::BindParam.new(bind_value).freeze
-          attribute = @table[column_name].freeze
+          attribute = table[column_name].freeze
           Arel::Nodes::Equality.new(attribute, bind_param).freeze
         end
-      elsif @predicate_builder.respond_to?(:build_from_hash)
-        wrap_predicates(@predicate_builder.build_from_hash(conditions))
+      elsif builder.respond_to?(:build_from_hash)
+        wrap_predicates(builder.build_from_hash(conditions))
       else
-        arity = @predicate_builder.respond_to?(:arity) ? @predicate_builder.arity : @predicate_builder.method(:call).arity
-        built = (arity == 2 || arity == -3) ? @predicate_builder.call(@table, conditions) : @predicate_builder.call(conditions)
+        arity = builder.respond_to?(:arity) ? builder.arity : builder.method(:call).arity
+        built = (arity == 2 || arity == -3) ? builder.call(table, conditions) : builder.call(conditions)
         wrap_predicates(built)
       end
     end

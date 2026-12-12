@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "value_record/arel"
+require "value_record/associations/join_builder"
 require "value_record/errors"
 require "value_record/row_mapper"
 require "value_record/schema"
@@ -25,6 +26,7 @@ module ValueRecord
         manager = Arel::SelectManager.new(table)
         projections = relation.select_values.empty? ? [table[Arel.star]] : relation.select_values
         manager.project(*projections)
+        Associations::JoinBuilder.apply(manager, table, relation.joins_values)
         manager.distinct(true) if relation.distinct_value == true
         if relation.null_relation?
           manager.where(NULL_PREDICATE)

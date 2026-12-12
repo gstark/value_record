@@ -9,6 +9,7 @@ module ValueRecord
       SUPPORTED_CLAUSES = {
         where: :where_clause,
         select: :select_values,
+        joins: :joins_values,
         order: :order_values,
         limit: :limit_value,
         offset: :offset_value,
@@ -70,6 +71,7 @@ module ValueRecord
           @state.with(
             where_clause: merged_where,
             select_values: merged_selects,
+            joins_values: join_builder.combine(joins_values, other.joins_values),
             order_values: merged_orders,
             limit_value: other.limit_value || limit_value,
             offset_value: other.offset_value || offset_value,
@@ -83,8 +85,7 @@ module ValueRecord
         conditions = extract_rewhere_conditions(args, kwargs)
         new_predicates = build_hash_predicates(conditions)
         new_clause = WhereClause.new(new_predicates)
-        columns = conditions.keys.map { |column| @table[validate_column_name(column)] }
-        replaced_clause = @state.where_clause.except(*columns) + new_clause
+        replaced_clause = @state.where_clause.except(*new_clause.extract_attributes) + new_clause
 
         with_state(@state.with(where_clause: replaced_clause))
       end

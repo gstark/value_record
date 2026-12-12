@@ -213,6 +213,19 @@ module ValueRecord
       all.none
     end
 
+    def joins_values
+      all.joins_values
+    end
+
+    def joins(*associations)
+      all.joins(*associations)
+    end
+
+    def left_joins(*associations)
+      all.left_joins(*associations)
+    end
+    alias_method :left_outer_joins, :left_joins
+
     def where(*args, **kwargs)
       all.where(*args, **kwargs)
     end
