@@ -153,14 +153,18 @@ RSpec.describe ValueRecord::Associations::Preloader do
       expect(capture.count).to eq(0)
     end
 
-    it "rejects has_many before querying any associations" do
+    it "loads has_many alongside belongs_to in one query per association" do
       User.has_many :posts
+      [User, Company, Post].each(&:table_metadata)
       users = User.where(id: 42).to_a
       capture = @adapter.capture_queries(include_schema: true) do
-        expect { described_class.preload(users, [:company, :posts]) }
-          .to raise_error(ValueRecord::Associations::AssociationError, /has_many/)
+        described_class.preload(users, [:company, :posts])
       end
-      expect(capture.count).to eq(0)
+      expect(capture.count).to eq(2)
+      loaded = capture.result.first
+      expect(loaded.association(:company)).to have_attributes(id: 1, name: "North Press").and be_frozen
+      expect(loaded.association(:posts)).to be_frozen
+      expect(loaded.association(:posts).map(&:id)).to eq([1, 2])
     end
 
     it "uses the target's query configuration without copying the owner adapter" do
