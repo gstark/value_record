@@ -3,8 +3,10 @@
 require "value_record/arel"
 require "value_record/errors"
 require "value_record/persistence/bulk_inserter"
+require "value_record/persistence/deleter"
 require "value_record/persistence/updater"
 require "value_record/persistence/upserter"
+require "value_record/record"
 require "value_record/row_mapper"
 require "value_record/schema"
 require "value_record/types"
@@ -73,6 +75,23 @@ module ValueRecord
 
       def mapper(mode)
         RowMapper.new(model: @model, table_metadata: table, registry:, mode:)
+      end
+
+      def primary_key!
+        table.primary_key || raise(MissingPrimaryKeyError, "Primary key is not defined for #{@model}")
+      end
+
+      def execute_write(compiled, category:)
+        adapter.execute(compiled.sql, compiled.binds, category:)
+      rescue ConstraintViolation => error
+        # PostgreSQL can include the failing row in the driver's exception.
+        safe = error.class.new(error.message, sqlstate: error.sqlstate, constraint_name: error.constraint_name)
+        raise safe, cause: nil
+      end
+
+      def record_not_found(pk)
+        label = @model.name || @model.inspect
+        RecordNotFound.new("Couldn't find #{label} with primary key #{pk.inspect}", model: label, primary_key: pk)
       end
 
       def bind(name, value, assignment: true)
@@ -230,8 +249,14 @@ module ValueRecord
       Inserter.new(self).call(attributes, kwargs)
     end
 
-    def update!(record)
-      Updater.new(self).call(record)
+    def update!(target, attributes = UNSPECIFIED, **kwargs)
+      Updater.new(self).call(target, attributes, kwargs)
+    end
+
+    # Delete one row by primary key or persisted snapshot without callbacks or implicit cascades.
+    # Returns a deeply frozen, unpersisted snapshot of the deleted row from RETURNING *.
+    def delete!(target)
+      Deleter.new(self).call(target)
     end
 
     # Skip rows that conflict with a unique constraint. All rows must have the
