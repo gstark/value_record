@@ -240,8 +240,16 @@ RSpec.describe "Benchmark invariants and harness" do
       "TRIALS" => "1",
       "COMPANIES" => "4",
       "USERS" => "20",
+      "READ_LIMIT" => "20",
+      "LARGE_READ_LIMIT" => "20",
       "POSTS_PER_USER" => "2",
       "BATCH_SIZE" => "10",
+      "READER_ITERS" => "200",
+      "INSTANTIATION_ITERS" => "50",
+      "POINT_ITERS" => "5",
+      "CHAIN_ITERS" => "50",
+      "WRITE_ITERS" => "5",
+      "BULK_ROWS" => "10",
       "SKIP_AR" => ar_available ? "0" : "1",
       "OUTPUT_JSON" => "1"
     }
@@ -262,14 +270,49 @@ RSpec.describe "Benchmark invariants and harness" do
     expect(parsed.dig("isolation", "main_process_clean")).to be(true)
     expect(parsed.dig("fixture", "users")).to eq(20)
     expect(parsed.dig("fixture", "posts")).to eq(40)
+    expect(parsed.dig("fixture", "large_read_limit")).to eq(20)
     expect(parsed.dig("value_record", "method_counts", "value_record", "forbidden_methods_present")).to be_empty
     expect(parsed.dig("value_record", "warm_read", "schema_queries")).to eq(0)
+    expect(parsed.dig("value_record", "large_read", "rows")).to eq(20)
+    expect(parsed.dig("value_record", "large_read", "schema_queries")).to eq(0)
+    expect(parsed.dig("value_record", "hot_reader", "value_record", "application_queries")).to eq(0)
+    expect(parsed.dig("value_record", "hot_reader", "value_record", "schema_queries")).to eq(0)
+    expect(parsed.dig("value_record", "hot_reader", "data", "allocations", "max")).to eq(0)
+    expect(parsed.dig("value_record", "instantiation", "value_record", "application_queries")).to eq(0)
+    expect(parsed.dig("value_record", "point_and_chain", "find", "application_queries")).to eq(5)
+    expect(parsed.dig("value_record", "point_and_chain", "first", "application_queries")).to eq(5)
+    expect(parsed.dig("value_record", "point_and_chain", "take", "application_queries")).to eq(5)
+    expect(parsed.dig("value_record", "point_and_chain", "lazy_chain", "application_queries")).to eq(0)
+    expect(parsed.dig("value_record", "writes", "create", "application_queries")).to eq(5)
+    expect(parsed.dig("value_record", "writes", "update", "application_queries")).to eq(5)
+    expect(parsed.dig("value_record", "writes", "delete", "application_queries")).to eq(5)
+    expect(parsed.dig("value_record", "writes", "transaction", "application_queries")).to eq(0)
+    expect(parsed.dig("value_record", "writes", "insert_all", "application_queries")).to eq(1)
+    expect(parsed.dig("value_record", "writes", "insert_all", "rows")).to eq(10)
+    expect(parsed.dig("value_record", "writes", "post_write_user_count")).to eq(20)
     expect(parsed.dig("value_record", "batching", "bounded", "application_queries")).to eq(2)
+    expect(parsed.fetch("invariants").keys).to include(
+      "zero_sql_hot_attribute_reader",
+      "zero_sql_lazy_relation_chaining",
+      "single_query_point_lookups",
+      "single_query_writes_and_bulk_insert",
+      "writes_preserve_fixture_count"
+    )
     expect(parsed.fetch("invariants").values).to all(be(true))
 
     if ar_available
       expect(parsed.dig("active_record", "version")).to eq("8.1.4.1")
       expect(parsed.dig("active_record", "warm_read", "application_queries")).to eq(1)
+      expect(parsed.dig("active_record", "large_read", "rows")).to eq(20)
+      expect(parsed.dig("active_record", "hot_reader", "iterations")).to eq(200)
+      expect(parsed.dig("active_record", "instantiation", "application_queries")).to eq(0)
+      expect(parsed.dig("active_record", "point_and_chain", "find", "application_queries")).to eq(5)
+      expect(parsed.dig("active_record", "point_and_chain", "lazy_chain", "application_queries")).to eq(0)
+      expect(parsed.dig("active_record", "writes", "create", "application_queries")).to eq(5)
+      expect(parsed.dig("active_record", "writes", "update", "application_queries")).to eq(5)
+      expect(parsed.dig("active_record", "writes", "destroy", "application_queries")).to eq(5)
+      expect(parsed.dig("active_record", "writes", "delete", "application_queries")).to eq(5)
+      expect(parsed.dig("active_record", "writes", "insert_all", "application_queries")).to eq(1)
     else
       expect(parsed["active_record"]).to be_nil
     end

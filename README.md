@@ -411,6 +411,39 @@ ValueRecord matches Active Record 8.1.4.1 behavior across supported query method
 | Bulk writes | Unfiltered `update_all`/`delete_all` require `allow_unfiltered: true`; rejects joins/limit/order/select/group/having | Allows unfiltered bulk writes and silently drops or rewrites clauses |
 | Transactions and snapshots | Immutable statement snapshots survive rollback unchanged; no implicit retries | Mutates in-memory state on rollback callbacks |
 
+## Benchmarks
+
+Steady-state medians measured on Ruby `3.4.13` against PostgreSQL `17.12` (`TRIALS=5`, `ActiveRecord 8.1.4.1` in an isolated subprocess, standard library timers and `GC.stat`/`ObjectSpace` only):
+
+| Workload | `ValueRecord 0.1.0` | `ActiveRecord 8.1.4.1` | `::Data` baseline |
+| --- | ---: | ---: | ---: |
+| Non-`Object` public instance methods (10-col `User`) | 22 (0 forbidden) | 522 | 15 |
+| Shallow record instance size | 80 B | 320 B | 160 B |
+| Cold schema queries (read + 3-table preload) | 3 (1 + 2) | 16 (12 + 4) | n/a |
+| Hot attribute reader (`id` + `first_name`, 10k ops) | 1.670 ms (5.99M ops/s) | 2.707 ms (3.69M ops/s) | 0.331 ms (30.2M ops/s) |
+| In-memory `Model.new` (1,000 ops, 0 SQL) | 15.435 ms (82 allocs/obj) | 9.889 ms (24 allocs/obj) | 0.601 ms (2 allocs/obj) |
+| Single-row `User.find(id)` (100 ops, 100 queries) | 21.063 ms (210.6 us/op) | 8.781 ms (87.8 us/op) | n/a |
+| Warm `pluck(:id, :email)` (200 rows, 1 query) | 0.734 ms (255.6 B/row) | 0.793 ms (296.4 B/row) | n/a |
+| Warm full-record read (200 rows, 1 query) | 8.401 ms (175.1 allocs/row) | 1.192 ms (13.6 allocs/row) | 0.094 ms (2.0 allocs/row) |
+| Warm full-record read (1,000 rows, 1 query) | 43.642 ms (174.2 allocs/row) | 3.126 ms (13.1 allocs/row) | n/a |
+| Preloaded graph (`includes(:company, :posts)`, 200 users + 600 posts) | 3 queries, 4,767 B/user | 3 queries, 6,789 B/user | n/a |
+| Single-row `create!` (50 ops, 50 queries) | 11.827 ms (4,228 ops/s) | 16.056 ms (3,114 ops/s) | n/a |
+| Single-row `update!` (50 ops, 50 queries) | 13.872 ms (3,605 ops/s) | 16.507 ms (3,029 ops/s) | n/a |
+| Single-row `delete!` / `destroy!` / `delete` (50 ops) | 18.948 ms (`delete!`) | 13.542 ms (`destroy!`) / 13.091 ms (`delete`) | n/a |
+| Bulk `insert_all!` (100 rows, 1 query) | 2.263 ms (44,192 rows/s) | 4.739 ms (21,100 rows/s) | n/a |
+
+Eagerly decoding every column and deeply freezing snapshots trades extra per-row hydration allocations (making multi-row full-record reads and `Model.new` slower than Active Record's lazy `AttributeSet`) for a 4x smaller shallow object, 30% less retained memory on preloaded graphs, faster hot attribute reads, faster `pluck`, faster `create!`/`update!`, 2.1x faster bulk `insert_all!`, and zero hidden mutation or lazy queries.
+
+Reproduce against a disposable PostgreSQL database:
+
+```bash
+TMPDB="value_record_test_bench"
+trap 'VALUE_RECORD_TEST_DB="$TMPDB" mise x ruby@3.4.13 -- ruby -Ispec -rsupport/test_database -e "TestSupport::TestDatabase.drop!"' EXIT
+VALUE_RECORD_TEST_DB="$TMPDB" TRIALS=5 mise x ruby@3.4.13 -- bundle exec ruby -Ilib -Ispec benchmarks/record_benchmark.rb
+```
+
+See [doc/benchmarks.md](doc/benchmarks.md) for full `min / median / max` tables, methodology, `#with` chains, keyset batching, transactions, and verified invariants.
+
 ## Runnable examples
 
 All examples run against a disposable PostgreSQL database and verify zero Rails, Active Record, Active Model, Active Support, or Sequel code is loaded:

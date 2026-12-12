@@ -32,6 +32,8 @@ module ValueRecordBenchmarks
     self.table_name = "users"
     belongs_to :company, class_name: "ValueRecordBenchmarks::ActiveRecordCompany", foreign_key: :company_id
     has_many :posts, class_name: "ValueRecordBenchmarks::ActiveRecordPost", foreign_key: :user_id
+
+    scope :active, -> { where(active: true) }
   end
 
   class ActiveRecordPost < ActiveRecord::Base
@@ -42,40 +44,61 @@ module ValueRecordBenchmarks
   module ActiveRecordWorker
     extend self
 
-    def run(database:, trials:, batch_size:, preload_limits:)
+    def run(
+      database:,
+      trials:,
+      read_limit:,
+      large_read_limit:,
+      batch_size:,
+      preload_limits:,
+      reader_iterations:,
+      instantiation_iterations:,
+      point_iterations:,
+      chain_iterations:,
+      write_iterations:,
+      bulk_insert_rows:
+    )
       options = TestSupport::TestDatabase.with_connection(database) { |conn| conn.conninfo_hash.compact }
       ActiveRecord.default_timezone = :utc
       ActiveRecord::Base.establish_connection(options.merge(adapter: "postgresql", variables: {timezone: "UTC"}))
 
-      cold_read = capture_sql { ActiveRecordUser.order(:id).to_a }
+      cold_read = capture_sql { ActiveRecordUser.order(:id).limit(read_limit).to_a }
       cold_preload = capture_sql { ActiveRecordUser.includes(:company, :posts).order(:id).limit(preload_limits.first).to_a }
 
       # Ensure attribute methods are defined on ActiveRecordUser before measuring method counts.
       sample_user = cold_read[:result].first
+      sample_user&.id
       sample_user&.first_name
 
       method_counts = measure_method_counts
-      max_user_id = ActiveRecordUser.maximum(:id)
 
-      # Warm up pluck and batch paths so steady-state trials reflect warm caches.
-      ActiveRecordUser.order(:id).pluck(:id, :email)
-      ActiveRecordUser.find_in_batches(batch_size: batch_size) {}
-      ActiveRecordUser.find_in_batches(batch_size: batch_size, finish: max_user_id) {}
+      # Warm up pluck, large read, and batch paths so steady-state trials reflect warm caches.
+      ActiveRecordUser.order(:id).limit(read_limit).pluck(:id, :email)
+      ActiveRecordUser.order(:id).limit(large_read_limit).to_a
+      ActiveRecordUser.where(id: 1..read_limit).find_in_batches(batch_size: batch_size) {}
+      ActiveRecordUser.where(id: 1..read_limit).find_in_batches(batch_size: batch_size, finish: read_limit) {}
 
-      warm_read = measure_trials(trials) { capture_sql { ActiveRecordUser.order(:id).to_a } }
-      warm_pluck = measure_trials(trials) { capture_sql { ActiveRecordUser.order(:id).pluck(:id, :email) } }
+      warm_read = measure_trials(trials) { capture_sql { ActiveRecordUser.order(:id).limit(read_limit).to_a } }
+      warm_pluck = measure_trials(trials) { capture_sql { ActiveRecordUser.order(:id).limit(read_limit).pluck(:id, :email) } }
+      large_read = measure_trials(trials) { capture_sql { ActiveRecordUser.order(:id).limit(large_read_limit).to_a } }
 
-      warm_read_memory = measure_retained_memory { ActiveRecordUser.order(:id).to_a }
-      warm_pluck_memory = measure_retained_memory { ActiveRecordUser.order(:id).pluck(:id, :email) }
+      warm_read_memory = measure_retained_memory { ActiveRecordUser.order(:id).limit(read_limit).to_a }
+      warm_pluck_memory = measure_retained_memory { ActiveRecordUser.order(:id).limit(read_limit).pluck(:id, :email) }
+      large_read_memory = measure_retained_memory { ActiveRecordUser.order(:id).limit(large_read_limit).to_a }
 
-      batch_bounded = measure_batch_trials(trials, batch_size: batch_size, finish: max_user_id)
-      batch_unbounded = measure_batch_trials(trials, batch_size: batch_size, finish: nil)
+      batch_bounded = measure_batch_trials(trials, read_limit: read_limit, batch_size: batch_size, finish: read_limit)
+      batch_unbounded = measure_batch_trials(trials, read_limit: read_limit, batch_size: batch_size, finish: nil)
 
       preloads = preload_limits.each_with_object({}) do |limit, map|
         # Warm this limit shape once before timing.
         ActiveRecordUser.includes(:company, :posts).order(:id).limit(limit).to_a
         map[limit.to_s] = measure_preload_trials(trials, limit: limit)
       end
+
+      hot_reader = measure_hot_reader(trials, sample_user, reader_iterations)
+      instantiation = measure_instantiation(trials, instantiation_iterations)
+      point_and_chain = measure_point_and_chain(trials, point_iterations: point_iterations, chain_iterations: chain_iterations)
+      writes = measure_writes(trials, write_iterations: write_iterations, bulk_insert_rows: bulk_insert_rows)
 
       {
         engine: "active_record",
@@ -91,11 +114,16 @@ module ValueRecordBenchmarks
         method_counts: method_counts,
         warm_read: warm_read.merge(memory: warm_read_memory),
         warm_pluck: warm_pluck.merge(memory: warm_pluck_memory),
+        large_read: large_read.merge(memory: large_read_memory),
         batching: {
           bounded: batch_bounded,
           unbounded: batch_unbounded
         },
-        preloading: preloads
+        preloading: preloads,
+        hot_reader: hot_reader,
+        instantiation: instantiation,
+        point_and_chain: point_and_chain,
+        writes: writes
       }
     ensure
       ActiveRecord::Base.connection_pool.disconnect! if ActiveRecord::Base.connected?
@@ -117,12 +145,16 @@ module ValueRecordBenchmarks
     def capture_sql
       application_queries = 0
       schema_queries = 0
+      transaction_queries = 0
       subscription = ActiveSupport::Notifications.subscribe("sql.active_record") do |event|
         payload = event.payload
         next if payload[:cached]
 
-        if payload[:name] == "SCHEMA"
+        case payload[:name]
+        when "SCHEMA"
           schema_queries += 1
+        when "TRANSACTION"
+          transaction_queries += 1
         else
           application_queries += 1
         end
@@ -131,7 +163,8 @@ module ValueRecordBenchmarks
       {
         result: result,
         application_queries: application_queries,
-        schema_queries: schema_queries
+        schema_queries: schema_queries,
+        transaction_queries: transaction_queries
       }
     ensure
       ActiveSupport::Notifications.unsubscribe(subscription) if subscription
@@ -169,7 +202,441 @@ module ValueRecordBenchmarks
       )
     end
 
-    def measure_batch_trials(trials, batch_size:, finish:)
+    def measure_hot_reader(trials, sample_user, iterations)
+      # Warm up readers and allocation counter so decoded attributes and call caches
+      # are populated before timing.
+      10.times do
+        sample_user.id
+        sample_user.first_name
+      end
+      verified = capture_sql do
+        sample_user.id
+        sample_user.first_name
+      end
+      current_allocations
+
+      times_ms = []
+      allocations = []
+
+      trials.times do
+        GC.start(full_mark: true, immediate_sweep: true)
+        start_ns = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+        alloc_before = current_allocations
+        i = 0
+        last_id = nil
+        last_name = nil
+        while i < iterations
+          last_id = sample_user.id
+          last_name = sample_user.first_name
+          i += 1
+        end
+        alloc_after = current_allocations
+        end_ns = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+
+        raise "Unexpected attribute reader result" unless last_id && last_name
+
+        times_ms << ((end_ns - start_ns) / 1_000_000.0)
+        allocations << (alloc_after - alloc_before)
+      end
+
+      summarize_op_metric(
+        iterations: iterations,
+        times_ms: times_ms,
+        allocations: allocations,
+        application_queries: verified[:application_queries],
+        schema_queries: verified[:schema_queries],
+        transaction_queries: verified[:transaction_queries]
+      )
+    end
+
+    def measure_instantiation(trials, iterations)
+      # Warm up model instantiation and verify zero SQL.
+      10.times do
+        ActiveRecordUser.new(first_name: "Sam", last_name: "Rivera", email: "sam@example.com", active: true)
+      end
+      verified = capture_sql do
+        ActiveRecordUser.new(first_name: "Sam", last_name: "Rivera", email: "sam@example.com", active: true)
+      end
+
+      times_ms = []
+      allocations = []
+
+      trials.times do
+        GC.start(full_mark: true, immediate_sweep: true)
+        start_ns = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+        alloc_before = GC.stat(:total_allocated_objects)
+        i = 0
+        last_user = nil
+        while i < iterations
+          last_user = ActiveRecordUser.new(
+            first_name: "Sam",
+            last_name: "Rivera",
+            email: "sam@example.com",
+            active: true
+          )
+          i += 1
+        end
+        alloc_after = GC.stat(:total_allocated_objects)
+        end_ns = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+
+        raise "Unexpected instantiated user" unless last_user.first_name == "Sam"
+
+        times_ms << ((end_ns - start_ns) / 1_000_000.0)
+        allocations << (alloc_after - alloc_before)
+      end
+
+      summarize_op_metric(
+        iterations: iterations,
+        times_ms: times_ms,
+        allocations: allocations,
+        application_queries: verified[:application_queries],
+        schema_queries: verified[:schema_queries],
+        transaction_queries: verified[:transaction_queries]
+      )
+    end
+
+    def measure_point_and_chain(trials, point_iterations:, chain_iterations:)
+      # Warm up point lookup and relation chaining paths.
+      ActiveRecordUser.find(1)
+      ActiveRecordUser.first
+      ActiveRecordUser.take
+      ActiveRecordUser.active.where.not(email: nil).order(:id).limit(10)
+
+      {
+        find: measure_iterated_query_op(trials, point_iterations) { ActiveRecordUser.find(1) },
+        first: measure_iterated_query_op(trials, point_iterations) { ActiveRecordUser.first },
+        take: measure_iterated_query_op(trials, point_iterations) { ActiveRecordUser.take },
+        lazy_chain: measure_iterated_query_op(trials, chain_iterations) do
+          ActiveRecordUser.active.where.not(email: nil).order(:id).limit(10)
+        end
+      }
+    end
+
+    def measure_iterated_query_op(trials, iterations)
+      verified = capture_sql do
+        i = 0
+        while i < iterations
+          yield
+          i += 1
+        end
+      end
+
+      times_ms = []
+      allocations = []
+
+      trials.times do
+        GC.start(full_mark: true, immediate_sweep: true)
+        start_ns = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+        alloc_before = GC.stat(:total_allocated_objects)
+        i = 0
+        last_result = nil
+        while i < iterations
+          last_result = yield
+          i += 1
+        end
+        alloc_after = GC.stat(:total_allocated_objects)
+        end_ns = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+
+        raise "Unexpected nil result in point/chain benchmark" if last_result.nil?
+
+        times_ms << ((end_ns - start_ns) / 1_000_000.0)
+        allocations << (alloc_after - alloc_before)
+      end
+
+      summarize_op_metric(
+        iterations: iterations,
+        times_ms: times_ms,
+        allocations: allocations,
+        application_queries: verified[:application_queries],
+        schema_queries: verified[:schema_queries],
+        transaction_queries: verified[:transaction_queries]
+      )
+    end
+
+    def measure_writes(trials, write_iterations:, bulk_insert_rows:)
+      # Warm up all write paths inside a rolled-back transaction so column
+      # metadata and prepared statements are loaded before timed trials.
+      with_rolled_back_transaction do
+        warm = ActiveRecordUser.create!(
+          company_id: 1,
+          first_name: "Warm",
+          last_name: "User",
+          email: "ar-warm-create@example.test",
+          active: true,
+          bio: "Warmup"
+        )
+        warm.update!(bio: "Warmup updated")
+        warm.destroy!
+
+        warm_del = ActiveRecordUser.create!(
+          company_id: 1,
+          first_name: "Warm",
+          last_name: "Delete",
+          email: "ar-warm-delete@example.test",
+          active: true,
+          bio: "Warmup"
+        )
+        warm_del.delete
+
+        ActiveRecordUser.insert_all!([
+          {
+            company_id: 1,
+            first_name: "Warm",
+            last_name: "Bulk",
+            email: "ar-warm-bulk@example.test",
+            active: true,
+            bio: "Warmup"
+          }
+        ])
+      end
+      ActiveRecord::Base.transaction { nil }
+
+      {
+        create: measure_create_trials(trials, write_iterations),
+        update: measure_update_trials(trials, write_iterations),
+        destroy: measure_destroy_or_delete_trials(trials, write_iterations, method_name: :destroy!),
+        delete: measure_destroy_or_delete_trials(trials, write_iterations, method_name: :delete),
+        transaction: measure_transaction_trials(trials, write_iterations),
+        insert_all: measure_insert_all_trials(trials, bulk_insert_rows)
+      }
+    end
+
+    def measure_create_trials(trials, iterations)
+      verified = nil
+      with_rolled_back_transaction do
+        payloads = build_write_payloads("ar-verify-create", iterations)
+        verified = capture_sql do
+          payloads.each { |attrs| ActiveRecordUser.create!(attrs) }
+        end
+      end
+
+      times_ms = []
+      allocations = []
+
+      trials.times do
+        with_rolled_back_transaction do
+          payloads = build_write_payloads("ar-create", iterations)
+          GC.start(full_mark: true, immediate_sweep: true)
+          start_ns = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+          alloc_before = GC.stat(:total_allocated_objects)
+          i = 0
+          while i < iterations
+            ActiveRecordUser.create!(payloads[i])
+            i += 1
+          end
+          alloc_after = GC.stat(:total_allocated_objects)
+          end_ns = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+
+          times_ms << ((end_ns - start_ns) / 1_000_000.0)
+          allocations << (alloc_after - alloc_before)
+        end
+      end
+
+      summarize_op_metric(
+        iterations: iterations,
+        times_ms: times_ms,
+        allocations: allocations,
+        application_queries: verified[:application_queries],
+        schema_queries: verified[:schema_queries],
+        transaction_queries: verified[:transaction_queries]
+      )
+    end
+
+    def measure_update_trials(trials, iterations)
+      updated_bios = Array.new(iterations) { |i| -"AR updated bio #{i}" }.freeze
+
+      verified = nil
+      with_rolled_back_transaction do
+        rows = seed_scratch_users("ar-verify-update", iterations)
+        verified = capture_sql do
+          i = 0
+          while i < iterations
+            rows[i].update!(bio: updated_bios[i])
+            i += 1
+          end
+        end
+      end
+
+      times_ms = []
+      allocations = []
+
+      trials.times do
+        with_rolled_back_transaction do
+          rows = seed_scratch_users("ar-update", iterations)
+          GC.start(full_mark: true, immediate_sweep: true)
+          start_ns = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+          alloc_before = GC.stat(:total_allocated_objects)
+          i = 0
+          while i < iterations
+            rows[i].update!(bio: updated_bios[i])
+            i += 1
+          end
+          alloc_after = GC.stat(:total_allocated_objects)
+          end_ns = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+
+          times_ms << ((end_ns - start_ns) / 1_000_000.0)
+          allocations << (alloc_after - alloc_before)
+        end
+      end
+
+      summarize_op_metric(
+        iterations: iterations,
+        times_ms: times_ms,
+        allocations: allocations,
+        application_queries: verified[:application_queries],
+        schema_queries: verified[:schema_queries],
+        transaction_queries: verified[:transaction_queries]
+      )
+    end
+
+    def measure_destroy_or_delete_trials(trials, iterations, method_name:)
+      verified = nil
+      with_rolled_back_transaction do
+        rows = seed_scratch_users("ar-verify-#{method_name}", iterations)
+        verified = capture_sql do
+          i = 0
+          while i < iterations
+            rows[i].public_send(method_name)
+            i += 1
+          end
+        end
+      end
+
+      times_ms = []
+      allocations = []
+
+      trials.times do
+        with_rolled_back_transaction do
+          rows = seed_scratch_users("ar-#{method_name}", iterations)
+          GC.start(full_mark: true, immediate_sweep: true)
+          start_ns = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+          alloc_before = GC.stat(:total_allocated_objects)
+          i = 0
+          while i < iterations
+            rows[i].public_send(method_name)
+            i += 1
+          end
+          alloc_after = GC.stat(:total_allocated_objects)
+          end_ns = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+
+          times_ms << ((end_ns - start_ns) / 1_000_000.0)
+          allocations << (alloc_after - alloc_before)
+        end
+      end
+
+      summarize_op_metric(
+        iterations: iterations,
+        times_ms: times_ms,
+        allocations: allocations,
+        application_queries: verified[:application_queries],
+        schema_queries: verified[:schema_queries],
+        transaction_queries: verified[:transaction_queries]
+      )
+    end
+
+    def measure_transaction_trials(trials, iterations)
+      verified = capture_sql do
+        i = 0
+        while i < iterations
+          ActiveRecord::Base.transaction { nil }
+          i += 1
+        end
+      end
+
+      times_ms = []
+      allocations = []
+
+      trials.times do
+        GC.start(full_mark: true, immediate_sweep: true)
+        start_ns = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+        alloc_before = GC.stat(:total_allocated_objects)
+        i = 0
+        while i < iterations
+          ActiveRecord::Base.transaction { nil }
+          i += 1
+        end
+        alloc_after = GC.stat(:total_allocated_objects)
+        end_ns = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+
+        times_ms << ((end_ns - start_ns) / 1_000_000.0)
+        allocations << (alloc_after - alloc_before)
+      end
+
+      summarize_op_metric(
+        iterations: iterations,
+        times_ms: times_ms,
+        allocations: allocations,
+        application_queries: verified[:application_queries],
+        schema_queries: verified[:schema_queries],
+        transaction_queries: verified[:transaction_queries]
+      )
+    end
+
+    def measure_insert_all_trials(trials, bulk_insert_rows)
+      verified = nil
+      with_rolled_back_transaction do
+        rows = build_write_payloads("ar-verify-bulk", bulk_insert_rows)
+        verified = capture_sql { ActiveRecordUser.insert_all!(rows) }
+        raise "Unexpected AR insert_all! row count" unless verified[:result].rows.size == bulk_insert_rows
+      end
+
+      times_ms = []
+      allocations = []
+
+      trials.times do
+        with_rolled_back_transaction do
+          rows = build_write_payloads("ar-bulk", bulk_insert_rows)
+          GC.start(full_mark: true, immediate_sweep: true)
+          start_ns = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+          alloc_before = GC.stat(:total_allocated_objects)
+          result = ActiveRecordUser.insert_all!(rows)
+          alloc_after = GC.stat(:total_allocated_objects)
+          end_ns = Process.clock_gettime(Process::CLOCK_MONOTONIC, :nanosecond)
+
+          raise "Unexpected AR insert_all! row count" unless result.rows.size == bulk_insert_rows
+
+          times_ms << ((end_ns - start_ns) / 1_000_000.0)
+          allocations << (alloc_after - alloc_before)
+        end
+      end
+
+      summarize_metric(
+        row_count: bulk_insert_rows,
+        times_ms: times_ms,
+        allocations: allocations,
+        application_queries: verified[:application_queries],
+        schema_queries: verified[:schema_queries]
+      ).merge(transaction_queries: verified[:transaction_queries])
+    end
+
+    def with_rolled_back_transaction
+      ActiveRecord::Base.transaction do
+        # Materialize the outer transaction before timed statements so Active Record's
+        # lazy BEGIN does not land inside the timed region.
+        ActiveRecord::Base.connection.exec_query("SELECT 1")
+        yield
+        raise ActiveRecord::Rollback
+      end
+    end
+
+    def build_write_payloads(prefix, count)
+      Array.new(count) do |i|
+        {
+          company_id: 1,
+          first_name: "Bench",
+          last_name: "User",
+          email: -"#{prefix}-#{i}@example.test",
+          active: true,
+          bio: "Benchmark write payload"
+        }
+      end
+    end
+
+    def seed_scratch_users(prefix, count)
+      build_write_payloads(prefix, count).map { |attrs| ActiveRecordUser.create!(attrs) }
+    end
+
+    def measure_batch_trials(trials, read_limit:, batch_size:, finish:)
       times_ms = []
       allocations = []
       row_count = 0
@@ -184,7 +651,7 @@ module ValueRecordBenchmarks
         captured = capture_sql do
           batches = 0
           rows = 0
-          ActiveRecordUser.find_in_batches(batch_size: batch_size, finish: finish) do |batch|
+          ActiveRecordUser.where(id: 1..read_limit).find_in_batches(batch_size: batch_size, finish: finish) do |batch|
             batches += 1
             rows += batch.size
           end
@@ -201,7 +668,7 @@ module ValueRecordBenchmarks
         allocations << (alloc_after - alloc_before)
       end
 
-      peak_live = measure_peak_live_records(batch_size: batch_size, finish: finish)
+      peak_live = measure_peak_live_records(read_limit: read_limit, batch_size: batch_size, finish: finish)
 
       summarize_metric(
         row_count: row_count,
@@ -216,11 +683,11 @@ module ValueRecordBenchmarks
       )
     end
 
-    def measure_peak_live_records(batch_size:, finish:)
+    def measure_peak_live_records(read_limit:, batch_size:, finish:)
       GC.start(full_mark: true, immediate_sweep: true)
       baseline_live = ObjectSpace.each_object(ActiveRecordUser).count
       peak_delta = 0
-      ActiveRecordUser.find_in_batches(batch_size: batch_size, finish: finish) do |batch|
+      ActiveRecordUser.where(id: 1..read_limit).find_in_batches(batch_size: batch_size, finish: finish) do |batch|
         GC.start(full_mark: true, immediate_sweep: true)
         live_delta = [ObjectSpace.each_object(ActiveRecordUser).count - baseline_live, 0].max
         peak_delta = live_delta if live_delta > peak_delta
@@ -316,6 +783,32 @@ module ValueRecordBenchmarks
       }
     end
 
+    def summarize_op_metric(iterations:, times_ms:, allocations:, application_queries:, schema_queries:, transaction_queries:)
+      sorted_times = times_ms.sort
+      sorted_allocs = allocations.sort
+      median_ms = median(sorted_times)
+      median_alloc = median(sorted_allocs)
+      {
+        iterations: iterations,
+        application_queries: application_queries,
+        schema_queries: schema_queries,
+        transaction_queries: transaction_queries,
+        latency_ms: {
+          min: sorted_times.first.round(3),
+          median: median_ms.round(3),
+          max: sorted_times.last.round(3)
+        },
+        us_per_op_median: iterations.positive? ? ((median_ms * 1000.0) / iterations).round(2) : 0.0,
+        ops_per_sec_median: median_ms.positive? ? ((iterations / median_ms) * 1000.0).round(1) : 0.0,
+        allocations: {
+          min: sorted_allocs.first,
+          median: median_alloc.round(1),
+          max: sorted_allocs.last,
+          per_op_median: iterations.positive? ? (median_alloc.to_f / iterations).round(2) : 0.0
+        }
+      }
+    end
+
     def median(sorted)
       mid = sorted.length / 2
       if sorted.length.odd?
@@ -323,6 +816,10 @@ module ValueRecordBenchmarks
       else
         (sorted[mid - 1] + sorted[mid]) / 2.0
       end
+    end
+
+    def current_allocations
+      GC.stat(:total_allocated_objects)
     end
 
     def round_ms(nanoseconds)
@@ -336,8 +833,16 @@ begin
   result = ValueRecordBenchmarks::ActiveRecordWorker.run(
     database: payload.fetch("database"),
     trials: Integer(payload.fetch("trials")),
+    read_limit: Integer(payload.fetch("read_limit")),
+    large_read_limit: Integer(payload.fetch("large_read_limit")),
     batch_size: Integer(payload.fetch("batch_size")),
-    preload_limits: payload.fetch("preload_limits").map { |n| Integer(n) }
+    preload_limits: payload.fetch("preload_limits").map { |n| Integer(n) },
+    reader_iterations: Integer(payload.fetch("reader_iterations")),
+    instantiation_iterations: Integer(payload.fetch("instantiation_iterations")),
+    point_iterations: Integer(payload.fetch("point_iterations")),
+    chain_iterations: Integer(payload.fetch("chain_iterations")),
+    write_iterations: Integer(payload.fetch("write_iterations")),
+    bulk_insert_rows: Integer(payload.fetch("bulk_insert_rows"))
   )
   puts JSON.generate(result)
 rescue => error
