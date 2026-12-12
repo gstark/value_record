@@ -267,7 +267,7 @@ module ValueRecord
 
         case pk_type
         when "citext" then value.downcase
-        when "bpchar" then value.rstrip
+        when "bpchar" then value.sub(/ +\z/, "")
         else value
         end
       end

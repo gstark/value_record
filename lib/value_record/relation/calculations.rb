@@ -282,7 +282,7 @@ module ValueRecord
         if limit_value || offset_value
           inner_manager = Executor.build_select_manager(distinct ? except(:select, :having) : except(:select, :distinct, :having))
           has_having = !having_clause.empty?
-          project_star = has_having && joins_values.empty? && target.is_a?(Arel::Attributes::Attribute)
+          project_star = has_having && !distinct && joins_values.empty? && target.is_a?(Arel::Attributes::Attribute)
           subquery_col = (has_having && target.is_a?(Arel::Attributes::Attribute)) ? target.name.to_s : SUBQUERY_COLUMN_ALIAS
           inner_projections = project_star ? [@table[STAR]] : [alias_calculation_projection(target, subquery_col)]
           if distinct && !order_values.empty? && !project_star

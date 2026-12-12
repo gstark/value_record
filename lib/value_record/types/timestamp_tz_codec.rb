@@ -21,7 +21,7 @@ module ValueRecord
       GERMAN_TIMESTAMP = /\A
         (\d{2})\.(\d{2})\.(\d{4,})\x20
         ([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.(\d+))?
-        (?:\x20(UTC|GMT|Z|[+-][01]\d(?::?[0-5]\d(?::[0-5]\d)?)?|[A-Z]{2,5}))?
+        (?:\x20(UTC|GMT|Z|[+-][01]\d(?::?[0-5]\d(?::[0-5]\d)?)?))?
         (?:\s+(BC))?
       \z/ix
 
@@ -85,15 +85,12 @@ module ValueRecord
         second = match[6].to_i
         usec = parse_usec(value, match.begin(7), match.end(7))
         tz = match[8]
-        if tz.nil? || tz == "UTC" || tz == "GMT" || tz == "Z"
+        if tz.nil? || tz.casecmp?("UTC") || tz.casecmp?("GMT") || tz.casecmp?("Z")
           Time.utc(year, month, day, hour, minute, second, usec)
-        elsif /\A([+-])([01]\d)(?::?([0-5]\d)(?::([0-5]\d))?)?\z/.match?(tz)
-          m = /\A([+-])([01]\d)(?::?([0-5]\d)(?::([0-5]\d))?)?\z/.match(tz)
+        elsif (m = /\A([+-])([01]\d)(?::?([0-5]\d)(?::([0-5]\d))?)?\z/.match(tz))
           offset = (m[2].to_i * 3600) + (m[3].to_i * 60) + m[4].to_i
           offset = -offset if m[1] == "-"
           Time.utc(year, month, day, hour, minute, second, usec) - offset
-        else
-          Time.parse("#{year}-#{format("%02d", month)}-#{format("%02d", day)} #{match[4]}:#{match[5]}:#{match[6]}.#{format("%06d", usec)} #{tz}").getutc.floor(6)
         end
       rescue ArgumentError
         nil

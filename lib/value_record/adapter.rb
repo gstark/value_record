@@ -398,8 +398,8 @@ module ValueRecord
 
     def transaction_stack
       stack = Fiber[:value_record_transactions]&.[](object_id)
-      return nil unless stack
-      if !stack.empty? && (stack.first.pid != Process.pid || !stack.first.thread.equal?(Thread.current))
+      return nil if stack.nil? || stack.empty?
+      if stack.first.pid != Process.pid || !stack.first.thread.equal?(Thread.current)
         return nil
       end
 
@@ -431,8 +431,32 @@ module ValueRecord
     def external_transaction_active?(connection)
       return false unless defined?(::PG::PQTRANS_INTRANS)
       return false if connection.respond_to?(:finished?) && connection.finished?
+      return false unless connection.respond_to?(:transaction_status)
 
-      connection.respond_to?(:transaction_status) && connection.transaction_status == ::PG::PQTRANS_INTRANS
+      if !connection.frozen? && connection.instance_variable_defined?(:@vr_opened_tx) &&
+          connection.instance_variable_get(:@vr_opened_tx)
+        rollback_leaked_vr_transaction!(connection)
+        return false
+      end
+
+      connection.transaction_status == ::PG::PQTRANS_INTRANS
+    end
+
+    def mark_vr_transaction_state(connection, opened)
+      return if connection.nil? || connection.frozen?
+
+      connection.instance_variable_set(:@vr_opened_tx, opened)
+    end
+
+    def rollback_leaked_vr_transaction!(connection)
+      status = connection.transaction_status
+      if status == ::PG::PQTRANS_INTRANS || status == ::PG::PQTRANS_INERROR
+        connection.exec("ROLLBACK")
+      end
+    rescue ::PG::Error
+      nil
+    ensure
+      mark_vr_transaction_state(connection, false)
     end
 
     def join_transaction(stack)
@@ -449,6 +473,7 @@ module ValueRecord
 
     def run_transaction(stack, connection:, savepoint: nil, isolation: nil)
       execute_transaction_control(savepoint ? "SAVEPOINT #{savepoint}" : BEGIN_SQL.fetch(isolation))
+      mark_vr_transaction_state(connection, true) unless savepoint
       frame = Transaction.new(false, 0, connection, Process.pid, Thread.current)
       stack.push(frame)
       begin
@@ -481,6 +506,7 @@ module ValueRecord
         end
 
         execute_transaction_control_on(connection, "ROLLBACK")
+        mark_vr_transaction_state(connection, false)
         flush_prepared_deallocations(connection)
         raise TransactionError, "PostgreSQL transaction was aborted and rolled back"
       end
@@ -490,6 +516,8 @@ module ValueRecord
       rescue ConstraintViolation => error
         safe = error.class.new(error.message, sqlstate: error.sqlstate, constraint_name: error.constraint_name)
         raise safe, cause: nil
+      ensure
+        mark_vr_transaction_state(connection, false) unless savepoint
       end
       flush_prepared_deallocations(connection) unless savepoint
       if !savepoint && cmd_status == "ROLLBACK"
@@ -527,8 +555,12 @@ module ValueRecord
         execute_transaction_control_on(connection, "ROLLBACK")
       end
     rescue
-      stack.last.rollback_only = true if savepoint
+      if savepoint && (parent = stack.last)
+        parent.rollback_only = true
+      end
       raise unless preserve_error
+    ensure
+      mark_vr_transaction_state(connection, false) unless savepoint
     end
 
     def execute_transaction_control(sql)

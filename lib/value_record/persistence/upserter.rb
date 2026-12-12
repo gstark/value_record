@@ -416,12 +416,13 @@ module ValueRecord
         return unless @conflict_target.columns.all? { |col| @columns.include?(col) }
 
         key_specs = @conflict_target.columns.map do |col|
-          [@columns.index(col), @target.table.column(col)&.type_name]
+          column = @target.table.column(col)
+          [@columns.index(col), column&.type_name, column&.type_modifier]
         end
 
         seen = {}
         values.each do |row|
-          key = key_specs.map { |idx, type_name| normalize_conflict_key_value(row[idx], type_name) }
+          key = key_specs.map { |idx, type_name, type_modifier| normalize_conflict_key_value(row[idx], type_name, type_modifier) }
           next if key.any?(&:nil?) && !@conflict_target.nulls_not_distinct
           if seen.key?(key)
             raise ArgumentError,
@@ -432,16 +433,16 @@ module ValueRecord
         end
       end
 
-      def normalize_conflict_key_value(value, type_name)
+      def normalize_conflict_key_value(value, type_name, type_modifier = nil)
         return nil if value.nil?
 
         case type_name
         when "citext"
           value.is_a?(String) ? value.downcase : value
         when "bpchar"
-          value.is_a?(String) ? value.rstrip : value
+          value.is_a?(String) ? value.sub(/ +\z/, "") : value
         when "numeric", "decimal"
-          normalize_numeric_conflict_key(value)
+          normalize_numeric_conflict_key(value, type_modifier)
         when "float4", "float8"
           normalize_float_conflict_key(value)
         else
@@ -449,13 +450,19 @@ module ValueRecord
         end
       end
 
-      def normalize_numeric_conflict_key(value)
+      def normalize_numeric_conflict_key(value, type_modifier = nil)
         str = value.to_s.strip
         return NAN_KEY_SENTINEL if str.casecmp?("nan")
         return Float::INFINITY if str.casecmp?("infinity") || str.casecmp?("+infinity")
         return -Float::INFINITY if str.casecmp?("-infinity")
 
-        BigDecimal(str)
+        bd = BigDecimal(str)
+        if type_modifier.is_a?(Integer) && type_modifier > 4
+          scale = (type_modifier - 4) & 0xFFFF
+          scale -= 0x10000 if scale >= 0x8000
+          bd = bd.round(scale, BigDecimal::ROUND_HALF_UP)
+        end
+        bd.zero? ? BigDecimal(0) : bd
       rescue ArgumentError
         value
       end
@@ -531,7 +538,10 @@ module ValueRecord
         sql = "INSERT INTO #{@quoter.quote_table_name(@target.table_name)}"
         sql << " (#{quoted_columns(@columns)}) VALUES "
         guard_expr = standalone_index_guard_expr
-        first_sql_type = @target.table.column!(@columns.first).sql_type if guard_expr
+        if guard_expr
+          first_col = @target.table.column!(@columns.first)
+          first_sql_type = first_col.base_sql_type || first_col.sql_type
+        end
         index = 0
         sql << Array.new(size) do
           "(" + @columns.map do

@@ -83,7 +83,7 @@ module ValueRecord
 
       def with_single_row_guard(&block)
         if primary_key_not_unique? && adapter.respond_to?(:transaction)
-          adapter.transaction(&block)
+          adapter.transaction(requires_new: true, &block)
         else
           yield
         end

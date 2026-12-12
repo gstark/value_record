@@ -12,15 +12,31 @@ module ValueRecord
         attr_reader :pg_dimensions
 
         def initialize(elements, pg_dimensions:)
-          super(elements)
+          super(ValueFreezer.freeze_copy(elements))
           @pg_dimensions = pg_dimensions
           freeze
         end
+
+        def eql?(other)
+          other.instance_of?(self.class) && @pg_dimensions == other.pg_dimensions && super
+        end
+
+        def hash
+          [self.class, @pg_dimensions, super].hash
+        end
+      end
+
+      def self.dimensional_array?(value)
+        value.is_a?(DimensionalArray)
+      end
+
+      def self.pg_dimensions(value)
+        value.is_a?(DimensionalArray) ? value.pg_dimensions : nil
       end
 
       NEEDS_QUOTING = /[{}",\\\s]/
       MAX_DEPTH = 64
-      private_constant :NEEDS_QUOTING, :MAX_DEPTH
+      private_constant :DimensionalArray, :NEEDS_QUOTING, :MAX_DEPTH
 
       attr_reader :element_codec, :dimensions
 

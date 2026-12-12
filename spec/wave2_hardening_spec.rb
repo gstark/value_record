@@ -425,4 +425,218 @@ RSpec.describe "Wave 2 hardening regressions" do
       end
     end
   end
+
+  describe "Wave 2 council follow-up regressions (10 items + nits)" do
+    it "does not bypass BEGIN in child Threads or Fibers inheriting an empty transaction stack" do
+      with_isolated_schema do |adapter, conn|
+        conn.exec("CREATE TABLE inherit_tx (id BIGSERIAL PRIMARY KEY, label TEXT NOT NULL)")
+        model = build_model(adapter, :inherit_tx)
+
+        child_fiber = nil
+        child_thread = nil
+        adapter.transaction do
+          child_fiber = Fiber.new do
+            adapter.transaction do
+              model.create!(label: "rolled_back_fiber")
+              raise ValueRecord::Rollback
+            end
+            adapter.transaction(requires_new: true) do
+              model.create!(label: "committed_fiber")
+            end
+          end
+          child_thread = Thread.new do
+            sleep 0.05
+            adapter.transaction do
+              model.create!(label: "rolled_back_thread")
+              raise ValueRecord::Rollback
+            end
+            adapter.transaction do
+              model.create!(label: "committed_thread")
+            end
+          end
+        end
+
+        child_fiber.resume
+        child_thread.join
+
+        expect(model.order(:id).pluck(:label)).to contain_exactly("committed_fiber", "committed_thread")
+      end
+    end
+
+    it "does not truncate varchar(n) on standalone named unique index upserts" do
+      with_isolated_schema do |adapter, conn|
+        conn.exec("CREATE TABLE trunc_t (id BIGSERIAL PRIMARY KEY, code VARCHAR(3) NOT NULL, label TEXT NOT NULL)")
+        conn.exec("CREATE UNIQUE INDEX idx_trunc_code ON trunc_t (code)")
+        model = build_model(adapter, :trunc_t)
+        model.upsert_all([{code: "abc", label: "orig"}], unique_by: :idx_trunc_code)
+
+        expect do
+          model.upsert_all([{code: "abcdef", label: "overwrite"}], unique_by: :idx_trunc_code)
+        end.to raise_error(ValueRecord::StatementError)
+
+        expect(model.where(code: "abc").first.label).to eq("orig")
+      end
+    end
+
+    it "rejects ambiguous non-UTC timezone abbreviations in German DateStyle timestamps" do
+      codec = ValueRecord::Types::TimestampTzCodec.new(:timestamptz)
+      expect(codec.deserialize("15.04.2025 12:30:45 UTC")).to eq(Time.utc(2025, 4, 15, 12, 30, 45))
+      expect(codec.deserialize("15.04.2025 12:30:45 +02:00")).to eq(Time.utc(2025, 4, 15, 10, 30, 45))
+
+      %w[CET CEST IST CST JST].each do |tz|
+        expect { codec.deserialize("15.04.2025 12:30:45 #{tz}") }.to raise_error(ValueRecord::Types::CastError)
+      end
+    end
+
+    it "rolls back abandoned borrowed-connection VR transactions on reap and commits subsequent transactions" do
+      with_isolated_schema do |adapter, conn|
+        conn.exec("CREATE TABLE reap_tx (id BIGSERIAL PRIMARY KEY, label TEXT NOT NULL)")
+        model = build_model(adapter, :reap_tx)
+
+        build_abandoned = lambda do
+          enum = Enumerator.new do |yielder|
+            adapter.transaction do
+              model.create!(label: "abandoned")
+              yielder << :paused
+            end
+          end
+          expect(enum.next).to eq(:paused)
+          nil
+        end
+        build_abandoned.call
+        5.times { GC.start }
+
+        adapter.transaction do
+          model.create!(label: "durable")
+        end
+
+        expect(conn.transaction_status).to eq(PG::PQTRANS_IDLE)
+        expect(model.order(:id).pluck(:label)).to eq(["durable"])
+      end
+    end
+
+    it "uses a savepoint in with_single_row_guard inside an outer transaction" do
+      with_isolated_schema do |adapter, conn|
+        conn.exec("CREATE TABLE dup_outer (id BIGSERIAL PRIMARY KEY, email TEXT NOT NULL, label TEXT NOT NULL)")
+        conn.exec("INSERT INTO dup_outer (email, label) VALUES ('same@x.com', 'r1'), ('same@x.com', 'r2'), ('uniq@x.com', 'r3')")
+        model = build_model(adapter, :dup_outer, primary_key: :email)
+
+        adapter.transaction do
+          model.update!("uniq@x.com", label: "kept")
+          expect { model.update!("same@x.com", label: "bad") }.to raise_error(ValueRecord::Error)
+          expect(model.where(email: "same@x.com").order(:id).pluck(:label)).to eq(["r1", "r2"])
+        end
+
+        expect(model.order(:id).pluck(:label)).to eq(["r1", "r2", "kept"])
+      end
+    end
+
+    it "preserves SELECT DISTINCT val when combining distinct, order, limit, and having on aggregates" do
+      with_isolated_schema do |adapter, conn|
+        conn.exec("CREATE TABLE dist_hav (id INTEGER PRIMARY KEY, val INTEGER NOT NULL)")
+        conn.exec("INSERT INTO dist_hav (id, val) VALUES (1, 10), (2, 10), (3, 30)")
+        model = build_model(adapter, :dist_hav)
+
+        expect(model.distinct.order(:val).limit(2).having(ValueRecord::SqlExpression.new("SUM(val) > 0")).sum(:val)).to eq(40)
+      end
+    end
+
+    it "catches UTF-8 and quoted-paren tautologies in BulkMutations" do
+      with_isolated_schema do |adapter, conn|
+        conn.exec("CREATE TABLE utf8_guard (id INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+        conn.exec("INSERT INTO utf8_guard (id, name) VALUES (1, 'é'), (2, 'b')")
+        model = build_model(adapter, :utf8_guard)
+
+        ["('é' = 'é')", "(name = 'é' OR 1 = 1)", "(')' = ')')"].each do |sql|
+          expect { model.where(ValueRecord::SqlExpression.new(sql)).delete_all }.to raise_error(ArgumentError, /allow_unfiltered/)
+        end
+        expect(model.count).to eq(2)
+      end
+    end
+
+    it "tracks dirty changes between 1D and 2D jsonb[] shapes and keeps DimensionalArray private" do
+      expect { ValueRecord::Types::ArrayCodec::DimensionalArray }.to raise_error(NameError)
+
+      with_isolated_schema do |adapter, conn|
+        conn.exec("CREATE TABLE j_shape (id BIGSERIAL PRIMARY KEY, docs JSONB[])")
+        conn.exec("INSERT INTO j_shape (docs) VALUES ('{{1,2},{3,4}}'::jsonb[])")
+        model = build_model(adapter, :j_shape)
+
+        rec = model.first
+        edited = rec.with(docs: [[1, 2], [3, 4]])
+        expect(edited.changed?(:docs)).to be(true)
+        saved = model.update!(edited)
+        ndims = conn.exec_params("SELECT array_ndims(docs) FROM j_shape WHERE id = $1", [saved.id]).getvalue(0, 0).to_i
+        expect(ndims).to eq(1)
+      end
+    end
+
+    it "rejects borrowed ConnectionProvider reuse after fork" do
+      skip "Process.fork is unavailable" unless Process.respond_to?(:fork)
+
+      with_isolated_schema do |adapter, _conn|
+        expect(adapter.execute("SELECT 1").rows).to eq([[1]])
+        read_io, write_io = IO.pipe
+        pid = Process.fork do
+          read_io.close
+          result = begin
+            adapter.execute("SELECT 1")
+            "unexpected_ok"
+          rescue ValueRecord::ConnectionClosedError
+            "closed_error"
+          end
+          write_io.write(result)
+          write_io.close
+          exit!(0)
+        end
+        write_io.close
+        child_result = read_io.read
+        read_io.close
+        Process.wait(pid)
+
+        expect(child_result).to eq("closed_error")
+        expect(adapter.execute("SELECT 2").rows).to eq([[2]])
+      end
+    end
+
+    it "memoizes dimensioned and dynamic ArrayCodec instances in Registry and aligns JsonCodec MAX_DEPTH with JSON" do
+      registry = ValueRecord::Types.default_registry
+      col = ValueRecord::Schema::ColumnMetadata.new(
+        name: :matrix, position: 1, oid: 3807, sql_type: "jsonb[]",
+        type_name: "_jsonb", type_modifier: -1, nullable: true,
+        default_sql: nil, identity: nil, generated: nil, generated_sql: nil,
+        primary_key: false, dimensions: 2
+      )
+      expect(registry.for_column(col)).to equal(registry.for_column(col))
+      expect(registry.resolve_or_nil(type_name: "_citext")).to equal(registry.resolve_or_nil(type_name: "_citext"))
+
+      json_codec = ValueRecord::Types::JsonCodec.new(:jsonb)
+      ok_val = 1
+      100.times { ok_val = [ok_val] }
+      expect(json_codec.serialize(ok_val)).to be_a(String)
+
+      too_deep = 1
+      101.times { too_deep = [too_deep] }
+      expect { json_codec.cast(too_deep) }.to raise_error(ValueRecord::Types::CastError)
+    end
+
+    it "normalizes bpchar spaces without stripping tabs and rounds numeric(p,s) conflict keys in upsert_all" do
+      with_isolated_schema do |adapter, conn|
+        conn.exec("CREATE TABLE nit_num (id BIGSERIAL PRIMARY KEY, k NUMERIC(10, 2) NOT NULL UNIQUE, v TEXT NOT NULL)")
+        num_model = build_model(adapter, :nit_num)
+        expect do
+          num_model.upsert_all([{k: BigDecimal("1.231"), v: "1"}, {k: BigDecimal("1.234"), v: "2"}], unique_by: :k, batch_size: 1)
+        end.to raise_error(ArgumentError)
+        expect do
+          num_model.upsert_all([{k: BigDecimal("-0.0"), v: "1"}, {k: BigDecimal("0.0"), v: "2"}], unique_by: :k, batch_size: 1)
+        end.to raise_error(ArgumentError)
+
+        conn.exec("CREATE TABLE nit_bp (k CHAR(4) PRIMARY KEY, v TEXT NOT NULL)")
+        conn.exec("INSERT INTO nit_bp (k, v) VALUES ('a\t', 'tab'), ('a ', 'space')")
+        bp_model = build_model(adapter, :nit_bp, primary_key: :k)
+        found = bp_model.find(["a\t  ", "a   "])
+        expect(found.map(&:v)).to eq(["tab", "space"])
+      end
+    end
+  end
 end

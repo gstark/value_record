@@ -180,7 +180,7 @@ module ValueRecord
           raise ConnectionTimeoutError, "Connection checkout timed out" if remaining <= 0
 
           Thread.handle_interrupt(Object => :immediate) do
-            @available.wait(@mutex, remaining)
+            @available.wait(@mutex, [remaining, 0.05].min)
           end
           reset_on_fork!
         end

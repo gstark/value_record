@@ -237,7 +237,7 @@ module ValueRecord
 
         case equivalence
         when :citext then key.downcase
-        when :bpchar then key.rstrip
+        when :bpchar then key.sub(/ +\z/, "")
         else key
         end
       end

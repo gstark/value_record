@@ -15,6 +15,7 @@ module ValueRecord
         SELECT n.nspname, c.relname, c.relkind, a.attname, a.attnum,
                a.atttypid::bigint AS oid, a.atttypmod, a.attndims, t.typname,
                pg_catalog.format_type(a.atttypid, a.atttypmod) AS sql_type,
+               pg_catalog.format_type(a.atttypid, NULL) AS base_sql_type,
                NOT a.attnotnull AS nullable, a.attidentity, a.attgenerated,
                pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS expression,
                pk.ordinality AS key_position,
@@ -110,6 +111,7 @@ module ValueRecord
         unique = (%i[view materialized_view].include?(relation_kind) ? nil : row["is_unique"] == true)
         ColumnMetadata.new(
           name:, position: row["attnum"], oid: row["oid"], sql_type: row["sql_type"],
+          base_sql_type: row["base_sql_type"],
           type_name: row["typname"], type_modifier: row["atttypmod"], nullable: row["nullable"],
           default_sql: (expression unless generated || identity), identity:, generated:,
           generated_sql: (expression if generated), primary_key: name == primary_key,

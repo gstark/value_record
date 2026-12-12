@@ -672,7 +672,16 @@ module ValueRecord
     end
 
     def attribute_values_equal?(current, previous, strict:)
-      return true if strict ? current.eql?(previous) : current == previous
+      if strict
+        return false unless current.instance_of?(previous.class)
+        if defined?(Types::ArrayCodec) && Types::ArrayCodec.dimensional_array?(current) &&
+            Types::ArrayCodec.pg_dimensions(current) != Types::ArrayCodec.pg_dimensions(previous)
+          return false
+        end
+        return true if current.eql?(previous)
+      elsif current == previous
+        return true
+      end
       if nan_value?(current) && nan_value?(previous)
         return strict ? current.instance_of?(previous.class) : true
       end

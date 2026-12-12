@@ -64,7 +64,7 @@ module ValueRecord
           value
         elsif defined?(Types::Codec) && value.is_a?(Types::Codec) && value.frozen?
           value
-        elsif defined?(Types::ArrayCodec::DimensionalArray) && value.is_a?(Types::ArrayCodec::DimensionalArray) && value.frozen?
+        elsif defined?(Types::ArrayCodec) && Types::ArrayCodec.dimensional_array?(value) && value.frozen?
           value
         else
           COMPOSITE
@@ -94,7 +94,7 @@ module ValueRecord
         when IO, Mutex, Thread, Fiber, Proc, Method, UnboundMethod, Binding
           raise TypeError, "unsupported record value: #{value.class}"
         when Array
-          if defined?(Types::ArrayCodec::DimensionalArray) && value.is_a?(Types::ArrayCodec::DimensionalArray) && value.frozen?
+          if defined?(Types::ArrayCodec) && Types::ArrayCodec.dimensional_array?(value) && value.frozen?
             return value
           end
 

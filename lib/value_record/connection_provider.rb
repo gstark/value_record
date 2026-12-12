@@ -128,6 +128,8 @@ module ValueRecord
       @owner_id = nil
       @owner_ref = nil
       @depth = 0
+      # A borrowed PG::Connection socket belongs to the parent process and must not be reused after fork.
+      @closed = true
       @available = ConditionVariable.new
     end
 
@@ -137,7 +139,25 @@ module ValueRecord
       @owner_id = nil
       @owner_ref = nil
       @depth = 0
+      rollback_abandoned_vr_transaction!
       @available.broadcast
+    end
+
+    def rollback_abandoned_vr_transaction!
+      return if disconnected? || @connection.nil? || @connection.frozen?
+      return unless @connection.instance_variable_defined?(:@vr_opened_tx) &&
+        @connection.instance_variable_get(:@vr_opened_tx)
+
+      if defined?(::PG::PQTRANS_INTRANS) && @connection.respond_to?(:transaction_status)
+        status = @connection.transaction_status
+        if status == ::PG::PQTRANS_INTRANS || status == ::PG::PQTRANS_INERROR
+          @connection.exec("ROLLBACK")
+        end
+      end
+    rescue ::PG::Error
+      nil
+    ensure
+      @connection.instance_variable_set(:@vr_opened_tx, false) if @connection && !@connection.frozen?
     end
 
     def acquire(previous_owners)
@@ -149,7 +169,7 @@ module ValueRecord
         reap_abandoned_owner!
         while @owner_id && @owner_id != existing_id && !@closed && !disconnected?
           Thread.handle_interrupt(Object => :immediate) do
-            @available.wait(@mutex)
+            @available.wait(@mutex, 0.05)
           end
           reset_on_fork!
           reap_abandoned_owner!

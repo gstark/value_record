@@ -26,7 +26,7 @@ module ValueRecord
     JSON_NULL = JsonNull.new.freeze
 
     class JsonCodec < Codec
-      MAX_DEPTH = 256
+      MAX_DEPTH = 100
       private_constant :MAX_DEPTH
 
       def initialize(type_name = :jsonb)
@@ -73,8 +73,6 @@ module ValueRecord
       end
 
       def normalize_value(value, field:, visiting:, memo:, depth:)
-        raise CastError.new(type_name:, field:) if depth > MAX_DEPTH
-
         case value
         when nil, true, false, Integer
           value
@@ -83,10 +81,14 @@ module ValueRecord
         when String
           normalize_string(value, field:)
         when Array
+          raise CastError.new(type_name:, field:) if depth >= MAX_DEPTH
+
           visit(value, visiting, memo) do
             value.map { |item| normalize_value(item, field:, visiting:, memo:, depth: depth + 1) }.freeze
           end
         when Hash
+          raise CastError.new(type_name:, field:) if depth >= MAX_DEPTH
+
           normalize_hash(value, field:, visiting:, memo:, depth:)
         else
           # Inside a JSON container there is no SQL NULL vs JSON null distinction.

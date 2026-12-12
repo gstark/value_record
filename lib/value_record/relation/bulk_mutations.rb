@@ -273,13 +273,35 @@ module ValueRecord
 
       def balanced_outer_parens?(text)
         depth = 0
+        in_single = false
+        in_double = false
         i = 0
         len = text.length
         while i < len
-          ch = text.getbyte(i)
-          if ch == 40
+          ch = text[i]
+          if in_single
+            if ch == "'"
+              if text[i + 1] == "'"
+                i += 2
+                next
+              end
+              in_single = false
+            end
+          elsif in_double
+            if ch == '"'
+              if text[i + 1] == '"'
+                i += 2
+                next
+              end
+              in_double = false
+            end
+          elsif ch == "'"
+            in_single = true
+          elsif ch == '"'
+            in_double = true
+          elsif ch == "("
             depth += 1
-          elsif ch == 41
+          elsif ch == ")"
             depth -= 1
             return false if depth == 0 && i < len - 1
             return false if depth < 0

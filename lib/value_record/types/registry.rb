@@ -6,10 +6,15 @@ require "value_record/types/errors"
 module ValueRecord
   module Types
     class Registry
+      DYNAMIC_CACHE_LIMIT = 256
+      private_constant :DYNAMIC_CACHE_LIMIT
+
       def initialize(codecs = {})
         raise ArgumentError, "Expected frozen codecs" unless codecs.values.all?(&:frozen?)
 
         @codecs = codecs.dup.freeze
+        @dynamic_mutex = Mutex.new
+        @dynamic_codecs = {}
         freeze
       end
 
@@ -35,7 +40,7 @@ module ValueRecord
       def for_column(column)
         codec = resolve!(type_name: column.type_name, oid: column.oid)
         if codec.is_a?(ArrayCodec) && codec.json_element? && column.respond_to?(:dimensions) && column.dimensions > 1
-          codec.with_dimensions(column.dimensions)
+          memoize_dynamic_codec([codec.object_id, column.dimensions]) { codec.with_dimensions(column.dimensions) }
         else
           codec
         end
@@ -49,7 +54,18 @@ module ValueRecord
         element_codec = @codecs[name.delete_prefix("_")]
         return unless element_codec && !element_codec.is_a?(ArrayCodec)
 
-        ArrayCodec.new(element_codec:, type_name: name)
+        memoize_dynamic_codec(name) { ArrayCodec.new(element_codec:, type_name: name) }
+      end
+
+      def memoize_dynamic_codec(key)
+        @dynamic_mutex.synchronize do
+          cached = @dynamic_codecs[key]
+          return cached if cached
+
+          built = yield
+          @dynamic_codecs.shift while @dynamic_codecs.size >= DYNAMIC_CACHE_LIMIT
+          @dynamic_codecs[key.is_a?(String) ? -key : key] = built
+        end
       end
     end
   end
