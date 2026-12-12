@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "value_record/errors"
+require "value_record/value_freezer"
 
 module ValueRecord
   class SchemaNotLoadedError < Error
@@ -56,7 +57,7 @@ module ValueRecord
           raise SchemaNotLoadedError, "schema not loaded for #{label}; bind schema or declare fields"
         end
 
-        attributes = coerce_new_attributes(positional, keyword)
+        attributes = ValueFreezer.freeze_attributes(coerce_new_attributes(positional, keyword))
         allocate_record(attributes, baseline: nil, persisted: false)
       end
 
@@ -105,7 +106,7 @@ module ValueRecord
             raise ArgumentError, "wrong number of arguments (given #{positional.length}, expected #{members.length})"
           end
 
-          return members.zip(positional).to_h.freeze
+          return members.zip(positional).to_h
         end
 
         unknown = keyword.keys - members
@@ -113,7 +114,7 @@ module ValueRecord
           raise ArgumentError, "unknown attribute#{"s" if unknown.length > 1}: #{unknown.map(&:inspect).join(", ")}"
         end
 
-        members.each_with_object({}) { |key, hash| hash[key] = keyword.fetch(key, nil) }.freeze
+        members.each_with_object({}) { |key, hash| hash[key] = keyword.fetch(key, nil) }
       end
 
       def allocate_record(attributes, baseline:, persisted:)
@@ -140,7 +141,7 @@ module ValueRecord
       end
 
       def normalize_snapshot_attributes(attributes)
-        attributes.transform_keys(&:to_sym).freeze
+        ValueFreezer.freeze_attributes(attributes.transform_keys(&:to_sym))
       end
 
       def attribute_readers_module
@@ -183,13 +184,13 @@ module ValueRecord
     end
 
     def to_h(&block)
-      return @attributes.to_h(&block) if block
+      return ValueFreezer.freeze_copy(@attributes.to_h(&block)) if block
 
       @attributes
     end
 
     def deconstruct
-      @attributes.values
+      @attributes.values.freeze
     end
 
     def deconstruct_keys(keys)
@@ -198,7 +199,7 @@ module ValueRecord
         raise TypeError, "wrong argument type #{keys.class} (expected Array or nil)"
       end
 
-      @attributes.slice(*keys)
+      @attributes.slice(*keys).freeze
     end
 
     def ==(other)
@@ -253,9 +254,9 @@ module ValueRecord
     end
 
     def initialize_record(attributes, baseline, persisted)
-      @attributes = attributes.freeze
+      @attributes = attributes
       @members = @attributes.keys.freeze
-      @baseline = baseline&.freeze
+      @baseline = baseline
       @persisted = persisted
       freeze
     end
