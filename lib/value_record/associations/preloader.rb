@@ -121,36 +121,42 @@ module ValueRecord
         distinct_keys = keys.compact.uniq
 
         if reflection.has_many?
-          load_collection(reflection, target_key, keys, distinct_keys, node.children, loaded)
+          load_collection(reflection, owner_key, target_key, keys, distinct_keys, node.children, loaded)
         else
-          load_singular(reflection, target_key, keys, distinct_keys, node.children, loaded)
+          load_singular(reflection, owner_key, target_key, keys, distinct_keys, node.children, loaded)
         end
       end
 
-      def load_collection(reflection, target_key, keys, distinct_keys, child_plan, loaded)
+      def load_collection(reflection, owner_key, target_key, keys, distinct_keys, child_plan, loaded)
         children = fetch_collection_targets(reflection, target_key, distinct_keys)
         unless child_plan.empty? || children.empty?
           children = preload_plan(children, reflection.target_class, child_plan)
         end
 
+        case_insensitive = !children.empty? && case_insensitive_join?(reflection, owner_key, target_key)
         grouped = {}
-        children.each { |child| (grouped[child.to_h.fetch(target_key)] ||= []) << child }
+        children.each do |child|
+          lookup = normalize_join_key(child.to_h.fetch(target_key), case_insensitive)
+          (grouped[lookup] ||= []) << child
+        end
         grouped.each_value(&:freeze)
 
         keys.each_with_index do |key, i|
-          loaded[i][reflection.name] = key.nil? ? EMPTY_COLLECTION : grouped.fetch(key, EMPTY_COLLECTION)
+          lookup = normalize_join_key(key, case_insensitive)
+          loaded[i][reflection.name] = key.nil? ? EMPTY_COLLECTION : grouped.fetch(lookup, EMPTY_COLLECTION)
         end
       end
 
-      def load_singular(reflection, target_key, keys, distinct_keys, child_plan, loaded)
-        index = targets_by_key(reflection, target_key, distinct_keys)
+      def load_singular(reflection, owner_key, target_key, keys, distinct_keys, child_plan, loaded)
+        index, case_insensitive = targets_by_key(reflection, owner_key, target_key, distinct_keys)
         unless child_plan.empty? || index.empty?
           preloaded = preload_plan(index.values, reflection.target_class, child_plan)
           index = index.keys.zip(preloaded).to_h
         end
 
         keys.each_with_index do |key, i|
-          loaded[i][reflection.name] = key.nil? ? nil : index[key]
+          lookup = normalize_join_key(key, case_insensitive)
+          loaded[i][reflection.name] = key.nil? ? nil : index[lookup]
         end
       end
 
@@ -169,14 +175,19 @@ module ValueRecord
         fetched
       end
 
-      def targets_by_key(reflection, target_key, keys)
-        return {} if keys.empty?
+      def targets_by_key(reflection, owner_key, target_key, keys)
+        return [{}, false] if keys.empty?
 
         target_class = queryable_target_class(reflection)
         index = {}
+        case_insensitive = nil
         keys.each_slice(@batch_size) do |batch|
-          target_class.where(target_key => batch).to_a.each do |target|
-            key = target.to_h.fetch(target_key)
+          rows = target_class.where(target_key => batch).to_a
+          if case_insensitive.nil? && !rows.empty?
+            case_insensitive = case_insensitive_join?(reflection, owner_key, target_key)
+          end
+          rows.each do |target|
+            key = normalize_join_key(target.to_h.fetch(target_key), case_insensitive)
             # has_one permits at most one row. Query order must never select a winner.
             if reflection.has_one? && index.key?(key)
               raise AmbiguousHasOneError, "multiple #{target_class} rows for #{reflection.owner_class}.#{reflection.name}"
@@ -184,7 +195,25 @@ module ValueRecord
             index[key] = target
           end
         end
-        index
+        [index, case_insensitive == true]
+      end
+
+      def case_insensitive_join?(reflection, owner_key, target_key)
+        safe_column_type(reflection.owner_class, owner_key) == "citext" ||
+          safe_column_type(reflection.target_class, target_key) == "citext"
+      end
+
+      def safe_column_type(model, column_name)
+        return nil unless model.respond_to?(:table_metadata)
+        return nil if model.respond_to?(:adapter) && model.adapter.nil?
+
+        model.table_metadata&.column(column_name)&.type_name
+      rescue Schema::SchemaError, ConfigurationError
+        nil
+      end
+
+      def normalize_join_key(key, case_insensitive)
+        (case_insensitive && key.is_a?(String)) ? key.downcase : key
       end
 
       def queryable_target_class(reflection)

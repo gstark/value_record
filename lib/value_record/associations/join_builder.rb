@@ -12,7 +12,8 @@ module ValueRecord
     class JoinBuilder
       JOIN_CLASSES = {inner: Arel::Nodes::InnerJoin, left: Arel::Nodes::OuterJoin}.freeze
       EMPTY_PATH = [].freeze
-      private_constant :JOIN_CLASSES, :EMPTY_PATH
+      MAX_ALIAS_BYTES = 63
+      private_constant :JOIN_CLASSES, :EMPTY_PATH, :MAX_ALIAS_BYTES
 
       def self.frozen_relation?(relation)
         case relation
@@ -196,16 +197,30 @@ module ValueRecord
         association_segment = reflection.has_many? ? reflection.name.to_s : Naming.pluralize(reflection.name.to_s)
         # An alias must be a single identifier even when its parent is schema-qualified.
         parent_table_name = real_table_name(parent_table).tr(".", "_")
-        base_alias = "#{association_segment}_#{parent_table_name}"
+        base_alias = truncate_identifier("#{association_segment}_#{parent_table_name}", MAX_ALIAS_BYTES)
         return base_alias unless used_names.key?(base_alias)
 
         suffix = 2
         loop do
-          candidate = "#{base_alias}_#{suffix}"
+          tag = "_#{suffix}"
+          prefix = truncate_identifier(base_alias, MAX_ALIAS_BYTES - tag.bytesize)
+          candidate = "#{prefix}#{tag}"
           return candidate unless used_names.key?(candidate)
 
           suffix += 1
         end
+      end
+
+      def truncate_identifier(name, max_bytes)
+        return name if name.bytesize <= max_bytes
+
+        result = +""
+        name.each_char do |ch|
+          break if result.bytesize + ch.bytesize > max_bytes
+
+          result << ch
+        end
+        result
       end
 
       def real_table_name(relation)
