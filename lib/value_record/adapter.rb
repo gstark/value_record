@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "weakref"
+
 module ValueRecord
   class Adapter
     DEFAULT_PREPARED_STATEMENT_LIMIT = 1000
@@ -433,19 +435,21 @@ module ValueRecord
       return false if connection.respond_to?(:finished?) && connection.finished?
       return false unless connection.respond_to?(:transaction_status)
 
-      if !connection.frozen? && connection.instance_variable_defined?(:@vr_opened_tx) &&
-          connection.instance_variable_get(:@vr_opened_tx)
-        rollback_leaked_vr_transaction!(connection)
-        return false
+      if !connection.frozen? && connection.instance_variable_defined?(:@vr_tx_frame_ref)
+        ref = connection.instance_variable_get(:@vr_tx_frame_ref)
+        if ref && !ref.weakref_alive?
+          rollback_leaked_vr_transaction!(connection)
+          return false
+        end
       end
 
       connection.transaction_status == ::PG::PQTRANS_INTRANS
     end
 
-    def mark_vr_transaction_state(connection, opened)
+    def mark_vr_transaction_state(connection, frame)
       return if connection.nil? || connection.frozen?
 
-      connection.instance_variable_set(:@vr_opened_tx, opened)
+      connection.instance_variable_set(:@vr_tx_frame_ref, frame ? WeakRef.new(frame) : nil)
     end
 
     def rollback_leaked_vr_transaction!(connection)
@@ -456,7 +460,7 @@ module ValueRecord
     rescue ::PG::Error
       nil
     ensure
-      mark_vr_transaction_state(connection, false)
+      mark_vr_transaction_state(connection, nil)
     end
 
     def join_transaction(stack)
@@ -473,8 +477,8 @@ module ValueRecord
 
     def run_transaction(stack, connection:, savepoint: nil, isolation: nil)
       execute_transaction_control(savepoint ? "SAVEPOINT #{savepoint}" : BEGIN_SQL.fetch(isolation))
-      mark_vr_transaction_state(connection, true) unless savepoint
       frame = Transaction.new(false, 0, connection, Process.pid, Thread.current)
+      mark_vr_transaction_state(connection, frame) unless savepoint
       stack.push(frame)
       begin
         value = yield
@@ -506,7 +510,7 @@ module ValueRecord
         end
 
         execute_transaction_control_on(connection, "ROLLBACK")
-        mark_vr_transaction_state(connection, false)
+        mark_vr_transaction_state(connection, nil)
         flush_prepared_deallocations(connection)
         raise TransactionError, "PostgreSQL transaction was aborted and rolled back"
       end
@@ -517,7 +521,7 @@ module ValueRecord
         safe = error.class.new(error.message, sqlstate: error.sqlstate, constraint_name: error.constraint_name)
         raise safe, cause: nil
       ensure
-        mark_vr_transaction_state(connection, false) unless savepoint
+        mark_vr_transaction_state(connection, nil) unless savepoint
       end
       flush_prepared_deallocations(connection) unless savepoint
       if !savepoint && cmd_status == "ROLLBACK"
@@ -560,7 +564,7 @@ module ValueRecord
       end
       raise unless preserve_error
     ensure
-      mark_vr_transaction_state(connection, false) unless savepoint
+      mark_vr_transaction_state(connection, nil) unless savepoint
     end
 
     def execute_transaction_control(sql)
