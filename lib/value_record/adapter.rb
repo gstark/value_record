@@ -5,7 +5,14 @@ module ValueRecord
     DEFAULT_PREPARED_STATEMENT_LIMIT = 1000
     EMPTY_BINDS = [].freeze
     SPECIAL_FLOATS = {"Infinity" => Float::INFINITY, "-Infinity" => -Float::INFINITY, "NaN" => Float::NAN}.freeze
-    Transaction = Struct.new(:rollback_only, :savepoint_count, :connection)
+    Transaction = Struct.new(:rollback_only, :savepoint_count, :connection, :pid, :thread)
+    SAVEPOINT_MUTEX = Mutex.new
+    @next_savepoint_id = 0
+
+    def self.next_savepoint_name
+      id = SAVEPOINT_MUTEX.synchronize { @next_savepoint_id += 1 }
+      "value_record_sp_#{id}"
+    end
     BEGIN_SQL = {
       nil => "BEGIN",
       :read_committed => "BEGIN ISOLATION LEVEL READ COMMITTED",
@@ -98,14 +105,29 @@ module ValueRecord
       end
 
       def safe_deallocate(connection, name)
-        result = connection.exec("DEALLOCATE #{name}")
-        result&.clear
+        if connection.transaction_status == ::PG::PQTRANS_INTRANS
+          sp = "__vr_dealloc_#{@prefix}_#{@counter}"
+          connection.exec("SAVEPOINT #{sp}")&.clear
+          begin
+            connection.exec("DEALLOCATE #{name}")&.clear
+            connection.exec("RELEASE SAVEPOINT #{sp}")&.clear
+          rescue ::PG::Error
+            begin
+              connection.exec("ROLLBACK TO SAVEPOINT #{sp}")&.clear
+              connection.exec("RELEASE SAVEPOINT #{sp}")&.clear
+            rescue ::PG::Error
+              nil
+            end
+          end
+        else
+          connection.exec("DEALLOCATE #{name}")&.clear
+        end
       rescue ::PG::Error
         nil
       end
     end
     private_constant :DEFAULT_PREPARED_STATEMENT_LIMIT, :EMPTY_BINDS, :SPECIAL_FLOATS, :Transaction, :BEGIN_SQL,
-      :PreparedStatementCache
+      :PreparedStatementCache, :SAVEPOINT_MUTEX
 
     def self.from_config(config, connector: nil, subscriber: nil, prepared_statements: nil, prepared_statement_limit: nil)
       resolved = config.is_a?(Hash) ? Config.new(**config) : config
@@ -154,9 +176,6 @@ module ValueRecord
       @prepared_mutex = Mutex.new
       @instrumentation = Instrumentation::Bus.new
       @instrumentation.subscribe(subscriber) if subscriber
-      @transactions = {}
-      @transaction_mutex = Mutex.new
-      @pid = Process.pid
       @default_schema_cache = nil
       @schema_cache_mutex = Mutex.new
     end
@@ -215,23 +234,26 @@ module ValueRecord
         return join_transaction(stack, &block) unless requires_new
 
         stack.first.savepoint_count += 1
-        return run_transaction(stack, connection: stack.first.connection, savepoint: "value_record_sp_#{stack.first.savepoint_count}", &block)
+        return run_transaction(stack, connection: stack.first.connection, savepoint: self.class.next_savepoint_name, &block)
       end
 
       with_connection do |connection|
-        stack = []
-        owner = Fiber.current
-        @transaction_mutex.synchronize do
-          reset_transactions_on_fork!
-          @transactions[owner] = stack
+        external_tx = external_transaction_active?(connection)
+        if external_tx && isolation
+          raise TransactionError, "Cannot change isolation in a nested transaction"
         end
+        if transaction_aborted_on_connection?(connection)
+          raise TransactionError, "PostgreSQL transaction is already aborted"
+        end
+
+        stack = []
+        previous_tx = Fiber[:value_record_transactions]
+        set_transaction_stack(previous_tx, stack)
         begin
-          run_transaction(stack, connection:, isolation:, &block)
+          savepoint = external_tx ? self.class.next_savepoint_name : nil
+          run_transaction(stack, connection:, savepoint:, isolation: (external_tx ? nil : isolation), &block)
         ensure
-          @transaction_mutex.synchronize do
-            reset_transactions_on_fork!
-            @transactions.delete(owner)
-          end
+          Fiber[:value_record_transactions] = previous_tx
         end
       end
     end
@@ -360,7 +382,7 @@ module ValueRecord
     end
 
     def deallocate_borrowed_statements
-      with_connection do |connection|
+      provider.try_with_connection do |connection|
         next unless defined?(::PG::Connection) && connection.instance_of?(::PG::Connection)
 
         cache = @prepared_mutex.synchronize { @prepared_caches[connection] }
@@ -371,17 +393,26 @@ module ValueRecord
     end
 
     def transaction_stack
-      @transaction_mutex.synchronize do
-        reset_transactions_on_fork!
-        @transactions[Fiber.current]
+      stack = Fiber[:value_record_transactions]&.[](object_id)
+      return nil unless stack
+      if !stack.empty? && (stack.first.pid != Process.pid || !stack.first.thread.equal?(Thread.current))
+        return nil
       end
+
+      stack
     end
 
-    def reset_transactions_on_fork!
-      return if @pid == Process.pid
+    def set_transaction_stack(previous_tx, stack)
+      updated = previous_tx ? previous_tx.dup : {}
+      updated[object_id] = stack
+      Fiber[:value_record_transactions] = updated.freeze
+    end
 
-      @pid = Process.pid
-      @transactions.clear
+    def external_transaction_active?(connection)
+      return false unless defined?(::PG::PQTRANS_INTRANS)
+      return false if connection.respond_to?(:finished?) && connection.finished?
+
+      connection.respond_to?(:transaction_status) && connection.transaction_status == ::PG::PQTRANS_INTRANS
     end
 
     def join_transaction(stack)
@@ -398,7 +429,7 @@ module ValueRecord
 
     def run_transaction(stack, connection:, savepoint: nil, isolation: nil)
       execute_transaction_control(savepoint ? "SAVEPOINT #{savepoint}" : BEGIN_SQL.fetch(isolation))
-      frame = Transaction.new(false, 0, connection)
+      frame = Transaction.new(false, 0, connection, Process.pid, Thread.current)
       stack.push(frame)
       begin
         value = yield
@@ -434,7 +465,12 @@ module ValueRecord
         raise TransactionError, "PostgreSQL transaction was aborted and rolled back"
       end
 
-      cmd_status = execute_transaction_control(savepoint ? "RELEASE SAVEPOINT #{savepoint}" : "COMMIT")
+      cmd_status = begin
+        execute_transaction_control(savepoint ? "RELEASE SAVEPOINT #{savepoint}" : "COMMIT")
+      rescue ConstraintViolation => error
+        safe = error.class.new(error.message, sqlstate: error.sqlstate, constraint_name: error.constraint_name)
+        raise safe, cause: nil
+      end
       flush_prepared_deallocations(connection) unless savepoint
       if !savepoint && cmd_status == "ROLLBACK"
         raise TransactionError, "PostgreSQL transaction was aborted and rolled back"

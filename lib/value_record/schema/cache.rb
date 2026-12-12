@@ -3,7 +3,7 @@
 module ValueRecord
   module Schema
     class Cache
-      Flight = Struct.new(:condition, :generation, :done, :completed, :value, :error)
+      Flight = Struct.new(:condition, :generation, :done, :completed, :value, :error, :owner)
       private_constant :Flight
 
       def self.for_adapter(adapter, default_schema: nil)
@@ -18,19 +18,26 @@ module ValueRecord
         @in_flight = {}
         @generation = 0
         @mutex = Mutex.new
+        @pid = Process.pid
       end
 
       def fetch(table_name, schema: nil, primary_key: nil)
         if schema.nil? && primary_key.nil?
           fast_key = table_name.is_a?(Symbol) ? table_name.name : table_name
           if fast_key.is_a?(String)
-            hit = @mutex.synchronize { @fast_entries[fast_key] }
+            hit = @mutex.synchronize do
+              reset_on_fork!
+              @fast_entries[fast_key]
+            end
             return hit if hit
           end
         end
 
         key = normalize_key(table_name, schema, primary_key)
-        hit = @mutex.synchronize { @entries[key] }
+        hit = @mutex.synchronize do
+          reset_on_fork!
+          @entries[key]
+        end
         return hit if hit
 
         resolved_schema, name, normalized_pk = key
@@ -42,12 +49,13 @@ module ValueRecord
 
           Thread.handle_interrupt(Object => :never) do
             @mutex.synchronize do
+              reset_on_fork!
               return @entries[key] if @entries.key?(key)
 
               if (existing = @in_flight[key])
-                if @introspector.respond_to?(:connection_held?) && @introspector.connection_held?
-                  # Current fiber already owns a connection (e.g. borrowed connection or pool_size=1).
-                  # Waiting on another flight would AB-BA deadlock if that flight awaits our connection.
+                if existing.owner == Fiber.current ||
+                    (@introspector.respond_to?(:connection_held?) && @introspector.connection_held?)
+                  # Current fiber already owns this flight or a connection; waiting would deadlock.
                   bypass_generation = @generation
                 else
                   flight = existing
@@ -55,9 +63,10 @@ module ValueRecord
                   Thread.handle_interrupt(Object => :immediate) do
                     flight.condition.wait(@mutex) until flight.done
                   end
+                  reset_on_fork!
                 end
               else
-                flight = Flight.new(ConditionVariable.new, @generation, false, false, nil, nil)
+                flight = Flight.new(ConditionVariable.new, @generation, false, false, nil, nil, Fiber.current)
                 @in_flight[key] = flight
                 owner = true
               end
@@ -67,7 +76,11 @@ module ValueRecord
           end
 
           return fetch_direct(key, resolved_schema, name, normalized_pk, bypass_generation) unless bypass_generation.nil?
-          raise flight.error if flight.error
+          if flight.error
+            raise flight.error if flight.error.is_a?(StandardError)
+
+            next
+          end
           return flight.value if flight.completed
         end
       end
@@ -122,6 +135,13 @@ module ValueRecord
       end
 
       private
+
+      def reset_on_fork!
+        return if @pid == Process.pid
+
+        @pid = Process.pid
+        @in_flight.clear
+      end
 
       def store_entry!(key, metadata)
         @entries[key] = metadata

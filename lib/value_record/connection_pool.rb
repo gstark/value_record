@@ -1,7 +1,12 @@
 # frozen_string_literal: true
 
+require "weakref"
+
 module ValueRecord
   class ConnectionPool
+    OwnerToken = Struct.new(:thread)
+    private_constant :OwnerToken
+
     def initialize(config, connector: nil)
       raise ConfigurationError, "Expected a ValueRecord::Config" unless config.is_a?(Config)
 
@@ -11,6 +16,7 @@ module ValueRecord
       @available = ConditionVariable.new
       @idle = []
       @owners = {}
+      @owner_refs = {}
       @closed = false
       @pid = Process.pid
     end
@@ -18,21 +24,33 @@ module ValueRecord
     def with_connection
       raise ArgumentError, "A block is required" unless block_given?
 
-      owner = Fiber.current
-      current = @mutex.synchronize do
-        reset_on_fork!
-        ensure_open!
-        @owners[owner]
+      existing_token = current_owner_token
+      current = if existing_token
+        @mutex.synchronize do
+          reset_on_fork!
+          ensure_open!
+          @owners[existing_token.object_id]
+        end
+      else
+        @mutex.synchronize do
+          reset_on_fork!
+          ensure_open!
+          nil
+        end
       end
       # Only the outer call owns the matching checkin.
       return yield current if current
 
+      owner_token = OwnerToken.new(Thread.current)
+      owner_id = owner_token.object_id
       connection = nil
       reserved = false
+      previous_owners = Fiber[:value_record_owners]
       Thread.handle_interrupt(Object => :never) do
         # Reserve capacity before doing driver I/O outside the lock.
-        connection = reserve(owner)
+        connection = reserve(owner_id, owner_token)
         reserved = true
+        set_owner_token(previous_owners, owner_token)
         Thread.handle_interrupt(Object => :immediate) do
           if connection && !usable?(connection)
             discard(connection)
@@ -44,12 +62,13 @@ module ValueRecord
           @mutex.synchronize do
             reset_on_fork!
             ensure_open!
-            @owners[owner] = connection
+            @owners[owner_id] = connection
           end
           yield connection
         end
       ensure
-        checkin(connection, owner) if reserved
+        restore_owner_token(previous_owners) if reserved
+        checkin(connection, owner_id) if reserved
       end
     end
 
@@ -58,20 +77,24 @@ module ValueRecord
     end
 
     def held_by_current_thread?
+      token = current_owner_token
+      return false unless token
+
       @mutex.synchronize do
         reset_on_fork!
-        !@owners[Fiber.current].nil?
+        !@owners[token.object_id].nil?
       end
     end
 
     def close
-      idle = @mutex.synchronize do
+      to_discard = @mutex.synchronize do
         reset_on_fork!
+        abandoned = collect_abandoned_connections!
         @closed = true
         @available.broadcast
-        @idle.shift(@idle.size)
+        @idle.shift(@idle.size) + abandoned
       end
-      idle.each { |connection| discard(connection) }
+      to_discard.each { |connection| discard(connection) }
       nil
     end
 
@@ -80,12 +103,16 @@ module ValueRecord
     end
 
     def stats
-      @mutex.synchronize do
+      abandoned = nil
+      result = @mutex.synchronize do
         reset_on_fork!
+        abandoned = collect_abandoned_connections!
         checked_out = @owners.count { |_, connection| connection }
         {size: @idle.size + checked_out, checked_out:,
          idle: @idle.size, pool_size: @config.pool_size}.freeze
       end
+      abandoned&.each { |connection| discard(connection) }
+      result
     end
 
     def inspect
@@ -95,6 +122,36 @@ module ValueRecord
 
     private
 
+    def current_owner_token
+      token = Fiber[:value_record_owners]&.[](object_id)
+      (token && token.thread.equal?(Thread.current)) ? token : nil
+    end
+
+    def set_owner_token(previous_owners, token)
+      updated = previous_owners ? previous_owners.dup : {}
+      updated[object_id] = token
+      Fiber[:value_record_owners] = updated.freeze
+    end
+
+    def restore_owner_token(previous_owners)
+      Fiber[:value_record_owners] = previous_owners
+    end
+
+    def collect_abandoned_connections!
+      return [] if @owner_refs.empty?
+
+      abandoned = []
+      @owner_refs.delete_if do |owner_id, ref|
+        next false if ref.weakref_alive?
+
+        conn = @owners.delete(owner_id)
+        abandoned << conn if conn
+        true
+      end
+      @available.broadcast unless abandoned.empty?
+      abandoned
+    end
+
     def reset_on_fork!
       return if @pid == Process.pid
 
@@ -102,15 +159,21 @@ module ValueRecord
       @pid = Process.pid
       @idle.clear
       @owners.clear
+      @owner_refs.clear
       @available = ConditionVariable.new
     end
 
-    def reserve(owner)
-      @mutex.synchronize do
+    def reserve(owner_id, owner_token = nil)
+      abandoned = []
+      result = @mutex.synchronize do
         reset_on_fork!
+        abandoned.concat(collect_abandoned_connections!)
         deadline = monotonic_time + @config.checkout_timeout
         loop do
           ensure_open!
+          break if @owners.size < @config.pool_size
+
+          abandoned.concat(collect_abandoned_connections!)
           break if @owners.size < @config.pool_size
 
           remaining = deadline - monotonic_time
@@ -121,12 +184,15 @@ module ValueRecord
           end
           reset_on_fork!
         end
-        @owners[owner] = nil
+        @owners[owner_id] = nil
+        @owner_refs[owner_id] = WeakRef.new(owner_token) if owner_token
         @idle.pop
       end
+      abandoned.each { |conn| discard(conn) }
+      result
     end
 
-    def checkin(connection, owner)
+    def checkin(connection, owner_id)
       reusable = false
       if connection
         Thread.handle_interrupt(Object => :immediate) do
@@ -140,7 +206,8 @@ module ValueRecord
           reset_on_fork!
           return
         end
-        @owners.delete(owner)
+        @owners.delete(owner_id)
+        @owner_refs.delete(owner_id)
         reusable = false if @closed
         @idle << connection if reusable
         @available.signal
