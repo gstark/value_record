@@ -8,6 +8,7 @@ module ValueRecord
     module QueryCombinators
       SUPPORTED_CLAUSES = {
         where: :where_clause,
+        select: :select_values,
         order: :order_values,
         limit: :limit_value,
         offset: :offset_value,
@@ -62,11 +63,13 @@ module ValueRecord
         validate_combinable_relation!(other, :merge)
 
         merged_where = freeze_where_clause(@state.where_clause.merge(other.where_clause))
+        merged_selects = other.select_values.empty? ? @state.select_values : (@state.select_values + other.select_values).uniq
         merged_orders = other.order_values.empty? ? @state.order_values : (@state.order_values + other.order_values)
 
         with_state(
           @state.with(
             where_clause: merged_where,
+            select_values: merged_selects,
             order_values: merged_orders,
             limit_value: other.limit_value || limit_value,
             offset_value: other.offset_value || offset_value,

@@ -217,6 +217,14 @@ module ValueRecord
       all.where(*args, **kwargs)
     end
 
+    def select(*columns, **aliases, &block)
+      all.select(*columns, **aliases, &block)
+    end
+
+    def reselect(*columns, **aliases, &block)
+      all.reselect(*columns, **aliases, &block)
+    end
+
     def order(*args, **kwargs)
       all.order(*args, **kwargs)
     end

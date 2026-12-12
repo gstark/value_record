@@ -32,6 +32,11 @@ module ValueRecord
           copy.left = freeze_node(copy.left)
           copy.right = freeze_node(copy.right)
           copy.freeze
+        when Arel::Nodes::Function
+          copy = node.dup
+          copy.expressions = freeze_node(copy.expressions)
+          copy.name = freeze_node(copy.name) if copy.respond_to?(:name=)
+          copy.freeze
         when Arel::Attributes::Attribute
           copy = node.dup
           copy.name = freeze_node(node.name)
@@ -48,19 +53,31 @@ module ValueRecord
     end
     private_constant :NodeFreezer
 
-    QueryState = Data.define(:where_clause, :order_values, :limit_value, :offset_value, :distinct_value, :null_relation) do
+    QueryState = Data.define(:where_clause, :select_values, :order_values, :limit_value, :offset_value, :distinct_value, :null_relation) do
       def self.empty
         @empty ||= new(
           where_clause: WhereClause.empty,
+          select_values: [].freeze,
           order_values: [].freeze,
           limit_value: nil,
           null_relation: false
         )
       end
 
-      def initialize(where_clause:, order_values:, limit_value:, offset_value: nil, distinct_value: nil, null_relation: false)
+      def initialize(
+        where_clause:,
+        order_values:,
+        limit_value:,
+        select_values: [].freeze,
+        offset_value: nil,
+        distinct_value: nil,
+        null_relation: false
+      )
         unless where_clause.is_a?(WhereClause)
           raise ArgumentError, "where_clause must be a ValueRecord::Relation::WhereClause"
+        end
+        unless select_values.is_a?(Array)
+          raise ArgumentError, "select_values must be an Array"
         end
         unless order_values.is_a?(Array)
           raise ArgumentError, "order_values must be an Array"
@@ -74,9 +91,11 @@ module ValueRecord
           raise ArgumentError, "null_relation must be true or false"
         end
 
+        frozen_selects = select_values.map { |node| NodeFreezer.freeze_node(node) }.freeze
         frozen_orders = order_values.map { |node| NodeFreezer.freeze_node(node) }.freeze
         super(
           where_clause: where_clause,
+          select_values: frozen_selects,
           order_values: frozen_orders,
           limit_value: limit_value,
           offset_value: offset_value,
@@ -128,7 +147,8 @@ module ValueRecord
     UNSPECIFIED = Object.new.freeze
     EMPTY_RESULT = [].freeze
     EMPTY_SQL = ""
-    private_constant :UNSPECIFIED, :EMPTY_RESULT, :EMPTY_SQL
+    SAFE_IDENTIFIER = /\A[[:alpha:]_][[:alnum:]_]*\z/
+    private_constant :UNSPECIFIED, :EMPTY_RESULT, :EMPTY_SQL, :SAFE_IDENTIFIER
 
     include FinderMethods
     include QueryCombinators
@@ -146,6 +166,10 @@ module ValueRecord
 
     def where_clause
       @state.where_clause
+    end
+
+    def select_values
+      @state.select_values
     end
 
     def order_values
@@ -180,6 +204,32 @@ module ValueRecord
 
       next_clause = @state.where_clause + WhereClause.new(predicates)
       with_state(@state.with(where_clause: next_clause))
+    end
+
+    def select(*columns, **aliases, &block)
+      if block
+        unless columns.empty? && aliases.empty?
+          raise ArgumentError, "select cannot accept both column arguments and a block"
+        end
+
+        return to_a.select(&block).freeze
+      end
+
+      nodes = build_select_nodes(columns, aliases)
+      if nodes.empty?
+        raise ArgumentError, "select requires at least one column or a block"
+      end
+
+      with_state(@state.with(select_values: @state.select_values + nodes))
+    end
+
+    # Replaces any prior projection (or clears back to SELECT table.* when called
+    # with no arguments). Terminal column pluckers (e.g. #pluck) can replace a
+    # relation's projection cleanly via #reselect or QueryState#select_values.
+    def reselect(*columns, **aliases, &block)
+      raise ArgumentError, "reselect does not accept a block" if block
+
+      with_state(@state.with(select_values: build_select_nodes(columns, aliases)))
     end
 
     def order(*args, **kwargs)
@@ -285,6 +335,7 @@ module ValueRecord
 
     def inspect
       parts = ["model=#{model_label}", "table=#{@table.name.inspect}"]
+      parts << "select=#{@state.select_values.size}" unless @state.select_values.empty?
       parts << "where=#{@state.where_clause.predicates.size}" unless @state.where_clause.empty?
       parts << "order=#{@state.order_values.size}" unless @state.order_values.empty?
       parts << "limit=#{@state.limit_value.inspect}" unless @state.limit_value.nil?
@@ -380,6 +431,154 @@ module ValueRecord
 
     def freeze_node(node)
       NodeFreezer.freeze_node(node)
+    end
+
+    def build_select_nodes(columns, aliases)
+      nodes = []
+
+      columns.each do |column|
+        case column
+        when Hash
+          nodes.concat(build_hash_select_nodes(column))
+        else
+          nodes << build_select_node(column)
+        end
+      end
+
+      nodes.concat(build_hash_select_nodes(aliases)) unless aliases.empty?
+      nodes
+    end
+
+    def build_hash_select_nodes(spec)
+      spec.map { |source, alias_name| build_aliased_column(source, alias_name) }
+    end
+
+    def build_select_node(item)
+      case item
+      when Arel::Nodes::SqlLiteral
+        raise ArgumentError, "raw Arel::Nodes::SqlLiteral is not supported in select; use ValueRecord::SqlExpression instead"
+      when Symbol, String
+        name = validate_select_identifier(item, role: "column")
+        @table[-name].freeze
+      when Arel::Nodes::As
+        build_select_as_node(item)
+      else
+        build_select_expression(item)
+      end
+    end
+
+    def build_select_expression(item)
+      case item
+      when Arel::Attributes::Attribute
+        validate_select_attribute(item)
+        freeze_node(item)
+      when Arel::Nodes::Function
+        validate_select_function(item)
+        freeze_node(item)
+      when Arel::Nodes::BoundSqlLiteral
+        freeze_node(item)
+      else
+        raise ArgumentError, "unsupported select argument: #{item.inspect}"
+      end
+    end
+
+    def build_select_as_node(node)
+      expression = build_select_expression(node.left)
+      alias_name = extract_select_alias(node.right)
+      build_aliased_node(expression, alias_name)
+    end
+
+    def extract_select_alias(node)
+      case node
+      when Arel::Nodes::UnqualifiedColumn
+        validate_select_identifier(node.name, role: "alias")
+      when Arel::Nodes::SqlLiteral
+        validate_select_alias_literal(node)
+      else
+        raise ArgumentError, "invalid select alias: #{node.inspect}"
+      end
+    end
+
+    def validate_select_alias_literal(literal)
+      name = literal.to_s
+      unless SAFE_IDENTIFIER.match?(name)
+        raise ArgumentError, "invalid select alias: #{literal.inspect}"
+      end
+
+      name
+    end
+
+    def validate_select_attribute(attribute)
+      relation = attribute.relation
+      if relation.nil? ||
+          !relation.respond_to?(:name) ||
+          relation.name.is_a?(Arel::Nodes::SqlLiteral) ||
+          (relation.respond_to?(:table_alias) && relation.table_alias.is_a?(Arel::Nodes::SqlLiteral))
+        raise ArgumentError, "invalid select attribute relation: #{attribute.inspect}"
+      end
+
+      name = attribute.name
+      if name.is_a?(Arel::Nodes::SqlLiteral)
+        return if name.to_s == "*"
+
+        raise ArgumentError, "raw Arel::Nodes::SqlLiteral is not supported in select; use ValueRecord::SqlExpression instead"
+      end
+
+      validated = validate_column_name(name)
+      if validated == "*" || validated.include?("\0") || validated.strip.empty?
+        raise ArgumentError, "invalid select column: #{name.inspect}"
+      end
+    end
+
+    def validate_select_function(node)
+      if node.is_a?(Arel::Nodes::NamedFunction)
+        validate_select_identifier(node.name, role: "function name")
+      end
+
+      unless node.expressions.is_a?(Array)
+        raise ArgumentError, "unsupported select function expressions: #{node.expressions.inspect}"
+      end
+
+      node.expressions.each do |expr|
+        case expr
+        when Arel::Attributes::Attribute
+          validate_select_attribute(expr)
+        when Arel::Nodes::Function
+          validate_select_function(expr)
+        when Arel::Nodes::BoundSqlLiteral, Arel::Nodes::BindParam, Arel::Nodes::Casted, Arel::Nodes::Quoted
+          next
+        when Arel::Nodes::SqlLiteral
+          next if expr.to_s == "*"
+
+          raise ArgumentError, "raw Arel::Nodes::SqlLiteral is not supported in select; use ValueRecord::SqlExpression instead"
+        else
+          raise ArgumentError, "unsupported select function argument: #{expr.inspect}"
+        end
+      end
+    end
+
+    def build_aliased_column(source, alias_name)
+      source_name = validate_select_identifier(source, role: "column")
+      build_aliased_node(@table[-source_name].freeze, alias_name)
+    end
+
+    def build_aliased_node(expression, alias_name)
+      normalized_alias = validate_select_identifier(alias_name, role: "alias")
+      alias_node = Arel::Nodes::UnqualifiedColumn.new(@table[-normalized_alias].freeze).freeze
+      Arel::Nodes::As.new(expression, alias_node).freeze
+    end
+
+    def validate_select_identifier(value, role:)
+      unless value.is_a?(Symbol) || value.instance_of?(String)
+        raise ArgumentError, "invalid select #{role}: #{value.inspect} (expected Symbol or String)"
+      end
+
+      name = value.to_s
+      unless SAFE_IDENTIFIER.match?(name)
+        raise ArgumentError, "invalid select #{role}: #{value.inspect}"
+      end
+
+      name
     end
 
     def build_order_nodes(args, kwargs)

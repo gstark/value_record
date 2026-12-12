@@ -23,7 +23,8 @@ module ValueRecord
 
         table = relation.table
         manager = Arel::SelectManager.new(table)
-        manager.project(table[Arel.star])
+        projections = relation.select_values.empty? ? [table[Arel.star]] : relation.select_values
+        manager.project(*projections)
         manager.distinct(true) if relation.distinct_value == true
         if relation.null_relation?
           manager.where(NULL_PREDICATE)
@@ -93,11 +94,12 @@ module ValueRecord
         compiled = compile(relation)
         metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
         result = @adapter.execute(compiled.sql, compiled.binds, category: :select)
+        mode = relation.select_values.empty? ? :record : :auto
         RowMapper.new(
           model: relation.model || @model,
           table_metadata: metadata,
           registry: @type_registry,
-          mode: :record
+          mode: mode
         ).map(result)
       end
     end
