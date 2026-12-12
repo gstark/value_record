@@ -8,6 +8,16 @@ require "value_record/value_freezer"
 module ValueRecord
   module Types
     class ArrayCodec < Codec
+      class DimensionalArray < Array
+        attr_reader :pg_dimensions
+
+        def initialize(elements, pg_dimensions:)
+          super(elements)
+          @pg_dimensions = pg_dimensions
+          freeze
+        end
+      end
+
       NEEDS_QUOTING = /[{}",\\\s]/
       MAX_DEPTH = 64
       private_constant :NEEDS_QUOTING, :MAX_DEPTH
@@ -49,6 +59,13 @@ module ValueRecord
           map_leaves(value) { |item| cast_leaf(item, field:) }
         end
 
+        if json_element? && coerced.is_a?(Array)
+          depth = effective_json_pg_depth(value)
+          if depth > 1
+            return DimensionalArray.new(ValueFreezer.freeze_copy(coerced), pg_dimensions: depth)
+          end
+        end
+
         ValueFreezer.freeze_copy(coerced)
       end
 
@@ -68,9 +85,20 @@ module ValueRecord
         when String
           parsed = parse_pg_array(value, field:)
           validate_rectangular!(parsed, field:)
-          map_leaves(parsed) { |item| deserialize_leaf(item, field:) }
+          mapped = map_leaves(parsed) { |item| deserialize_leaf(item, field:) }
+          if json_element?
+            pg_depth = parsed_nesting_depth(parsed)
+            if pg_depth > 1
+              return DimensionalArray.new(ValueFreezer.freeze_copy(mapped), pg_dimensions: pg_depth)
+            end
+          end
+          mapped
         else
           raise CastError.new(type_name:, field:)
+        end
+
+        if json_element? && value.is_a?(DimensionalArray) && value.pg_dimensions > 1
+          return DimensionalArray.new(ValueFreezer.freeze_copy(decoded), pg_dimensions: value.pg_dimensions)
         end
 
         ValueFreezer.freeze_copy(decoded)
@@ -93,38 +121,43 @@ module ValueRecord
       end
 
       def effective_json_pg_depth(array)
-        return json_pg_dimensions if @dimensions && @dimensions > 1
-        return 1 if array.empty?
+        return array.pg_dimensions if array.is_a?(DimensionalArray) && array.pg_dimensions > 1
 
-        detect_rectangular_depth(array, visiting: {}.compare_by_identity, depth: 1)
+        json_pg_dimensions
       end
 
-      def detect_rectangular_depth(array, visiting:, depth:)
-        if visiting.key?(array)
-          raise CyclicValueError, "cyclic record value involving Array"
+      def parsed_nesting_depth(parsed)
+        depth = 0
+        current = parsed
+        while current.is_a?(Array)
+          depth += 1
+          break if current.empty?
+
+          current = current.first
         end
-        return 1 if depth >= MAX_DEPTH || array.empty?
-
-        visiting[array] = true
-        begin
-          return 1 unless array.all? { |item| item.is_a?(Array) && !item.empty? }
-
-          first_len = array.first.length
-          return 1 unless array.all? { |item| item.length == first_len }
-
-          sub_depths = array.map { |item| detect_rectangular_depth(item, visiting:, depth: depth + 1) }
-          1 + sub_depths.min
-        ensure
-          visiting.delete(array)
-        end
+        depth
       end
 
       def cast_json_array(array, depth:, field:)
         return [] if array.empty?
-        return array.map { |item| cast_leaf(item, field:) } if depth <= 1
+
+        leaf_memo = {}.compare_by_identity
+        if depth <= 1
+          return array.map { |item| cast_json_leaf(item, field:, memo: leaf_memo) }
+        end
 
         validate_rectangular_to_depth!(array, depth:, field:)
-        map_at_depth(array, depth) { |item| cast_leaf(item, field:) }
+        map_at_depth(array, depth) { |item| cast_json_leaf(item, field:, memo: leaf_memo) }
+      end
+
+      def cast_json_leaf(item, field:, memo:)
+        return nil if item.nil?
+
+        @element_codec.cast(item, field:, memo:)
+      rescue RangeError
+        raise RangeError.new(type_name:, field:), cause: nil
+      rescue CastError
+        raise CastError.new(type_name:, field:), cause: nil
       end
 
       def deserialize_json_array(array, depth:, field:)
@@ -142,10 +175,11 @@ module ValueRecord
       end
 
       def validate_rectangular_to_depth!(array, depth:, field:)
-        measure_shape_to_depth(array, depth:, field:, visiting: {}.compare_by_identity)
+        measure_shape_to_depth(array, depth:, field:, visiting: {}.compare_by_identity, memo: {}.compare_by_identity)
       end
 
-      def measure_shape_to_depth(array, depth:, field:, visiting:)
+      def measure_shape_to_depth(array, depth:, field:, visiting:, memo:)
+        return memo[array] if memo.key?(array)
         if visiting.key?(array)
           raise CyclicValueError, "cyclic record value involving Array"
         end
@@ -157,12 +191,12 @@ module ValueRecord
           array.each do |item|
             raise CastError.new(type_name:, field:) unless item.is_a?(Array) && !item.empty?
 
-            subshape = measure_shape_to_depth(item, depth: depth - 1, field:, visiting:)
+            subshape = measure_shape_to_depth(item, depth: depth - 1, field:, visiting:, memo:)
             expected_subshape ||= subshape
             raise CastError.new(type_name:, field:) unless subshape == expected_subshape
           end
 
-          [array.length, *expected_subshape]
+          memo[array] = [array.length, *expected_subshape]
         ensure
           visiting.delete(array)
         end
@@ -188,8 +222,10 @@ module ValueRecord
         raise CastError.new(type_name:, field:), cause: nil
       end
 
-      def map_leaves(array, &block)
-        array.map { |item| item.is_a?(Array) ? map_leaves(item, &block) : yield(item) }
+      def map_leaves(array, memo = {}.compare_by_identity, &block)
+        return memo[array] if memo.key?(array)
+
+        memo[array] = array.map { |item| item.is_a?(Array) ? map_leaves(item, memo, &block) : yield(item) }
       end
 
       def encode_array(array, field:, pg_depth: json_element? ? effective_json_pg_depth(array) : nil)
@@ -223,11 +259,12 @@ module ValueRecord
       def validate_rectangular!(array, field:)
         return if array.empty?
 
-        measure_shape(array, field:, visiting: {}.compare_by_identity)
+        measure_shape(array, field:, visiting: {}.compare_by_identity, memo: {}.compare_by_identity)
       end
 
-      def measure_shape(array, field:, visiting:, depth: 1)
+      def measure_shape(array, field:, visiting:, memo:, depth: 1)
         raise CastError.new(type_name:, field:) if depth > MAX_DEPTH
+        return memo[array] if memo.key?(array)
         if visiting.key?(array)
           raise CyclicValueError, "cyclic record value involving Array"
         end
@@ -235,19 +272,19 @@ module ValueRecord
         visiting[array] = true
         begin
           has_nested = array.any?(Array)
-          return [array.length] unless has_nested
+          return memo[array] = [array.length] unless has_nested
 
           expected_subshape = nil
           array.each do |item|
             # PostgreSQL forbids mixing sub-arrays with leaves and empty inner sub-arrays.
             raise CastError.new(type_name:, field:) unless item.is_a?(Array) && !item.empty?
 
-            subshape = measure_shape(item, field:, visiting:, depth: depth + 1)
+            subshape = measure_shape(item, field:, visiting:, memo:, depth: depth + 1)
             expected_subshape ||= subshape
             raise CastError.new(type_name:, field:) unless subshape == expected_subshape
           end
 
-          [array.length, *expected_subshape]
+          memo[array] = [array.length, *expected_subshape]
         ensure
           visiting.delete(array)
         end

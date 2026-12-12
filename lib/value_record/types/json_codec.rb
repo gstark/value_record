@@ -26,16 +26,18 @@ module ValueRecord
     JSON_NULL = JsonNull.new.freeze
 
     class JsonCodec < Codec
+      MAX_DEPTH = 256
+      private_constant :MAX_DEPTH
+
       def initialize(type_name = :jsonb)
         super
       end
 
-      def cast(value, field: nil)
+      def cast(value, field: nil, memo: nil)
         return nil if value.nil?
         return JSON_NULL if value.equal?(JSON_NULL)
 
-        normalized = normalize_value(value, field:, visiting: {}.compare_by_identity)
-        ValueFreezer.freeze_copy(normalized)
+        normalize_value(value, field:, visiting: {}.compare_by_identity, memo: memo || {}.compare_by_identity, depth: 0)
       end
 
       def serialize(value, field: nil)
@@ -70,7 +72,9 @@ module ValueRecord
         raise CastError.new(type_name:, field:), cause: nil
       end
 
-      def normalize_value(value, field:, visiting:)
+      def normalize_value(value, field:, visiting:, memo:, depth:)
+        raise CastError.new(type_name:, field:) if depth > MAX_DEPTH
+
         case value
         when nil, true, false, Integer
           value
@@ -79,9 +83,11 @@ module ValueRecord
         when String
           normalize_string(value, field:)
         when Array
-          visit(value, visiting) { value.map { |item| normalize_value(item, field:, visiting:) } }
+          visit(value, visiting, memo) do
+            value.map { |item| normalize_value(item, field:, visiting:, memo:, depth: depth + 1) }.freeze
+          end
         when Hash
-          normalize_hash(value, field:, visiting:)
+          normalize_hash(value, field:, visiting:, memo:, depth:)
         else
           # Inside a JSON container there is no SQL NULL vs JSON null distinction.
           return nil if value.equal?(JSON_NULL)
@@ -90,16 +96,16 @@ module ValueRecord
         end
       end
 
-      def normalize_hash(hash, field:, visiting:)
-        visit(hash, visiting) do
+      def normalize_hash(hash, field:, visiting:, memo:, depth:)
+        visit(hash, visiting, memo) do
           normalized = {}
           hash.each do |raw_key, item|
             key = normalize_key(raw_key, field:)
             raise CastError.new(type_name:, field:) if normalized.key?(key)
 
-            normalized[key] = normalize_value(item, field:, visiting:)
+            normalized[key] = normalize_value(item, field:, visiting:, memo:, depth: depth + 1)
           end
-          normalized
+          normalized.freeze
         end
       end
 
@@ -117,22 +123,26 @@ module ValueRecord
         # PostgreSQL jsonb rejects \u0000 in both keys and string values.
         raise CastError.new(type_name:, field:) if type_name == :jsonb && text.include?("\0")
 
-        text
+        return text.freeze unless text.equal?(value)
+
+        value.frozen? ? value : value.dup.freeze
       rescue EncodingError
         raise CastError.new(type_name:, field:), cause: nil
       end
 
-      def visit(value, visiting)
+      def visit(value, visiting, memo)
+        return memo[value] if memo.key?(value)
         if visiting.key?(value)
           raise CyclicValueError, "cyclic record value involving #{value.class}"
         end
 
         visiting[value] = true
         begin
-          yield
+          result = yield
         ensure
           visiting.delete(value)
         end
+        memo[value] = result
       end
     end
   end

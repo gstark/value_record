@@ -38,7 +38,16 @@ module ValueRecord
         @nil_equalities = nil_equalities.freeze
         @type_registry = type_registry
         @codecs = {}
-        if type_registry.respond_to?(:resolve_or_nil)
+        if type_registry.respond_to?(:for_column)
+          table_metadata.columns.each do |column|
+            codec = begin
+              type_registry.for_column(column)
+            rescue Types::UnknownTypeError
+              nil
+            end
+            @codecs[column.name] = codec if codec
+          end
+        elsif type_registry.respond_to?(:resolve_or_nil)
           table_metadata.columns.each do |column|
             codec = type_registry.resolve_or_nil(type_name: column.type_name, oid: column.oid)
             @codecs[column.name] = codec if codec

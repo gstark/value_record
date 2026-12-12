@@ -174,6 +174,7 @@ module ValueRecord
       @prepared_statement_limit = prepared_statement_limit
       @prepared_caches = ObjectSpace::WeakKeyMap.new
       @prepared_mutex = Mutex.new
+      @float_digits_checked = ObjectSpace::WeakKeyMap.new
       @instrumentation = Instrumentation::Bus.new
       @instrumentation.subscribe(subscriber) if subscriber
       @default_schema_cache = nil
@@ -329,6 +330,7 @@ module ValueRecord
 
     def execute_raw_statement(sql, binds, preparable: false, on_affected_rows: nil)
       with_connection do |connection|
+        ensure_float_precision(connection)
         wire_encoding = connection_wire_encoding(connection)
         encoded = if binds.empty?
           EMPTY_BINDS
@@ -591,6 +593,20 @@ module ValueRecord
       end
     end
 
+    def ensure_float_precision(connection)
+      return unless defined?(::PG::Connection) && connection.instance_of?(::PG::Connection)
+      return if connection.finished? || connection.transaction_status != ::PG::PQTRANS_IDLE
+      return if @prepared_mutex.synchronize { @float_digits_checked[connection] }
+
+      digits = connection.exec("SHOW extra_float_digits")
+      value = digits.getvalue(0, 0).to_i
+      digits.clear
+      connection.exec("SET extra_float_digits = 3")&.clear if value < 1
+      @prepared_mutex.synchronize { @float_digits_checked[connection] = true }
+    rescue ::PG::Error
+      nil
+    end
+
     def connection_wire_encoding(connection)
       return nil unless connection.respond_to?(:internal_encoding)
 
@@ -626,12 +642,12 @@ module ValueRecord
       require "bigdecimal"
       d = value.denominator
       twos = 0
-      while (d & 1) == 0 && twos <= 38
+      while (d & 1) == 0 && twos <= 16_383
         d >>= 1
         twos += 1
       end
       fives = 0
-      while (d % 5) == 0 && fives <= 38
+      while (d % 5) == 0 && fives <= 16_383
         d /= 5
         fives += 1
       end

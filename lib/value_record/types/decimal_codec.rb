@@ -42,12 +42,23 @@ module ValueRecord
         when Rational then exact_decimal(value)
         when String
           return nil if value.bytesize > MAX_STRING_BYTES
+          return nil unless DECIMAL_PATTERN.match?(value) && valid_string_exponent?(value)
 
-          BigDecimal(value) if DECIMAL_PATTERN.match?(value)
+          BigDecimal(value)
         end
 
         # Bound fixed-point expansion to PostgreSQL's unconstrained numeric limits.
         decimal if decimal&.finite? && decimal.exponent <= MAX_EXPONENT && decimal.scale <= MAX_SCALE
+      end
+
+      def valid_string_exponent?(value)
+        idx = value.rindex(/[eE]/)
+        return true unless idx
+
+        exp_str = value[(idx + 1)..]
+        return false if exp_str.bytesize > 10
+
+        exp_str.to_i.between?(-1_000_000, 1_000_000)
       end
 
       def exact_decimal(value)

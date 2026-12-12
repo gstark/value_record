@@ -18,11 +18,18 @@ module ValueRecord
         (?:\s+(BC))?
       \z/ix
 
+      GERMAN_TIMESTAMP = /\A
+        (\d{2})\.(\d{2})\.(\d{4,})\x20
+        ([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.(\d+))?
+        (?:\x20(UTC|GMT|Z|[+-][01]\d(?::?[0-5]\d(?::[0-5]\d)?)?|[A-Z]{2,5}))?
+        (?:\s+(BC))?
+      \z/ix
+
       SPECIAL_TIMESTAMPS = {
         "infinity" => Float::INFINITY,
         "-infinity" => -Float::INFINITY
       }.freeze
-      private_constant :SPECIAL_TIMESTAMPS
+      private_constant :GERMAN_TIMESTAMP, :SPECIAL_TIMESTAMPS
 
       def deserialize(value, field: nil)
         return nil if value.nil?
@@ -30,7 +37,7 @@ module ValueRecord
           special = SPECIAL_TIMESTAMPS[value]
           return special unless special.nil?
 
-          parsed = parse(value, allow_extended_years: true)
+          parsed = parse(value, allow_extended_years: true) || parse_german(value)
           return parsed.freeze unless parsed.nil?
         elsif value.instance_of?(Time)
           return value.getutc.floor(6).freeze
@@ -60,6 +67,36 @@ module ValueRecord
         when String
           parse(value)
         end
+      end
+
+      def parse_german(value)
+        match = GERMAN_TIMESTAMP.match(value)
+        return unless match
+        return unless match[8] || type_name == :timestamp
+
+        day = match[1].to_i
+        month = match[2].to_i
+        year = match[3].to_i
+        year = 1 - year if match[9]
+        return unless Date.valid_date?(year, month, day, Date::GREGORIAN)
+
+        hour = match[4].to_i
+        minute = match[5].to_i
+        second = match[6].to_i
+        usec = parse_usec(value, match.begin(7), match.end(7))
+        tz = match[8]
+        if tz.nil? || tz == "UTC" || tz == "GMT" || tz == "Z"
+          Time.utc(year, month, day, hour, minute, second, usec)
+        elsif /\A([+-])([01]\d)(?::?([0-5]\d)(?::([0-5]\d))?)?\z/.match?(tz)
+          m = /\A([+-])([01]\d)(?::?([0-5]\d)(?::([0-5]\d))?)?\z/.match(tz)
+          offset = (m[2].to_i * 3600) + (m[3].to_i * 60) + m[4].to_i
+          offset = -offset if m[1] == "-"
+          Time.utc(year, month, day, hour, minute, second, usec) - offset
+        else
+          Time.parse("#{year}-#{format("%02d", month)}-#{format("%02d", day)} #{match[4]}:#{match[5]}:#{match[6]}.#{format("%06d", usec)} #{tz}").getutc.floor(6)
+        end
+      rescue ArgumentError
+        nil
       end
 
       def parse(value, allow_extended_years: false)

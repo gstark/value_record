@@ -7,11 +7,12 @@ module ValueRecord
   module Types
     class DateCodec < Codec
       PG_DATE = /\A(\d{4,})-(\d{2})-(\d{2})(?:\s+(BC))?\z/i
+      GERMAN_DATE = /\A(\d{2})\.(\d{2})\.(\d{4,})(?:\s+(BC))?\z/i
       SPECIAL_DATES = {
         "infinity" => Float::INFINITY,
         "-infinity" => -Float::INFINITY
       }.freeze
-      private_constant :PG_DATE, :SPECIAL_DATES
+      private_constant :PG_DATE, :GERMAN_DATE, :SPECIAL_DATES
 
       def deserialize(value, field: nil)
         return nil if value.nil?
@@ -24,6 +25,12 @@ module ValueRecord
             year = 1 - year if match[4]
             month = match[2].to_i
             day = match[3].to_i
+            return Date.new(year, month, day, Date::GREGORIAN).freeze if Date.valid_date?(year, month, day, Date::GREGORIAN)
+          elsif (match = GERMAN_DATE.match(value))
+            day = match[1].to_i
+            month = match[2].to_i
+            year = match[3].to_i
+            year = 1 - year if match[4]
             return Date.new(year, month, day, Date::GREGORIAN).freeze if Date.valid_date?(year, month, day, Date::GREGORIAN)
           end
         elsif value.instance_of?(Date)

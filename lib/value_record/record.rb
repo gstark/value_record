@@ -508,7 +508,11 @@ module ValueRecord
           raise ArgumentError, "duplicate attribute: #{sym.inspect}"
         end
 
-        normalized[sym] = self.class.send(:cast_and_freeze_attribute_value, sym, value)
+        normalized[sym] = if @attributes.key?(sym) && same_attribute_value?(value, @attributes[sym])
+          @attributes[sym]
+        else
+          self.class.send(:cast_and_freeze_attribute_value, sym, value)
+        end
       end
 
       if @persisted
