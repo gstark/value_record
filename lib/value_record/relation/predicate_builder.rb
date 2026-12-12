@@ -19,8 +19,9 @@ module ValueRecord
 
   class Relation
     class PredicateBuilder
-      def initialize(table, table_metadata, type_registry: Types.default_registry)
+      def initialize(table, table_metadata, type_registry: Types.default_registry, attribute_types: nil)
         @table = table
+        @attribute_types = attribute_types
         columns = {}
         attributes = {}
         nil_equalities = {}
@@ -41,7 +42,7 @@ module ValueRecord
         if type_registry.respond_to?(:for_column)
           table_metadata.columns.each do |column|
             codec = begin
-              type_registry.for_column(column)
+              Types.codec_for_model_column(nil, column, type_registry, attribute_types:)
             rescue Types::UnknownTypeError
               nil
             end
@@ -49,7 +50,7 @@ module ValueRecord
           end
         elsif type_registry.respond_to?(:resolve_or_nil)
           table_metadata.columns.each do |column|
-            codec = type_registry.resolve_or_nil(type_name: column.type_name, oid: column.oid)
+            codec = attribute_types&.[](column.name) || type_registry.resolve_or_nil(type_name: column.type_name, oid: column.oid)
             @codecs[column.name] = codec if codec
           end
         end
@@ -109,13 +110,27 @@ module ValueRecord
       end
 
       def build_bind_attribute_with_codec(column_name, value, codec)
-        cast = codec.cast(value, field: column_name)
+        cast = cast_with_codec(codec, value, column_name)
         frozen_cast = ValueFreezer.freeze_copy(cast)
         bind = Arel::BindValue.new(name: column_name, value: frozen_cast, type: codec)
         Arel::Nodes::BindParam.new(bind).freeze
       end
 
       private
+
+      def cast_with_codec(codec, value, field)
+        if codec.is_a?(Types::Codec) || codec_accepts_field_keyword?(codec)
+          codec.cast(value, field:)
+        else
+          codec.cast(value)
+        end
+      end
+
+      def codec_accepts_field_keyword?(codec)
+        codec.method(:cast).parameters.any? do |type, name|
+          type == :keyrest || ((type == :key || type == :keyreq) && name == :field)
+        end
+      end
 
       def register_default_handlers
         @handlers.unshift([BasicObject, @basic_handler])

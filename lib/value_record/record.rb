@@ -555,11 +555,21 @@ module ValueRecord
 
     def ==(other)
       # History and loaded associations do not contribute to value equality.
-      other.instance_of?(self.class) && @attributes == other.instance_variable_get(:@attributes)
+      return false unless other.instance_of?(self.class)
+
+      other_attrs = other.instance_variable_get(:@attributes)
+      return true if @attributes == other_attrs
+
+      attributes_equal?(@attributes, other_attrs, strict: false)
     end
 
     def eql?(other)
-      other.instance_of?(self.class) && @attributes.eql?(other.instance_variable_get(:@attributes))
+      return false unless other.instance_of?(self.class)
+
+      other_attrs = other.instance_variable_get(:@attributes)
+      return true if @attributes.eql?(other_attrs)
+
+      attributes_equal?(@attributes, other_attrs, strict: true)
     end
 
     def hash
@@ -653,12 +663,50 @@ module ValueRecord
       diff.empty? ? EMPTY_CHANGES : diff.freeze
     end
 
-    def same_attribute_value?(current, previous)
-      return true if current.eql?(previous)
-      return true if current.is_a?(Float) && previous.is_a?(Float) && current.nan? && previous.nan?
-      return true if defined?(::BigDecimal) && current.is_a?(::BigDecimal) && previous.is_a?(::BigDecimal) && current.nan? && previous.nan?
+    def attributes_equal?(left, right, strict:)
+      return false unless left.size == right.size
+
+      left.all? do |key, value|
+        right.key?(key) && attribute_values_equal?(value, right[key], strict:)
+      end
+    end
+
+    def attribute_values_equal?(current, previous, strict:)
+      return true if strict ? current.eql?(previous) : current == previous
+      if nan_value?(current) && nan_value?(previous)
+        return strict ? current.instance_of?(previous.class) : true
+      end
+
+      if current.is_a?(Array) && previous.is_a?(Array)
+        return false if strict && !current.instance_of?(previous.class)
+        return false unless current.length == previous.length
+
+        i = 0
+        len = current.length
+        while i < len
+          return false unless attribute_values_equal?(current[i], previous[i], strict:)
+          i += 1
+        end
+        return true
+      end
+
+      if current.is_a?(Hash) && previous.is_a?(Hash)
+        return false if strict && !current.instance_of?(previous.class)
+        return false unless current.size == previous.size
+
+        return current.all? { |k, v| previous.key?(k) && attribute_values_equal?(v, previous[k], strict:) }
+      end
 
       false
+    end
+
+    def same_attribute_value?(current, previous)
+      attribute_values_equal?(current, previous, strict: true)
+    end
+
+    def nan_value?(value)
+      (value.is_a?(Float) && value.nan?) ||
+        (defined?(::BigDecimal) && value.is_a?(::BigDecimal) && value.nan?)
     end
 
     RESERVED_KERNEL_METHODS = %i[

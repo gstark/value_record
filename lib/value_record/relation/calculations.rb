@@ -281,21 +281,19 @@ module ValueRecord
 
         if limit_value || offset_value
           inner_manager = Executor.build_select_manager(distinct ? except(:select, :having) : except(:select, :distinct, :having))
-          inner_projections = [alias_calculation_projection(target, SUBQUERY_COLUMN_ALIAS)]
-          outer_distinct = false
-          if distinct && !order_values.empty?
+          subquery_col = target.is_a?(Arel::Attributes::Attribute) ? target.name.to_s : SUBQUERY_COLUMN_ALIAS
+          project_star = !having_clause.empty? && joins_values.empty? && target.is_a?(Arel::Attributes::Attribute)
+          inner_projections = project_star ? [@table[STAR]] : [alias_calculation_projection(target, subquery_col)]
+          if distinct && !order_values.empty? && !project_star
             extra_orders = order_values.map { |order| unwrap_order_expression(order) }.reject { |expr| expr == target }.uniq
-            unless extra_orders.empty?
-              extra_orders.each_with_index do |expr, index|
-                inner_projections << alias_calculation_projection(expr, "__vr_order_#{index}")
-              end
-              outer_distinct = true
+            extra_orders.each_with_index do |expr, index|
+              inner_projections << alias_calculation_projection(expr, "__vr_order_#{index}")
             end
           end
           inner_manager.projections = inner_projections
           subquery = inner_manager.as("subquery_for_#{operation}")
           outer = Arel::SelectManager.new(subquery)
-          aggregate = build_aggregate_node(operation, subquery[SUBQUERY_COLUMN_ALIAS], outer_distinct)
+          aggregate = build_aggregate_node(operation, subquery[subquery_col], false)
           outer.project(alias_calculation_projection(aggregate, CALCULATION_ALIAS))
           outer.having(having_clause.ast) unless having_clause.empty?
           outer
@@ -472,36 +470,41 @@ module ValueRecord
 
       def strip_top_level_sql_alias(sql)
         depth = 0
-        in_single = false
-        in_double = false
         last_as_index = nil
         i = 0
         len = sql.length
 
         while i < len
           ch = sql[i]
-          if in_single
-            if ch == "'"
-              (sql[i + 1] == "'") ? (i += 1) : (in_single = false)
-            end
-          elsif in_double
-            if ch == '"'
-              (sql[i + 1] == '"') ? (i += 1) : (in_double = false)
-            end
-          else
-            case ch
-            when "'" then in_single = true
-            when '"' then in_double = true
-            when "(" then depth += 1
-            when ")" then depth -= 1 if depth > 0
-            else
-              if depth == 0 && (ch == "A" || ch == "a") &&
-                  (sql[i + 1] == "S" || sql[i + 1] == "s") &&
-                  i > 0 && /\s/.match?(sql[i - 1]) &&
-                  i + 2 < len && /\s/.match?(sql[i + 2])
-                last_as_index = i
-              end
-            end
+          if (ch == "E" || ch == "e") && sql[i + 1] == "'" && (i == 0 || !/[[:alnum:]_$]/.match?(sql[i - 1]))
+            i = skip_escape_single_quoted(sql, i + 2, len)
+            next
+          elsif ch == "'"
+            i = skip_single_quoted(sql, i + 1, len)
+            next
+          elsif ch == '"'
+            i = skip_double_quoted(sql, i + 1, len)
+            next
+          elsif ch == "$" && (tag = match_dollar_tag(sql, i))
+            close_idx = sql.index(tag, i + tag.length)
+            i = close_idx ? close_idx + tag.length : len
+            next
+          elsif ch == "-" && sql[i + 1] == "-"
+            nl = sql.index("\n", i + 2)
+            i = nl ? nl + 1 : len
+            next
+          elsif ch == "/" && sql[i + 1] == "*"
+            i = skip_block_comment(sql, i + 2, len)
+            next
+          elsif ch == "("
+            depth += 1
+          elsif ch == ")"
+            depth -= 1 if depth > 0
+          elsif depth == 0 && (ch == "A" || ch == "a") &&
+              (sql[i + 1] == "S" || sql[i + 1] == "s") &&
+              i > 0 && alias_boundary_before?(sql, i - 1) &&
+              i + 2 < len && alias_boundary_after?(sql, i + 2)
+            last_as_index = i
           end
           i += 1
         end
@@ -509,9 +512,108 @@ module ValueRecord
         return sql unless last_as_index
 
         tail = sql[(last_as_index + 2)..]
-        return sql unless /\A\s+(?:"(?:""|[^"])*"|[[:alpha:]_][[:alnum:]_$]*)\s*\z/.match?(tail)
+        return sql unless valid_alias_tail?(tail)
 
         sql[0...last_as_index].rstrip
+      end
+
+      def skip_escape_single_quoted(sql, i, len)
+        while i < len
+          ch = sql[i]
+          if ch == "\\"
+            i += 2
+          elsif ch == "'"
+            return i + 1 unless sql[i + 1] == "'"
+            i += 2
+          else
+            i += 1
+          end
+        end
+        len
+      end
+
+      def skip_single_quoted(sql, i, len)
+        while i < len
+          if sql[i] == "'"
+            return i + 1 unless sql[i + 1] == "'"
+            i += 2
+          else
+            i += 1
+          end
+        end
+        len
+      end
+
+      def skip_double_quoted(sql, i, len)
+        while i < len
+          if sql[i] == '"'
+            return i + 1 unless sql[i + 1] == '"'
+            i += 2
+          else
+            i += 1
+          end
+        end
+        len
+      end
+
+      def match_dollar_tag(sql, i)
+        m = /\G\$(?:[[:alpha:]_][[:alnum:]_]*)?\$/.match(sql, i)
+        m ? m[0] : nil
+      end
+
+      def skip_block_comment(sql, i, len)
+        comment_depth = 1
+        while i < len && comment_depth > 0
+          if sql[i] == "/" && sql[i + 1] == "*"
+            comment_depth += 1
+            i += 2
+          elsif sql[i] == "*" && sql[i + 1] == "/"
+            comment_depth -= 1
+            i += 2
+          else
+            i += 1
+          end
+        end
+        i
+      end
+
+      def alias_boundary_before?(sql, idx)
+        /\s/.match?(sql[idx]) || (sql[idx] == "/" && idx > 0 && sql[idx - 1] == "*")
+      end
+
+      def alias_boundary_after?(sql, idx)
+        /\s/.match?(sql[idx]) || (sql[idx] == "/" && sql[idx + 1] == "*")
+      end
+
+      def valid_alias_tail?(tail)
+        i = skip_ws_and_comments(tail, 0, tail.length)
+        return false if i == 0 || i >= tail.length
+
+        if tail[i] == '"'
+          i = skip_double_quoted(tail, i + 1, tail.length)
+        elsif (m = /\G[[:alpha:]_][[:alnum:]_$]*/.match(tail, i))
+          i += m[0].length
+        else
+          return false
+        end
+
+        skip_ws_and_comments(tail, i, tail.length) == tail.length
+      end
+
+      def skip_ws_and_comments(sql, i, len)
+        while i < len
+          if /\s/.match?(sql[i])
+            i += 1
+          elsif sql[i] == "-" && sql[i + 1] == "-"
+            nl = sql.index("\n", i + 2)
+            i = nl ? nl + 1 : len
+          elsif sql[i] == "/" && sql[i + 1] == "*"
+            i = skip_block_comment(sql, i + 2, len)
+          else
+            break
+          end
+        end
+        i
       end
 
       def star_attribute?(node)

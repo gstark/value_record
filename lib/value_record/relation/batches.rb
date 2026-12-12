@@ -69,8 +69,13 @@ module ValueRecord
         raise ArgumentError, "batching cannot use an offset" if offset_value
         raise ArgumentError, "batching cannot use group" unless group_values.empty?
         raise ArgumentError, "batching cannot use having" unless having_clause.empty?
-        if !joins_values.empty? && !distinct_value && has_many_join?
-          raise ArgumentError, "batching cannot use a has_many join without distinct"
+        if !joins_values.empty? && has_many_join?
+          unless distinct_value
+            raise ArgumentError, "batching cannot use a has_many join without distinct"
+          end
+          if projects_non_owner_columns?
+            raise ArgumentError, "batching cannot use a has_many join with projections outside #{@table.name}"
+          end
         end
         {start:, finish:}.each do |name, value|
           next if value.nil? || value.is_a?(String) || value.is_a?(Numeric) || value.is_a?(Date) || value.is_a?(Time)
@@ -123,6 +128,14 @@ module ValueRecord
             current = reflection.target_class
             false
           end
+        end
+      end
+
+      def projects_non_owner_columns?
+        return false if select_values.empty?
+
+        !select_values.all? do |node|
+          node.is_a?(Arel::Attributes::Attribute) && node.relation == @table
         end
       end
 

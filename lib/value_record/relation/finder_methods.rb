@@ -10,6 +10,9 @@ module ValueRecord
       include Batches
       include BulkMutations
 
+      SQL_FRAGMENT_PATTERN = /[=<>()!;`]|--|\*\/|\/\*|\s+(?:AND|OR|IS|NOT|IN|LIKE|ILIKE|BETWEEN|EXISTS|SELECT|UNION)\s+/i
+      private_constant :SQL_FRAGMENT_PATTERN
+
       def find(*ids)
         raise_missing_primary_key! if explicitly_keyless_model?
 
@@ -160,7 +163,7 @@ module ValueRecord
         when Array, Range, Relation, Arel::Nodes::Node, Arel::Nodes::SqlLiteral
           raise ArgumentError, "exists? expects a scalar key, a Hash or a bound SQL expression"
         when String
-          if /[\s=<>()!;'"`]/.match?(conditions)
+          if SQL_FRAGMENT_PATTERN.match?(conditions)
             raise ArgumentError, "exists? expects a scalar key, a Hash or a bound SQL expression"
           end
 
@@ -226,7 +229,8 @@ module ValueRecord
       end
 
       def find_many(pk, ids)
-        binds = ids.map { |id| finder_bind(pk, id) }.uniq(&:value_before_type_cast)
+        pk_type = resolve_table_metadata&.column(pk)&.type_name
+        binds = ids.map { |id| finder_bind(pk, id) }.uniq { |bind| normalize_pk_lookup(bind.value_before_type_cast, pk_type) }
         offset = offset_value || 0
         remaining = [binds.size - offset, 0].max
         expected_size = limit_value ? [limit_value, remaining].min : remaining
@@ -240,9 +244,9 @@ module ValueRecord
         unless select_values.empty? || select_values.include?(@table[pk]) || select_values.include?(@table[Arel.star])
           relation = relation.select(pk)
         end
-        by_id = relation.to_a.to_h { |record| [record.to_h.fetch(pk), record] }
+        by_id = relation.to_a.to_h { |record| [normalize_pk_lookup(record.to_h.fetch(pk), pk_type), record] }
         records = if order_values.empty?
-          ordered = binds.filter_map { |bind| by_id[bind.value_before_type_cast] }
+          ordered = binds.filter_map { |bind| by_id[normalize_pk_lookup(bind.value_before_type_cast, pk_type)] }
           ordered.slice(offset, expected_size) || EMPTY_RESULT
         else
           by_id.values
@@ -256,6 +260,16 @@ module ValueRecord
           )
         end
         records.freeze
+      end
+
+      def normalize_pk_lookup(value, pk_type)
+        return value unless value.is_a?(String)
+
+        case pk_type
+        when "citext" then value.downcase
+        when "bpchar" then value.rstrip
+        else value
+        end
       end
 
       def finder_bind(pk, id)

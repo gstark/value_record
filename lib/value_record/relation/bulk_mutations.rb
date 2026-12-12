@@ -50,7 +50,7 @@ module ValueRecord
             raise ArgumentError, "Cannot update GENERATED ALWAYS AS IDENTITY column #{name.inspect}"
           end
 
-          codec = @executor.type_registry.for_column(column)
+          codec = Types.codec_for_model_column(model, column, @executor.type_registry)
           cast = codec.cast(value, field: name)
           [name, Arel::BindValue.new(name: name.to_s, value: cast, type: codec)]
         end

@@ -78,6 +78,30 @@ module ValueRecord
     }.freeze
     private_constant :BUILTIN_CODEC_CLASSES
 
+    class CastOverrideCodec
+      def initialize(caster, base_codec)
+        @caster = caster
+        @base_codec = base_codec
+        @accepts_field = caster.method(:cast).parameters.any? do |type, name|
+          type == :keyrest || ((type == :key || type == :keyreq) && name == :field)
+        end
+        freeze
+      end
+
+      def cast(value, field: nil)
+        @accepts_field ? @caster.cast(value, field:) : @caster.cast(value)
+      end
+
+      def serialize(value, field: nil)
+        @base_codec.serialize(cast(value, field:), field:)
+      end
+
+      def deserialize(value, field: nil)
+        cast(@base_codec.deserialize(value, field:), field:)
+      end
+    end
+    private_constant :CastOverrideCodec
+
     def self.default_registry
       DEFAULT_REGISTRY
     end
@@ -87,6 +111,18 @@ module ValueRecord
       return BUILTIN_CODEC_CLASSES.key?(codec.element_codec.class) if codec.instance_of?(ArrayCodec)
 
       true
+    end
+
+    def self.codec_for_model_column(model, column, registry, attribute_types: nil)
+      override = if attribute_types
+        attribute_types[column.name]
+      elsif model.respond_to?(:explicit_attribute_types)
+        model.explicit_attribute_types[column.name]
+      end
+      return registry.for_column(column) unless override
+      return override if override.respond_to?(:serialize)
+
+      CastOverrideCodec.new(override, registry.for_column(column))
     end
   end
 end

@@ -118,44 +118,46 @@ module ValueRecord
         reflection = node.reflection
         owner_key, target_key = reflection.join_keys.values_at(:owner_key, :target_key)
         keys = records.map { |record| record.to_h.fetch(owner_key) }
-        distinct_keys = keys.compact.uniq
+        non_nil_keys = keys.compact
+        equivalence = non_nil_keys.empty? ? nil : join_key_equivalence(reflection, owner_key, target_key)
+        distinct_keys = deduplicate_join_keys(non_nil_keys, equivalence)
 
         if reflection.has_many?
-          load_collection(reflection, owner_key, target_key, keys, distinct_keys, node.children, loaded)
+          load_collection(reflection, owner_key, target_key, keys, distinct_keys, equivalence, node.children, loaded)
         else
-          load_singular(reflection, owner_key, target_key, keys, distinct_keys, node.children, loaded)
+          load_singular(reflection, owner_key, target_key, keys, distinct_keys, equivalence, node.children, loaded)
         end
       end
 
-      def load_collection(reflection, owner_key, target_key, keys, distinct_keys, child_plan, loaded)
+      def load_collection(reflection, owner_key, target_key, keys, distinct_keys, equivalence, child_plan, loaded)
         children = fetch_collection_targets(reflection, target_key, distinct_keys)
         unless child_plan.empty? || children.empty?
           children = preload_plan(children, reflection.target_class, child_plan)
         end
 
-        case_insensitive = !children.empty? && case_insensitive_join?(reflection, owner_key, target_key)
+        equivalence ||= join_key_equivalence(reflection, owner_key, target_key) unless children.empty?
         grouped = {}
         children.each do |child|
-          lookup = normalize_join_key(child.to_h.fetch(target_key), case_insensitive)
+          lookup = normalize_join_key(child.to_h.fetch(target_key), equivalence)
           (grouped[lookup] ||= []) << child
         end
         grouped.each_value(&:freeze)
 
         keys.each_with_index do |key, i|
-          lookup = normalize_join_key(key, case_insensitive)
+          lookup = normalize_join_key(key, equivalence)
           loaded[i][reflection.name] = key.nil? ? EMPTY_COLLECTION : grouped.fetch(lookup, EMPTY_COLLECTION)
         end
       end
 
-      def load_singular(reflection, owner_key, target_key, keys, distinct_keys, child_plan, loaded)
-        index, case_insensitive = targets_by_key(reflection, owner_key, target_key, distinct_keys)
+      def load_singular(reflection, owner_key, target_key, keys, distinct_keys, equivalence, child_plan, loaded)
+        index, equivalence = targets_by_key(reflection, owner_key, target_key, distinct_keys, equivalence)
         unless child_plan.empty? || index.empty?
           preloaded = preload_plan(index.values, reflection.target_class, child_plan)
           index = index.keys.zip(preloaded).to_h
         end
 
         keys.each_with_index do |key, i|
-          lookup = normalize_join_key(key, case_insensitive)
+          lookup = normalize_join_key(key, equivalence)
           loaded[i][reflection.name] = key.nil? ? nil : index[lookup]
         end
       end
@@ -175,19 +177,18 @@ module ValueRecord
         fetched
       end
 
-      def targets_by_key(reflection, owner_key, target_key, keys)
-        return [{}, false] if keys.empty?
+      def targets_by_key(reflection, owner_key, target_key, keys, equivalence)
+        return [{}, equivalence] if keys.empty?
 
         target_class = queryable_target_class(reflection)
         index = {}
-        case_insensitive = nil
         keys.each_slice(@batch_size) do |batch|
           rows = target_class.where(target_key => batch).to_a
-          if case_insensitive.nil? && !rows.empty?
-            case_insensitive = case_insensitive_join?(reflection, owner_key, target_key)
+          if equivalence.nil? && !rows.empty?
+            equivalence = join_key_equivalence(reflection, owner_key, target_key)
           end
           rows.each do |target|
-            key = normalize_join_key(target.to_h.fetch(target_key), case_insensitive)
+            key = normalize_join_key(target.to_h.fetch(target_key), equivalence)
             # has_one permits at most one row. Query order must never select a winner.
             if reflection.has_one? && index.key?(key)
               raise AmbiguousHasOneError, "multiple #{target_class} rows for #{reflection.owner_class}.#{reflection.name}"
@@ -195,12 +196,31 @@ module ValueRecord
             index[key] = target
           end
         end
-        [index, case_insensitive == true]
+        [index, equivalence]
       end
 
-      def case_insensitive_join?(reflection, owner_key, target_key)
-        safe_column_type(reflection.owner_class, owner_key) == "citext" ||
-          safe_column_type(reflection.target_class, target_key) == "citext"
+      def join_key_equivalence(reflection, owner_key, target_key)
+        owner_type = safe_column_type(reflection.owner_class, owner_key)
+        target_type = safe_column_type(reflection.target_class, target_key)
+        return :citext if owner_type == "citext" || target_type == "citext"
+        return :bpchar if owner_type == "bpchar" || target_type == "bpchar"
+
+        nil
+      end
+
+      def deduplicate_join_keys(keys, equivalence)
+        return keys.uniq if equivalence.nil?
+
+        seen = {}
+        result = []
+        keys.each do |key|
+          norm = normalize_join_key(key, equivalence)
+          next if seen.key?(norm)
+
+          seen[norm] = true
+          result << key
+        end
+        result
       end
 
       def safe_column_type(model, column_name)
@@ -212,8 +232,14 @@ module ValueRecord
         nil
       end
 
-      def normalize_join_key(key, case_insensitive)
-        (case_insensitive && key.is_a?(String)) ? key.downcase : key
+      def normalize_join_key(key, equivalence)
+        return key unless key.is_a?(String)
+
+        case equivalence
+        when :citext then key.downcase
+        when :bpchar then key.rstrip
+        else key
+        end
       end
 
       def queryable_target_class(reflection)

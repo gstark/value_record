@@ -65,7 +65,8 @@ module ValueRecord
         private
 
         def cache_key(model, table, metadata, registry)
-          [model.object_id, table.name, metadata.object_id, registry.object_id].freeze
+          explicit_types = model.respond_to?(:explicit_attribute_types) ? model.explicit_attribute_types : nil
+          [model.object_id, table.name, metadata.object_id, registry.object_id, explicit_types&.object_id].freeze
         end
 
         def fetch_entry(model, table, metadata, registry)
@@ -90,7 +91,7 @@ module ValueRecord
         def build_entry(model, metadata, registry)
           pk = metadata.primary_key
           pk_col = pk ? metadata.column(pk) : nil
-          pk_codec = pk_col ? registry.for_column(pk_col) : nil
+          pk_codec = pk_col ? Types.codec_for_model_column(model, pk_col, registry) : nil
           mapper = RowMapper.cached(model:, table_metadata: metadata, registry:, mode: :record)
           Entry.new(pk:, pk_codec:, mapper:, find_sql: nil, first_sql: nil, take_sql: nil)
         end

@@ -63,7 +63,7 @@ module ValueRecord
         if column.identity == :always
           raise ArgumentError, "Cannot supply GENERATED ALWAYS AS IDENTITY column #{name.inspect} for table #{table.qualified_name.inspect}"
         end
-        registry.for_column(column)
+        Types.codec_for_model_column(@model, column, registry)
       end
 
       def mapper(mode)
@@ -165,7 +165,7 @@ module ValueRecord
       end
 
       def bind(name, value, assignment: true)
-        codec = assignment ? insert_codec!(name) : registry.for_column(column!(name))
+        codec = assignment ? insert_codec!(name) : Types.codec_for_model_column(@model, column!(name), registry)
         coerced = cast_value(codec, value, name)
         Arel::BindValue.new(name: name.is_a?(Symbol) ? name.name : name.to_s, value: coerced, type: codec)
       end

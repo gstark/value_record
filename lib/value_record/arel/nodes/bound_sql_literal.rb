@@ -74,6 +74,12 @@ module ValueRecord
 
         # Scan once at construction. The visitor only assigns parameter numbers.
         class Scanner < StringScanner
+          NON_VALUE_KEYWORDS = %w[
+            AND AS BETWEEN BY CASE DISTINCT ELSE FROM GROUP HAVING ILIKE IN IS
+            LIKE LIMIT NOT OFFSET ON OR ORDER SELECT SET THEN VALUES WHEN WHERE
+          ].each_with_object({}) { |kw, hash| hash[kw] = true }.freeze
+          private_constant :NON_VALUE_KEYWORDS
+
           def split
             parts = []
             start = 0
@@ -116,7 +122,11 @@ module ValueRecord
                 prev_was_value = false
                 next
               end
-              if skip(/[[:alpha:]_][[:word:]$]*/) || skip(/\d+(?:\.\d+)?/)
+              if (ident = scan(/[[:alpha:]_][[:word:]$]*/))
+                prev_was_value = !NON_VALUE_KEYWORDS.key?(ident.upcase)
+                next
+              end
+              if skip(/\d+(?:\.\d+)?/)
                 prev_was_value = true
                 next
               end
@@ -141,7 +151,7 @@ module ValueRecord
               elsif skip(/%(?:[{<])|#\{/)
                 raise BindError, "SQL interpolation is not supported"
               elsif check(/%[sd]\b/)
-                if pos > 0 && /[[:word:])\]]/.match?(string.getbyte(pos - 1).chr)
+                if prev_was_value
                   getch
                   prev_was_value = false
                 else

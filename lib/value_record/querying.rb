@@ -15,7 +15,7 @@ module ValueRecord
     private_constant :UNSPECIFIED, :CACHE_MUTEX
 
     class LazyPredicateBuilder
-      Snapshot = Data.define(:table_name, :metadata, :registry, :builder)
+      Snapshot = Data.define(:table_name, :metadata, :registry, :attribute_types, :builder)
       private_constant :Snapshot
 
       def initialize(model)
@@ -46,19 +46,22 @@ module ValueRecord
         table = @model.arel_table
         metadata = @model.table_metadata
         registry = @model.type_registry
+        attribute_types = @model.respond_to?(:explicit_attribute_types) ? @model.explicit_attribute_types : nil
         snap = @snapshot
-        if snap && snap.table_name == table.name && snap.metadata.equal?(metadata) && snap.registry.equal?(registry)
+        if snap && snap.table_name == table.name && snap.metadata.equal?(metadata) &&
+            snap.registry.equal?(registry) && snap.attribute_types.equal?(attribute_types)
           return snap.builder
         end
 
         @mutex.synchronize do
           snap = @snapshot
-          if snap && snap.table_name == table.name && snap.metadata.equal?(metadata) && snap.registry.equal?(registry)
+          if snap && snap.table_name == table.name && snap.metadata.equal?(metadata) &&
+              snap.registry.equal?(registry) && snap.attribute_types.equal?(attribute_types)
             return snap.builder
           end
 
-          builder = Relation::PredicateBuilder.new(table, metadata, type_registry: registry)
-          @snapshot = Snapshot.new(table_name: table.name, metadata:, registry:, builder:)
+          builder = Relation::PredicateBuilder.new(table, metadata, type_registry: registry, attribute_types:)
+          @snapshot = Snapshot.new(table_name: table.name, metadata:, registry:, attribute_types:, builder:)
           builder
         end
       end
