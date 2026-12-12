@@ -449,30 +449,29 @@ See [doc/benchmarks.md](doc/benchmarks.md) for full `min / median / max` tables,
 
 ## Lines of code comparison
 
-Measured across Ruby source files in `lib/**/*.rb` on Ruby `3.4.13` (`ValueRecord 0.1.0` vs `ActiveRecord 8.1.4.1` and `pg 1.7.1` from `gemfiles/reference.gemfile.lock`). SLOC counts non-blank, non-comment lines (excluding `#` comment lines and `=begin`/`=end` blocks); C extension sources are excluded from both sides.
+Measured across Ruby source files in `lib/**/*.rb` on Ruby `3.4.13` (`ValueRecord 0.1.0` vs `ActiveRecord 8.1.4.1` and `pg 1.7.1` from `gemfiles/reference.gemfile.lock`). SLOC counts non-blank, non-comment lines (excluding `#` comment lines and `=begin`/`=end` blocks); C extension sources are excluded from both sides. Test-support code shipped inside `lib/` (fixtures, test helpers, lint modules) and test-harness runtime gems (`minitest`, `prism`, `drb`) are broken out from non-test runtime code.
 
 ### Library vs library
 
-| Library | Ruby files (`lib/**/*.rb`) | Ruby SLOC | Total lines | Relative size (SLOC) |
+| Library | Non-test files / SLOC (total) | Test-support files / SLOC (total) | Combined `lib/` SLOC (total) | Relative non-test SLOC |
 | --- | ---: | ---: | ---: | ---: |
-| `ValueRecord 0.1.0` | 125 | 11,115 | 14,040 | 1.0x |
-| `ActiveRecord 8.1.4.1` | 397 | 40,458 | 68,058 | 3.6x |
+| `ValueRecord 0.1.0` | 125 / 11,115 (14,040) | 0 / 0 (0) | 11,115 (14,040) | 1.0x |
+| `ActiveRecord 8.1.4.1` | 387 / 39,504 (66,225) | 10 / 954 (1,833) | 40,458 (68,058) | 3.6x |
 
-`ValueRecord`'s 11,115 SLOC comprises 7,917 SLOC of original code (60 files) and 3,198 SLOC of adapted Arel/`WhereClause`/`PredicateBuilder` files (65 files). `ActiveRecord` additionally ships multi-database adapters (PostgreSQL, MySQL/Trilogy, SQLite3), schema migrations, callbacks, validations, and Railties integration.
+`ValueRecord`'s 11,115 SLOC comprises 7,917 SLOC of original code (60 files) and 3,198 SLOC of adapted Arel/`WhereClause`/`PredicateBuilder` files (65 files). Outside the shipped gem, the `ValueRecord` repository contains 21,954 SLOC of tests (66 files / 20,631 SLOC in `spec/` and 6 files / 1,323 SLOC in `reference/`) plus 2,356 SLOC in `benchmarks/`. `ActiveRecord`'s 10 test-support files in `lib/` are `fixtures.rb`, `fixture_set/*.rb`, `encryption/encrypted_fixtures.rb`, `test_databases.rb`, `test_fixtures.rb`, and `testing/query_assertions.rb`; its non-test code also ships multi-database adapters (PostgreSQL, MySQL/Trilogy, SQLite3), schema migrations, callbacks, validations, and Railties integration.
 
 ### Full PostgreSQL runtime dependency tree
 
-Transitive runtime gem closure required to query PostgreSQL (`value_record` + `bigdecimal` + `pg` vs `activerecord` + `pg` + all transitive runtime dependencies, excluding test-only gems):
+Transitive runtime gem closure required to query PostgreSQL (`value_record` + `bigdecimal` + `pg` vs `activerecord` + `pg` + all transitive runtime dependencies, excluding test-only Gemfile entries such as `rspec`):
 
-| Runtime stack | Gems | Ruby files (`lib/**/*.rb`) | Ruby SLOC | Total lines | Relative size (SLOC) |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| `ValueRecord 0.1.0` + runtime deps | 3 | 159 | 13,800 | 18,985 | 1.0x |
-| `ActiveRecord 8.1.4.1` + `pg` + runtime deps | 18 | 1,119 | 122,926 | 228,635 | 8.9x |
+| Runtime stack | Non-test gems / files / SLOC (total) | Test-support & harness files / SLOC (total) | Combined SLOC (total) | Relative non-test SLOC |
+| --- | ---: | ---: | ---: | ---: |
+| `ValueRecord 0.1.0` + runtime deps | 3 / 159 / 13,800 (18,985) | 0 / 0 (0) | 13,800 (18,985) | 1.0x |
+| `ActiveRecord 8.1.4.1` + `pg` + runtime deps | 15 / 1,003 / 79,419 (146,364) | 116 / 43,507 (82,271) | 122,926 (228,635) | 5.8x |
 
-- **`ValueRecord` tree (3 gems):** `value_record 0.1.0` (11,115 SLOC), `pg 1.7.1` (1,427), `bigdecimal 4.1.3` (1,258).
-- **`ActiveRecord` + `pg` tree (18 gems):** `activerecord 8.1.4.1` (40,458 SLOC), `prism 2.3.0` (36,771), `activesupport 8.1.4.1` (16,662), `concurrent-ruby 1.3.8` (7,749), `activemodel 8.1.4.1` (3,991), `i18n 1.15.2` (3,138), `tzinfo 2.0.6` (2,700), `minitest 6.1.0` (2,656), `uri 1.1.2` (2,228), `drb 2.2.3` (1,675), `pg 1.7.1` (1,427), `bigdecimal 4.1.3` (1,258), `json 3.3.0` (1,198), `logger 1.7.0` (482), `connection_pool 3.0.3` (293), `timeout 0.6.1` (168), `securerandom 0.4.1` (41), `base64 0.3.0` (31).
-
-`activesupport` pulls in `minitest` -> `prism` (36,771 SLOC) as a runtime dependency; even excluding `prism`, the `ActiveRecord` PostgreSQL runtime tree is 86,155 SLOC (6.2x larger than `ValueRecord`'s full runtime tree).
+- **`ValueRecord` non-test runtime tree (3 gems, 13,800 SLOC):** `value_record 0.1.0` (11,115 SLOC), `pg 1.7.1` (1,427), `bigdecimal 4.1.3` (1,258).
+- **`ActiveRecord` + `pg` non-test runtime tree (15 gems, 79,419 SLOC):** `activerecord 8.1.4.1` (39,504 SLOC), `activesupport 8.1.4.1` (15,261), `concurrent-ruby 1.3.8` (7,749), `activemodel 8.1.4.1` (3,941), `i18n 1.15.2` (3,138), `tzinfo 2.0.6` (2,700), `uri 1.1.2` (2,228), `pg 1.7.1` (1,427), `bigdecimal 4.1.3` (1,258), `json 3.3.0` (1,198), `logger 1.7.0` (482), `connection_pool 3.0.3` (293), `timeout 0.6.1` (168), `securerandom 0.4.1` (41), `base64 0.3.0` (31).
+- **Test-support & test-harness code in `ActiveRecord`'s runtime tree (43,507 SLOC):** 3 runtime test-harness gems pulled in by `activesupport` (`prism 2.3.0` 36,771 SLOC, `minitest 6.1.0` 2,656, `drb 2.2.3` 1,675 — 77 files / 41,102 SLOC) plus 39 test/fixture/lint files inside `activesupport` (28 files / 1,401 SLOC), `activerecord` (10 files / 954 SLOC), and `activemodel` (1 file / 50 SLOC). Including test code, the combined runtime tree is 122,926 SLOC (**8.9x** `ValueRecord`).
 
 ## Runnable examples
 
