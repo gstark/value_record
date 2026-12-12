@@ -7,8 +7,12 @@
 
 require "value_record/arel/alias_predication"
 require "value_record/arel/attributes/attribute"
+require "value_record/arel/bind_value"
+require "value_record/arel/collectors/bind"
+require "value_record/arel/collectors/composite"
 require "value_record/arel/collectors/plain_string"
 require "value_record/arel/collectors/sql_string"
+require "value_record/arel/compiler"
 require "value_record/arel/errors"
 require "value_record/arel/expressions"
 require "value_record/arel/factory_methods"

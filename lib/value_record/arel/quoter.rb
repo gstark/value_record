@@ -1,19 +1,27 @@
 # frozen_string_literal: true
 
+require "value_record/arel/nodes/sql_literal"
+
 module ValueRecord
   module Arel
-    # Minimal explicit quoting context for Visitors::ToSql using PostgreSQL identifier quoting.
+    # Narrow explicit PostgreSQL quoting context for Visitors::ToSql and Visitors::PostgreSQL.
     class Quoter
       def quote_table_name(name)
-        name.to_s.split(".").map { |part| quote_column_name(part) }.join(".")
+        return name.to_s if name.is_a?(Nodes::SqlLiteral)
+
+        name.to_s.split(".", -1).map { |part| quote_identifier(part) }.join(".")
       end
 
       def quote_column_name(name)
-        %("#{name.to_s.gsub('"', '""')}")
+        return name.to_s if name.is_a?(Nodes::SqlLiteral) || name.to_s == "*"
+
+        quote_identifier(name)
       end
 
       def quote(value)
         case value
+        when Nodes::SqlLiteral
+          value.to_s
         when nil
           "NULL"
         when true
@@ -29,6 +37,12 @@ module ValueRecord
         else
           "'#{value.to_s.gsub("'", "''")}'"
         end
+      end
+
+      private
+
+      def quote_identifier(identifier)
+        %("#{identifier.to_s.gsub('"', '""')}")
       end
     end
   end

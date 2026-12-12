@@ -5,6 +5,7 @@
 # License: MIT (see THIRD_PARTY_NOTICES.md)
 # Local changes: Namespaced under ValueRecord::Arel, excluded non-PostgreSQL visitors, and ordered requires alphabetically.
 
+require "value_record/arel/visitors/postgresql"
 require "value_record/arel/visitors/to_sql"
 require "value_record/arel/visitors/visitor"
 

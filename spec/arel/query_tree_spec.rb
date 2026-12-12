@@ -496,7 +496,11 @@ RSpec.describe ValueRecord::Arel do
       root = File.expand_path("../..", __dir__)
       arel_files = [File.join(root, "lib/value_record/arel.rb")] +
         Dir.glob(File.join(root, "lib/value_record/arel/**/*.rb")).sort
-      original_files = [File.join(root, "lib/value_record/arel/quoter.rb")]
+      original_files = [
+        File.join(root, "lib/value_record/arel/bind_value.rb"),
+        File.join(root, "lib/value_record/arel/compiler.rb"),
+        File.join(root, "lib/value_record/arel/quoter.rb")
+      ]
       adapted_files = arel_files - original_files
 
       expect(adapted_files).not_to be_empty
