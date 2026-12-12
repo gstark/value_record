@@ -7,12 +7,21 @@ module ValueRecord
   class SchemaNotLoadedError < Error
   end
 
+  class ImmutablePrimaryKeyError < Error
+  end
+
   class Record
     FIELD_NAME_PATTERN = /\A[[:alpha:]_][[:alnum:]_]*\z/
     private_constant :FIELD_NAME_PATTERN
 
     UNSPECIFIED = Object.new.freeze
     private_constant :UNSPECIFIED
+
+    EMPTY_CHANGES = {}.freeze
+    private_constant :EMPTY_CHANGES
+
+    EMPTY_TYPES = {}.freeze
+    private_constant :EMPTY_TYPES
 
     class GeneratedReaders < Module
     end
@@ -22,11 +31,13 @@ module ValueRecord
     @schema_loaded = false
     @explicit_fields = false
     @attribute_readers_module = nil
+    @primary_key = :id
+    @attribute_types = EMPTY_TYPES
 
     class << self
       def inherited(subclass)
         super
-        subclass.send(:initialize_record_class_state)
+        subclass.send(:initialize_record_class_state, primary_key: @primary_key)
       end
 
       def members
@@ -37,16 +48,44 @@ module ValueRecord
         @schema_loaded
       end
 
-      def fields(*names)
-        normalized = bind_schema(names)
+      def primary_key(name = UNSPECIFIED)
+        return @primary_key if name.equal?(UNSPECIFIED)
+
+        self.primary_key = name
+      end
+
+      def primary_key=(name)
+        @primary_key = normalize_primary_key(name)
+      end
+
+      def attribute_types(types = UNSPECIFIED)
+        return @attribute_types if types.equal?(UNSPECIFIED)
+
+        self.attribute_types = types
+      end
+
+      def attribute_types=(types)
+        @attribute_types = normalize_attribute_types(types)
+      end
+
+      def fields(*names, primary_key: UNSPECIFIED, types: UNSPECIFIED)
+        normalized = bind_schema(names, primary_key: primary_key, types: types)
         @explicit_fields = true
         normalized
       end
 
-      def bind_schema(columns)
+      def bind_schema(columns, primary_key: UNSPECIFIED, types: UNSPECIFIED)
         normalized = normalize_field_names(columns)
+        resolved_primary_key = primary_key.equal?(UNSPECIFIED) ? @primary_key : normalize_primary_key(primary_key)
+        resolved_types = if types.equal?(UNSPECIFIED)
+          @attribute_types.slice(*normalized).freeze
+        else
+          normalize_attribute_types(types)
+        end
         @schema_members = normalized
         @schema_loaded = true
+        @primary_key = resolved_primary_key
+        @attribute_types = resolved_types
         sync_attribute_readers(normalized)
         normalized
       end
@@ -57,17 +96,86 @@ module ValueRecord
           raise SchemaNotLoadedError, "schema not loaded for #{label}; bind schema or declare fields"
         end
 
-        attributes = ValueFreezer.freeze_attributes(coerce_new_attributes(positional, keyword))
+        coerced = cast_attributes(coerce_new_attributes(positional, keyword))
+        attributes = ValueFreezer.freeze_attributes(coerced)
         allocate_record(attributes, baseline: nil, persisted: false)
       end
 
       private
 
-      def initialize_record_class_state
+      def initialize_record_class_state(primary_key: :id)
         @schema_members = [].freeze
         @schema_loaded = false
         @explicit_fields = false
         @attribute_readers_module = nil
+        @primary_key = primary_key
+        @attribute_types = EMPTY_TYPES
+      end
+
+      def normalize_attribute_types(types)
+        return EMPTY_TYPES if types.nil?
+        unless types.is_a?(Hash)
+          raise ArgumentError, "attribute types must be a Hash (got #{types.class})"
+        end
+
+        normalized = {}
+        types.each do |key, codec|
+          sym = normalize_field_name(key)
+          if normalized.key?(sym)
+            raise ArgumentError, "duplicate attribute type: #{sym.inspect}"
+          end
+          unless codec.respond_to?(:cast)
+            raise ArgumentError, "attribute type for #{sym.inspect} must respond to #cast"
+          end
+
+          normalized[sym] = codec
+        end
+
+        normalized.freeze
+      end
+
+      def cast_attributes(attributes)
+        return attributes if @attribute_types.empty?
+
+        attributes.each_with_object({}) do |(key, value), cast|
+          cast[key] = cast_attribute_value(key, value)
+        end
+      end
+
+      def cast_attribute_value(key, value)
+        codec = @attribute_types[key]
+        return value unless codec
+
+        if codec_accepts_field_keyword?(codec)
+          codec.cast(value, field: key)
+        else
+          codec.cast(value)
+        end
+      end
+
+      def codec_accepts_field_keyword?(codec)
+        codec.method(:cast).parameters.any? do |type, name|
+          type == :keyrest || ((type == :key || type == :keyreq) && name == :field)
+        end
+      end
+
+      def normalize_primary_key(name)
+        return nil if name.nil? || name == false
+
+        normalize_field_name(name)
+      end
+
+      def normalize_field_name(column)
+        unless column.is_a?(Symbol) || column.is_a?(String)
+          raise ArgumentError, "invalid field name: #{column.inspect} (expected Symbol or String)"
+        end
+
+        name_str = column.to_s
+        unless FIELD_NAME_PATTERN.match?(name_str)
+          raise ArgumentError, "invalid field name: #{column.inspect}"
+        end
+
+        name_str.to_sym
       end
 
       def normalize_field_names(columns)
@@ -77,16 +185,7 @@ module ValueRecord
 
         seen = {}
         columns.map do |column|
-          unless column.is_a?(Symbol) || column.is_a?(String)
-            raise ArgumentError, "invalid field name: #{column.inspect} (expected Symbol or String)"
-          end
-
-          name_str = column.to_s
-          unless FIELD_NAME_PATTERN.match?(name_str)
-            raise ArgumentError, "invalid field name: #{column.inspect}"
-          end
-
-          sym = name_str.to_sym
+          sym = normalize_field_name(column)
           if seen.key?(sym)
             raise ArgumentError, "duplicate field name: #{sym.inspect}"
           end
@@ -173,7 +272,7 @@ module ValueRecord
       end
     end
 
-    attr_reader :members
+    attr_reader :changes, :members
 
     def persisted?
       @persisted
@@ -181,6 +280,36 @@ module ValueRecord
 
     def new_record?
       !@persisted
+    end
+
+    def with(**updates)
+      return self if updates.empty?
+
+      normalized = {}
+      updates.each do |key, value|
+        sym = normalize_attribute_key(key)
+        if normalized.key?(sym)
+          raise ArgumentError, "duplicate attribute: #{sym.inspect}"
+        end
+
+        normalized[sym] = ValueFreezer.freeze_copy(self.class.send(:cast_attribute_value, sym, value))
+      end
+
+      if @persisted
+        pk = self.class.primary_key
+        if pk && normalized.key?(pk) && @baseline&.key?(pk) && !normalized[pk].eql?(@baseline[pk])
+          raise ImmutablePrimaryKeyError, "cannot change primary key #{pk.inspect} on a persisted #{self.class}"
+        end
+      end
+
+      next_attributes = @attributes.merge(normalized).freeze
+      self.class.send(:allocate_record, next_attributes, baseline: @baseline, persisted: @persisted)
+    end
+
+    def changed?(attribute = nil)
+      return !@changes.empty? if attribute.nil?
+
+      @changes.key?(normalize_attribute_key(attribute))
     end
 
     def to_h(&block)
@@ -203,7 +332,7 @@ module ValueRecord
     end
 
     def ==(other)
-      # History metadata (@baseline, @persisted) is intentionally excluded so
+      # History metadata (@baseline, @changes, @persisted) is intentionally excluded so
       # value equality depends only on class identity and public attributes.
       other.instance_of?(self.class) && @attributes == other.instance_variable_get(:@attributes)
     end
@@ -258,7 +387,37 @@ module ValueRecord
       @members = @attributes.keys.freeze
       @baseline = baseline
       @persisted = persisted
+      @changes = compute_changes(attributes, baseline, persisted)
       freeze
+    end
+
+    def normalize_attribute_key(key)
+      sym = case key
+      when Symbol
+        key
+      when String
+        key.to_sym
+      end
+
+      return sym if sym && @attributes.key?(sym)
+
+      raise ArgumentError, "unknown attribute: #{key.inspect}"
+    end
+
+    def compute_changes(attributes, baseline, persisted)
+      return EMPTY_CHANGES unless persisted && baseline
+      return EMPTY_CHANGES if attributes.equal?(baseline)
+
+      diff = {}
+      attributes.each do |key, current|
+        # Strict eql? avoids conflating numeric types (0 vs 0.0) or falsy boundaries
+        # while still treating equal values after codec conversion as unchanged.
+        if !baseline.key?(key) || !current.eql?(baseline[key])
+          diff[key] = [baseline[key], current].freeze
+        end
+      end
+
+      diff.empty? ? EMPTY_CHANGES : diff.freeze
     end
   end
 end

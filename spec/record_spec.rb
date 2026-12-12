@@ -350,7 +350,8 @@ RSpec.describe ValueRecord::Record do
       expect(described_class.public_instance_methods(false)).to contain_exactly(
         :==, :eql?, :hash, :inspect, :to_s,
         :members, :to_h, :deconstruct, :deconstruct_keys,
-        :persisted?, :new_record?, :respond_to?
+        :persisted?, :new_record?, :respond_to?,
+        :with, :changes, :changed?
       )
     end
   end
