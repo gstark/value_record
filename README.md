@@ -487,35 +487,35 @@ Steady-state medians measured on Ruby `3.4.13` against PostgreSQL `17.12` (`TRIA
   <thead>
     <tr>
       <th align="left">Metric</th>
-      <th align="right"><code>ValueRecord 0.1.0</code></th>
-      <th align="right"><code>ActiveRecord 8.1.4.1</code></th>
-      <th align="right"><code>::Data</code> baseline</th>
+      <th align="right">ValueRecord&nbsp;0.1.0</th>
+      <th align="right">ActiveRecord&nbsp;8.1.4.1</th>
+      <th align="right">::Data&nbsp;baseline</th>
     </tr>
   </thead>
   <tbody>
     <tr>
       <td><b>Public instance methods</b><br><sub>10-column <code>User</code>, excluding <code>Object</code></sub></td>
       <td align="right"><b>22</b><br><sub>0 persistence methods</sub></td>
-      <td align="right">522</td>
-      <td align="right">15</td>
+      <td align="right">522<br><sub>23.7x more methods</sub></td>
+      <td align="right">15<br><sub>base value type</sub></td>
     </tr>
     <tr>
       <td><b>Shallow instance size</b><br><sub>Single hydrated record</sub></td>
-      <td align="right"><b>80 B</b><br><sub>4.0x smaller than AR</sub></td>
-      <td align="right">320 B</td>
-      <td align="right">160 B</td>
+      <td align="right"><b>80&nbsp;B</b><br><sub>4.0x smaller than AR</sub></td>
+      <td align="right">320&nbsp;B<br><sub>4.0x larger</sub></td>
+      <td align="right">160&nbsp;B<br><sub>2.0x larger</sub></td>
     </tr>
     <tr>
       <td><b>Hot attribute reader</b><br><sub><code>id</code> + <code>first_name</code>, 10k ops, 0 SQL</sub></td>
-      <td align="right"><b>0.99 ms</b><br><sub>10.10M ops/s, 0 allocs</sub></td>
-      <td align="right">2.82 ms<br><sub>3.55M ops/s, 0 allocs</sub></td>
-      <td align="right">0.26 ms<br><sub>38.1M ops/s, 0 allocs</sub></td>
+      <td align="right"><b>0.99&nbsp;ms</b><br><sub>10.10M ops/s, 0 allocs</sub></td>
+      <td align="right">2.82&nbsp;ms<br><sub>3.55M ops/s, 0 allocs</sub></td>
+      <td align="right">0.26&nbsp;ms<br><sub>38.1M ops/s, 0 allocs</sub></td>
     </tr>
     <tr>
       <td><b>In-memory <code>Model.new</code></b><br><sub>1,000 objects, 0 SQL</sub></td>
-      <td align="right"><b>3.70 ms</b><br><sub>4 allocs/obj</sub></td>
-      <td align="right">9.70 ms<br><sub>24 allocs/obj</sub></td>
-      <td align="right">0.53 ms<br><sub>2 allocs/obj</sub></td>
+      <td align="right"><b>3.70&nbsp;ms</b><br><sub>4 allocs/obj</sub></td>
+      <td align="right">9.70&nbsp;ms<br><sub>24 allocs/obj</sub></td>
+      <td align="right">0.53&nbsp;ms<br><sub>2 allocs/obj</sub></td>
     </tr>
   </tbody>
 </table>
@@ -526,9 +526,9 @@ Steady-state medians measured on Ruby `3.4.13` against PostgreSQL `17.12` (`TRIA
   <thead>
     <tr>
       <th align="left">Workload</th>
-      <th align="right"><code>ValueRecord 0.1.0</code></th>
-      <th align="right"><code>ActiveRecord 8.1.4.1</code></th>
-      <th align="right">vs AR</th>
+      <th align="right">ValueRecord&nbsp;0.1.0</th>
+      <th align="right">ActiveRecord&nbsp;8.1.4.1</th>
+      <th align="right">vs&nbsp;AR</th>
     </tr>
   </thead>
   <tbody>
@@ -537,87 +537,87 @@ Steady-state medians measured on Ruby `3.4.13` against PostgreSQL `17.12` (`TRIA
     </tr>
     <tr>
       <td><b>Cold schema queries</b><br><sub>Initial read + 3-table preload</sub></td>
-      <td align="right"><b>3 queries</b><br><sub>1 read, 2 preload</sub></td>
-      <td align="right">16 queries<br><sub>12 read, 4 preload</sub></td>
-      <td align="right"><b>5.3x fewer</b></td>
+      <td align="right"><b>3&nbsp;queries</b><br><sub>1 read, 2 preload</sub></td>
+      <td align="right">16&nbsp;queries<br><sub>12 read, 4 preload</sub></td>
+      <td align="right"><b>5.3x</b><br><sub>fewer</sub></td>
     </tr>
     <tr>
       <td><b>Warm <code>pluck(:id, :email)</code></b><br><sub>200 rows, 1 query</sub></td>
-      <td align="right"><b>0.60 ms</b><br><sub>176 B/row</sub></td>
-      <td align="right">1.00 ms<br><sub>296 B/row</sub></td>
-      <td align="right"><b>1.7x</b></td>
+      <td align="right"><b>0.60&nbsp;ms</b><br><sub>176 B/row</sub></td>
+      <td align="right">1.00&nbsp;ms<br><sub>296 B/row</sub></td>
+      <td align="right"><b>1.7x</b><br><sub>faster</sub></td>
     </tr>
     <tr>
       <td><b>Warm full-record read (200 rows)</b><br><sub>1 query, 10 columns eagerly decoded</sub></td>
-      <td align="right"><b>0.80 ms</b><br><sub>8.3 allocs/row, 1,030 B/row</sub></td>
-      <td align="right">1.39 ms<br><sub>13.6 allocs/row, 1,579 B/row</sub></td>
-      <td align="right"><b>1.7x</b></td>
+      <td align="right"><b>0.80&nbsp;ms</b><br><sub>8.3 allocs/row, 1,030 B/row</sub></td>
+      <td align="right">1.39&nbsp;ms<br><sub>13.6 allocs/row, 1,579 B/row</sub></td>
+      <td align="right"><b>1.7x</b><br><sub>faster</sub></td>
     </tr>
     <tr>
       <td><b>Warm full-record read (1,000 rows)</b><br><sub>1 query, 10 columns eagerly decoded</sub></td>
-      <td align="right"><b>3.06 ms</b><br><sub>8.1 allocs/row, 1,033 B/row</sub></td>
-      <td align="right">3.65 ms<br><sub>13.1 allocs/row, 1,570 B/row</sub></td>
-      <td align="right"><b>1.2x</b></td>
+      <td align="right"><b>3.06&nbsp;ms</b><br><sub>8.1 allocs/row, 1,033 B/row</sub></td>
+      <td align="right">3.65&nbsp;ms<br><sub>13.1 allocs/row, 1,570 B/row</sub></td>
+      <td align="right"><b>1.2x</b><br><sub>faster</sub></td>
     </tr>
     <tr>
       <td><b>Keyset <code>find_in_batches</code></b><br><sub>200 rows, batch size 50</sub></td>
-      <td align="right"><b>1.36 ms</b><br><sub>4 queries, 50 peak live</sub></td>
-      <td align="right">3.08 ms<br><sub>5 queries, 100 peak live</sub></td>
-      <td align="right"><b>2.3x</b></td>
+      <td align="right"><b>1.36&nbsp;ms</b><br><sub>4 queries, 50 peak live</sub></td>
+      <td align="right">3.08&nbsp;ms<br><sub>5 queries, 100 peak live</sub></td>
+      <td align="right"><b>2.3x</b><br><sub>faster</sub></td>
     </tr>
     <tr>
       <td><b>Preload <code>includes(:company, :posts)</code></b><br><sub>200 users + 600 posts, 3 queries</sub></td>
-      <td align="right"><b>4.53 ms</b><br><sub>39 allocs/user, 3,964 B/user</sub></td>
-      <td align="right">9.71 ms<br><sub>83 allocs/user, 6,789 B/user</sub></td>
-      <td align="right"><b>2.1x</b></td>
+      <td align="right"><b>4.53&nbsp;ms</b><br><sub>39 allocs/user, 3,964 B/user</sub></td>
+      <td align="right">9.71&nbsp;ms<br><sub>83 allocs/user, 6,789 B/user</sub></td>
+      <td align="right"><b>2.1x</b><br><sub>faster</sub></td>
     </tr>
     <tr>
       <td colspan="4"><b>Point lookups and lazy chaining</b></td>
     </tr>
     <tr>
       <td><b><code>User.find(id)</code></b><br><sub>100 ops, 100 queries</sub></td>
-      <td align="right"><b>4.23 ms</b><br><sub>42.3 us/op, 18 allocs</sub></td>
-      <td align="right">10.76 ms<br><sub>107.6 us/op, 58 allocs</sub></td>
-      <td align="right"><b>2.5x</b></td>
+      <td align="right"><b>4.23&nbsp;ms</b><br><sub>42.3 us/op, 18 allocs</sub></td>
+      <td align="right">10.76&nbsp;ms<br><sub>107.6 us/op, 58 allocs</sub></td>
+      <td align="right"><b>2.5x</b><br><sub>faster</sub></td>
     </tr>
     <tr>
       <td><b><code>User.first</code> / <code>User.take</code></b><br><sub>100 ops, 100 queries</sub></td>
-      <td align="right"><b>4.49 / 4.04 ms</b><br><sub>11 allocs/op</sub></td>
-      <td align="right">17.67 / 17.10 ms<br><sub>128 / 89 allocs/op</sub></td>
-      <td align="right"><b>3.9x / 4.2x</b></td>
+      <td align="right"><b>4.49&nbsp;/&nbsp;4.04&nbsp;ms</b><br><sub>11 allocs/op</sub></td>
+      <td align="right">17.67&nbsp;/&nbsp;17.10&nbsp;ms<br><sub>128 / 89 allocs/op</sub></td>
+      <td align="right"><b>3.9x&nbsp;/&nbsp;4.2x</b><br><sub>faster</sub></td>
     </tr>
     <tr>
       <td><b>Lazy scope chain</b><br><sub>1,000 chains, 0 SQL</sub></td>
-      <td align="right"><b>21.27 ms</b><br><sub>35 allocs/op</sub></td>
-      <td align="right">28.51 ms<br><sub>76 allocs/op</sub></td>
-      <td align="right"><b>1.3x</b></td>
+      <td align="right"><b>21.27&nbsp;ms</b><br><sub>35 allocs/op</sub></td>
+      <td align="right">28.51&nbsp;ms<br><sub>76 allocs/op</sub></td>
+      <td align="right"><b>1.3x</b><br><sub>faster</sub></td>
     </tr>
     <tr>
       <td colspan="4"><b>Single-row and bulk writes</b></td>
     </tr>
     <tr>
       <td><b>Single-row <code>create!</code></b><br><sub>50 ops, <code>RETURNING *</code></sub></td>
-      <td align="right"><b>4.15 ms</b><br><sub>12,050 ops/s, 69 allocs/op</sub></td>
-      <td align="right">17.62 ms<br><sub>2,839 ops/s, 168 allocs/op</sub></td>
-      <td align="right"><b>4.2x</b></td>
+      <td align="right"><b>4.15&nbsp;ms</b><br><sub>12,050 ops/s, 69 allocs/op</sub></td>
+      <td align="right">17.62&nbsp;ms<br><sub>2,839 ops/s, 168 allocs/op</sub></td>
+      <td align="right"><b>4.2x</b><br><sub>faster</sub></td>
     </tr>
     <tr>
       <td><b>Single-row <code>update!</code></b><br><sub>50 ops, <code>RETURNING *</code></sub></td>
-      <td align="right"><b>4.10 ms</b><br><sub>12,207 ops/s, 47 allocs/op</sub></td>
-      <td align="right">17.40 ms<br><sub>2,873 ops/s, 151 allocs/op</sub></td>
-      <td align="right"><b>4.2x</b></td>
+      <td align="right"><b>4.10&nbsp;ms</b><br><sub>12,207 ops/s, 47 allocs/op</sub></td>
+      <td align="right">17.40&nbsp;ms<br><sub>2,873 ops/s, 151 allocs/op</sub></td>
+      <td align="right"><b>4.2x</b><br><sub>faster</sub></td>
     </tr>
     <tr>
       <td><b>Single-row <code>delete!</code> vs <code>destroy!</code> / <code>delete</code></b><br><sub>50 ops, <code>RETURNING *</code></sub></td>
-      <td align="right"><b>9.86 ms</b><br><sub>32 allocs/op</sub></td>
-      <td align="right">15.04 / 15.82 ms<br><sub>57 allocs/op</sub></td>
-      <td align="right"><b>1.5x / 1.6x</b></td>
+      <td align="right"><b>9.86&nbsp;ms</b><br><sub>32 allocs/op</sub></td>
+      <td align="right">15.04&nbsp;/&nbsp;15.82&nbsp;ms<br><sub>57 allocs/op</sub></td>
+      <td align="right"><b>1.5x&nbsp;/&nbsp;1.6x</b><br><sub>faster</sub></td>
     </tr>
     <tr>
       <td><b>Bulk <code>insert_all!</code></b><br><sub>100 rows, 1 query</sub></td>
-      <td align="right"><b>1.93 ms</b><br><sub>51,723 rows/s</sub></td>
-      <td align="right">4.59 ms<br><sub>21,766 rows/s</sub></td>
-      <td align="right"><b>2.4x</b></td>
+      <td align="right"><b>1.93&nbsp;ms</b><br><sub>51,723 rows/s</sub></td>
+      <td align="right">4.59&nbsp;ms<br><sub>21,766 rows/s</sub></td>
+      <td align="right"><b>2.4x</b><br><sub>faster</sub></td>
     </tr>
   </tbody>
 </table>
@@ -653,51 +653,46 @@ Measured across Ruby source files in `lib/**/*.rb` on Ruby `3.4.13` (`ValueRecor
   <thead>
     <tr>
       <th align="left">Stack</th>
-      <th align="right">Gems</th>
       <th align="right">Files</th>
-      <th align="right">Non-test SLOC</th>
-      <th align="right">Test / harness SLOC</th>
+      <th align="right">Non-test&nbsp;SLOC</th>
+      <th align="right">Test&nbsp;SLOC</th>
       <th align="right">Ratio</th>
     </tr>
   </thead>
   <tbody>
     <tr>
-      <td colspan="6"><b>Library vs library (<code>lib/**/*.rb</code>)</b></td>
+      <td colspan="5"><b>Library vs library (<code>lib/**/*.rb</code>)</b></td>
     </tr>
     <tr>
-      <td><b><code>ValueRecord 0.1.0</code></b><br><sub>60 original + 65 adapted Arel/clause files</sub></td>
-      <td align="right"><b>1</b></td>
-      <td align="right"><b>125</b></td>
-      <td align="right"><b>11,343</b><br><sub>14,314 total</sub></td>
-      <td align="right"><b>0</b><br><sub>0 files</sub></td>
-      <td align="right"><b>1.0x</b></td>
+      <td><b>ValueRecord 0.1.0</b><br><sub>60 original, 65 adapted</sub></td>
+      <td align="right"><b>125</b><br><sub>non-test</sub></td>
+      <td align="right"><b>11,343</b><br><sub>14,314&nbsp;total</sub></td>
+      <td align="right"><b>0</b><br><sub>0&nbsp;files</sub></td>
+      <td align="right"><b>1.0x</b><br><sub>baseline</sub></td>
     </tr>
     <tr>
-      <td><code>ActiveRecord 8.1.4.1</code><br><sub>Multi-DB adapters, migrations, callbacks, Railties</sub></td>
-      <td align="right">1</td>
-      <td align="right">387 + 10</td>
-      <td align="right">39,504<br><sub>66,225 total</sub></td>
-      <td align="right">954<br><sub>10 files, 1,833 total</sub></td>
+      <td>ActiveRecord 8.1.4.1<br><sub>Multi-DB, migrations, callbacks, Railties</sub></td>
+      <td align="right">397<br><sub>387&nbsp;+&nbsp;10&nbsp;test</sub></td>
+      <td align="right">39,504<br><sub>66,225&nbsp;total</sub></td>
+      <td align="right">954<br><sub>1,833&nbsp;total</sub></td>
       <td align="right">3.5x<br><sub>non-test</sub></td>
     </tr>
     <tr>
-      <td colspan="6"><b>Full PostgreSQL runtime dependency tree</b></td>
+      <td colspan="5"><b>Full PostgreSQL runtime dependency tree</b></td>
     </tr>
     <tr>
-      <td><b><code>ValueRecord</code> + runtime deps</b><br><sub><code>value_record</code>, <code>pg</code>, <code>bigdecimal</code></sub></td>
-      <td align="right"><b>3</b></td>
-      <td align="right"><b>159</b></td>
-      <td align="right"><b>14,028</b><br><sub>19,259 total</sub></td>
-      <td align="right"><b>0</b><br><sub>0 files</sub></td>
-      <td align="right"><b>1.0x</b></td>
+      <td><b>ValueRecord + deps</b> <sub>(3&nbsp;gems)</sub><br><sub><code>value_record</code>, <code>pg</code>, <code>bigdecimal</code></sub></td>
+      <td align="right"><b>159</b><br><sub>non-test</sub></td>
+      <td align="right"><b>14,028</b><br><sub>19,259&nbsp;total</sub></td>
+      <td align="right"><b>0</b><br><sub>0&nbsp;files</sub></td>
+      <td align="right"><b>1.0x</b><br><sub>baseline</sub></td>
     </tr>
     <tr>
-      <td><code>ActiveRecord</code> + <code>pg</code> + runtime deps<br><sub>15 non-test gems + 3 test-harness gems</sub></td>
-      <td align="right">15 + 3</td>
-      <td align="right">1,003 + 116</td>
-      <td align="right">79,419<br><sub>146,364 total</sub></td>
-      <td align="right">43,507<br><sub>116 files, 82,271 total</sub></td>
-      <td align="right">5.7x / 8.8x<br><sub>non-test / combined</sub></td>
+      <td>ActiveRecord + deps <sub>(18&nbsp;gems)</sub><br><sub>15 runtime + 3 test-harness gems</sub></td>
+      <td align="right">1,119<br><sub>1,003&nbsp;+&nbsp;116&nbsp;test</sub></td>
+      <td align="right">79,419<br><sub>146,364&nbsp;total</sub></td>
+      <td align="right">43,507<br><sub>82,271&nbsp;total</sub></td>
+      <td align="right">5.7x&nbsp;/&nbsp;8.8x<br><sub>non-test&nbsp;/&nbsp;all</sub></td>
     </tr>
   </tbody>
 </table>
