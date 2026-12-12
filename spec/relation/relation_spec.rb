@@ -453,7 +453,6 @@ RSpec.describe ValueRecord::Relation do
         default_scope
         before_save
         count
-        any?
         nonexistent_method
       ]
 

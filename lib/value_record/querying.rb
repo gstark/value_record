@@ -282,6 +282,38 @@ module ValueRecord
       all.first!
     end
 
+    def take(...)
+      all.take(...)
+    end
+
+    def take!
+      all.take!
+    end
+
+    def last(...)
+      all.last(...)
+    end
+
+    def last!
+      all.last!
+    end
+
+    def exists?(...)
+      all.exists?(...)
+    end
+
+    def any?(&block)
+      all.any?(&block)
+    end
+
+    def none?(&block)
+      all.none?(&block)
+    end
+
+    def empty?
+      all.empty?
+    end
+
     private
 
     def default_schema_cache_for(current_adapter)

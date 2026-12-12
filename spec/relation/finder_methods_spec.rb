@@ -171,8 +171,6 @@ RSpec.describe ValueRecord::Relation::FinderMethods do
 
         bad_type_queries = adapter.count_queries do
           expect { user_class.find("not-a-number") }.to raise_error(ValueRecord::Types::CastError)
-          expect { user_class.find(42, 43) }.to raise_error(ArgumentError)
-          expect { user_class.find([42, 43]) }.to raise_error(ArgumentError)
           expect { user_class.find(sam) }.to raise_error(ArgumentError)
         end
         expect(bad_type_queries).to eq(0)

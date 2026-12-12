@@ -6,13 +6,16 @@ module ValueRecord
   class Relation
     module FinderMethods
       def find(*ids)
-        if ids.length > 1 || (ids.length == 1 && ids.first.is_a?(Array))
-          raise ArgumentError, "find accepts a single primary key value (batch array/multi-ID find is not supported yet)"
-        end
-
         raise_missing_primary_key! if explicitly_keyless_model?
 
-        if ids.empty? || ids.first.nil?
+        many = ids.length > 1 || ids.first.is_a?(Array)
+        if ids.length == 1 && ids.first.is_a?(Array)
+          ids = ids.first
+          return EMPTY_RESULT if ids.empty?
+        end
+
+        ids = ids.compact
+        if ids.empty?
           pk = @model.respond_to?(:primary_key) ? @model.primary_key : nil
           raise RecordNotFound.new(
             "Couldn't find #{model_label} without an ID",
@@ -21,13 +24,15 @@ module ValueRecord
           )
         end
 
-        id = ids.first
-        if defined?(ValueRecord::Record) && id.is_a?(ValueRecord::Record)
+        if defined?(ValueRecord::Record) && ids.any?(ValueRecord::Record)
           raise ArgumentError, "You are passing an instance of ValueRecord::Record to `find`. Please pass the primary key value instead."
         end
 
         pk = resolve_primary_key!
-        record = where(pk => id).limit(single_row_limit).to_a.first
+        return find_many(pk, ids) if many
+
+        id = ids.first
+        record = where(pk => id).take
         return record unless record.nil?
 
         raise RecordNotFound.new(
@@ -43,7 +48,7 @@ module ValueRecord
           raise ArgumentError, "find_by requires at least one condition"
         end
 
-        where(*args, **kwargs).limit(single_row_limit).to_a.first
+        where(*args, **kwargs).take
       end
 
       def find_by!(*args, **kwargs)
@@ -51,33 +56,139 @@ module ValueRecord
           raise ArgumentError, "find_by! requires at least one condition"
         end
 
-        record = find_by(*args, **kwargs)
-        return record unless record.nil?
-
-        raise RecordNotFound.new("Couldn't find #{model_label}", model: model_label)
+        find_by(*args, **kwargs) || raise_record_not_found!
       end
 
       def first(limit = nil)
-        if limit.nil?
-          ordered_for_finder.limit(single_row_limit).to_a.first
-        else
-          unless limit.is_a?(Integer) && limit >= 0
-            raise ArgumentError, "first limit must be a non-negative Integer or nil"
-          end
+        return ordered_for_finder.take if limit.nil?
 
-          effective_limit = limit_value.nil? ? limit : [limit_value, limit].min
-          ordered_for_finder.limit(effective_limit).to_a
-        end
+        validate_finder_count!(limit)
+        ordered_for_finder.limit(capped_limit(limit)).to_a
       end
 
       def first!
-        record = first
-        return record unless record.nil?
+        first || raise_record_not_found!
+      end
 
-        raise RecordNotFound.new("Couldn't find #{model_label}", model: model_label)
+      def last(count = UNSPECIFIED)
+        single = count.equal?(UNSPECIFIED)
+        validate_finder_count!(count) unless single
+        return EMPTY_RESULT if count == 0
+
+        if limit_value || offset_value
+          rows = ordered_for_finder.to_a
+          return single ? rows.last : rows.last(count).freeze
+        end
+
+        single ? reverse_order.take : reverse_order.limit(count).to_a.reverse.freeze
+      end
+
+      def last!
+        last || raise_record_not_found!
+      end
+
+      def take(count = UNSPECIFIED)
+        return limit(capped_limit(1)).to_a.first if count.equal?(UNSPECIFIED)
+
+        validate_finder_count!(count)
+        return EMPTY_RESULT if count == 0
+
+        limit(capped_limit(count)).to_a
+      end
+
+      def take!
+        take || raise_record_not_found!
+      end
+
+      def exists?(conditions = :none)
+        return false if null_relation? || limit_value == 0 || !conditions
+
+        case conditions
+        when :none
+          exists_in_scope?
+        when Hash, Arel::Nodes::BoundSqlLiteral
+          where(conditions).exists?
+        when String, Array, Range, Relation, Arel::Nodes::Node
+          raise ArgumentError, "exists? expects a scalar key, a Hash or a bound SQL expression"
+        else
+          if defined?(ValueRecord::Record) && conditions.is_a?(ValueRecord::Record)
+            raise ArgumentError, "Pass a primary key to exists? instead of a record"
+          end
+
+          where(resolve_primary_key! => conditions).exists?
+        end
+      end
+
+      def any?(&block)
+        block ? to_a.any?(&block) : exists?
+      end
+
+      def none?(&block)
+        block ? to_a.none?(&block) : !exists?
+      end
+
+      def empty?
+        !exists?
       end
 
       private
+
+      def exists_in_scope?
+        return !limit(1).to_a.empty? unless @executor.is_a?(Executor)
+
+        scope = offset_value ? self : except(:order, :distinct)
+        manager = Executor.build_select_manager(scope.limit(1))
+        if offset_value && distinct_value
+          # Replacing the distinct columns with a constant would collapse all rows.
+          manager = Arel::SelectManager.new(manager.as("distinct_rows"))
+        end
+        manager.projections = [Arel.sql("1 AS one")]
+        compiled = Arel::Compiler.compile(manager)
+        !@executor.adapter.execute(compiled.sql, compiled.binds, category: :select).empty?
+      end
+
+      def raise_record_not_found!
+        raise RecordNotFound.new("Couldn't find #{model_label}", model: model_label)
+      end
+
+      def validate_finder_count!(count)
+        return if count.is_a?(Integer) && count >= 0
+
+        raise ArgumentError, "limit must be a non-negative Integer"
+      end
+
+      def find_many(pk, ids)
+        binds = ids.map { |id| finder_bind(pk, id) }.uniq(&:value_before_type_cast)
+        window = binds.slice(offset_value || 0, limit_value || binds.size)
+        return EMPTY_RESULT if window.nil? || window.empty?
+
+        # Without a database order, paginate the requested keys before querying.
+        relation = if order_values.empty?
+          except(:limit, :offset).where(@table[pk].in(window))
+        else
+          where(@table[pk].in(binds))
+        end
+        unless select_values.empty? || select_values.include?(@table[pk]) || select_values.include?(@table[Arel.star])
+          relation = relation.select(pk)
+        end
+        by_id = relation.to_a.to_h { |record| [record.to_h.fetch(pk), record] }
+        records = order_values.empty? ? window.filter_map { |bind| by_id[bind.value_before_type_cast] } : by_id.values
+        if records.size != window.size
+          raise RecordNotFound.new(
+            "Couldn't find all #{model_label} records with primary key #{pk.inspect} (found #{records.size}, expected #{window.size})",
+            model: model_label,
+            primary_key: pk,
+            id: ids
+          )
+        end
+        records.freeze
+      end
+
+      def finder_bind(pk, id)
+        return @predicate_builder.build_bind_attribute(pk, id) if @predicate_builder.respond_to?(:build_bind_attribute)
+
+        Arel::Nodes::BindParam.new(Arel::BindValue.new(name: pk, value: id))
+      end
 
       def ordered_for_finder
         return self unless order_values.empty?
@@ -86,8 +197,8 @@ module ValueRecord
         order(pk => :asc)
       end
 
-      def single_row_limit
-        (limit_value == 0) ? 0 : 1
+      def capped_limit(count)
+        limit_value ? [limit_value, count].min : count
       end
 
       def explicitly_keyless_model?
