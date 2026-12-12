@@ -43,28 +43,18 @@ module ValueRecord
         validate_combinable_relation!(other, :or)
         check_structural_compatibility!(other, :or)
 
-        if null_relation? && other.null_relation?
-          combined_where = freeze_where_clause(@state.where_clause.or(other.where_clause))
-          return with_state(@state.with(where_clause: combined_where, null_relation: true))
+        if null_relation? != other.null_relation?
+          return null_relation? ? with_state(other.state) : self
         end
-        return with_state(other.state) if null_relation?
-        return self if other.null_relation?
 
-        combined_where = freeze_where_clause(@state.where_clause.or(other.where_clause))
-        with_state(@state.with(where_clause: combined_where))
+        combine_predicates(other, null_relation: null_relation?, &:or)
       end
 
       def and(other)
         validate_combinable_relation!(other, :and)
         check_structural_compatibility!(other, :and)
 
-        combined_where = freeze_where_clause(@state.where_clause + other.where_clause)
-        with_state(
-          @state.with(
-            where_clause: combined_where,
-            null_relation: null_relation? || other.null_relation?
-          )
-        )
+        combine_predicates(other, null_relation: null_relation? || other.null_relation?, &:+)
       end
 
       # A foreign scope must target one explicit join. Only the base relation
@@ -121,6 +111,16 @@ module ValueRecord
       end
 
       private
+
+      def combine_predicates(other, null_relation:)
+        if having_clause == other.having_clause
+          combined = freeze_where_clause(yield(where_clause, other.where_clause))
+          with_state(@state.with(where_clause: combined, null_relation:))
+        else
+          combined = freeze_where_clause(yield(having_clause, other.having_clause))
+          with_state(@state.with(having_clause: combined, null_relation:))
+        end
+      end
 
       def without_clauses(clauses, method_name)
         changes = {}
@@ -223,6 +223,8 @@ module ValueRecord
 
         STRUCTURAL_CLAUSES.each do |clause_name, reader|
           next unless @state.respond_to?(reader) && other.state.respond_to?(reader)
+          # Different HAVING filters can combine only over the same input rows.
+          next if clause_name == :having && !group_values.empty? && where_clause == other.where_clause
 
           if @state.public_send(reader) != other.state.public_send(reader)
             incompatible << clause_name

@@ -762,6 +762,8 @@ module ValueRecord
       seen = {}
       conditions.flat_map do |key, value|
         target, real_table_name = value.is_a?(Hash) ? resolve_predicate_target(key) : nil
+        next Arel::Nodes::False.new.freeze if target && value.empty?
+
         attributes = target ? value : {key => value}
         table = target || @table
         attributes.each_key do |column|
