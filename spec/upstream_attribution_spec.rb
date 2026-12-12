@@ -88,4 +88,44 @@ RSpec.describe "Upstream attribution" do
     expect(content).to include("https://github.com/rails/rails/blob/3f290b759c8e2ffe7c257951b1255740751355e4/activerecord/lib/arel/visitors/postgresql.rb")
     expect(content).to include("https://github.com/rails/rails/blob/3f290b759c8e2ffe7c257951b1255740751355e4/activerecord/test/cases/arel/visitors/postgres_test.rb")
   end
+
+  it "maps every Rails-attributed file under lib/value_record/ with its MIT header in doc/upstream_sources.md" do
+    root = File.expand_path("..", __dir__)
+    doc = File.read(File.join(root, "doc/upstream_sources.md"))
+    allowed_areas = %w[arel-ast dml-write-nodes pg-visitor-binds bound-sql where-clause predicate-builder]
+
+    adapted_files = Dir.glob(File.join(root, "lib/**/*.rb")).sort.filter_map do |full_path|
+      content = File.read(full_path)
+      next unless content.include?("Adapted from Ruby on Rails") || content.include?("Source: activerecord/")
+
+      full_path.delete_prefix("#{root}/")
+    end
+
+    expect(adapted_files).not_to be_empty
+
+    mapped_rows = doc.scan(%r{^\|\s*`(lib/value_record/[^`]+\.rb)`\s*\|\s*`(activerecord/lib/[^`]+\.rb)`\s*\|\s*`([^`]+)`\s*\|})
+    expect(mapped_rows.map(&:first).uniq.size).to eq(mapped_rows.size)
+
+    mapped_by_local = mapped_rows.to_h { |local_path, upstream_path, area| [local_path, [upstream_path, area]] }
+    expect(mapped_by_local.keys.sort).to eq(adapted_files)
+
+    adapted_files.each do |relative_path|
+      lines = File.readlines(File.join(root, relative_path), chomp: true).first(6)
+      upstream_path, area = mapped_by_local.fetch(relative_path)
+
+      expect(lines[0]).to eq("# frozen_string_literal: true"), relative_path
+      expect(lines[2]).to eq("# Adapted from Ruby on Rails v8.1.4.1 (commit 3f290b759c8e2ffe7c257951b1255740751355e4)"), relative_path
+      expect(lines[3]).to eq("# Source: #{upstream_path}"), relative_path
+      expect(lines[4]).to eq("# License: MIT (see THIRD_PARTY_NOTICES.md)"), relative_path
+      expect(lines[5]).to match(/\A# Local changes: .+/), relative_path
+      expect(allowed_areas).to include(area), "#{relative_path} mapped to unknown area #{area.inspect}"
+    end
+  end
+
+  it "keeps runtime dependencies restricted to bigdecimal and pg in value_record.gemspec" do
+    spec = Gem::Specification.load(File.expand_path("../value_record.gemspec", __dir__))
+
+    expect(spec.runtime_dependencies.map(&:name).sort).to eq(%w[bigdecimal pg])
+    expect(spec.files).to include("THIRD_PARTY_NOTICES.md", "LICENSE.txt")
+  end
 end
