@@ -2,6 +2,7 @@
 
 require "value_record/arel"
 require "value_record/errors"
+require "value_record/persistence/bulk_inserter"
 require "value_record/row_mapper"
 require "value_record/schema"
 require "value_record/types"
@@ -35,6 +36,45 @@ module ValueRecord
     end
     private_constant :SchemaCacheStore
 
+    class InsertTarget
+      attr_reader :adapter, :table_name, :table, :registry
+
+      def initialize(model)
+        @model = model
+        @adapter = model.adapter
+        raise ConfigurationError, "adapter must be configured for #{model.name || model.inspect}" unless @adapter
+
+        @table_name = model.table_name.to_s if model.respond_to?(:table_name)
+        if @table_name.nil? || @table_name.empty?
+          raise ConfigurationError, "table_name must be configured for #{model.name || model.inspect}"
+        end
+
+        @registry = model.type_registry
+        cache = SchemaCacheStore.explicit_for(model) || SchemaCacheStore.for_adapter(@adapter)
+        @table = cache.fetch(@table_name)
+      end
+
+      def column!(name)
+        table.column(name) || raise(ArgumentError, "Unknown column #{name.inspect} for table #{table.qualified_name.inspect}")
+      end
+
+      def insert_codec!(name)
+        column = column!(name)
+        if column.generated?
+          raise ArgumentError, "Cannot supply database-generated column #{name.inspect} for table #{table.qualified_name.inspect}"
+        end
+        if column.identity == :always
+          raise ArgumentError, "Cannot supply GENERATED ALWAYS AS IDENTITY column #{name.inspect} for table #{table.qualified_name.inspect}"
+        end
+        registry.for_column(column)
+      end
+
+      def mapper(mode)
+        RowMapper.new(model: @model, table_metadata: table, registry:, mode:)
+      end
+    end
+    private_constant :InsertTarget
+
     class Inserter
       def initialize(model)
         @model = model
@@ -42,24 +82,16 @@ module ValueRecord
 
       def call(attributes, kwargs)
         normalized = normalize_attributes(attributes, kwargs)
-        adapter = resolve_adapter!
-        table_name = resolve_table_name!
-        registry = @model.type_registry
-        table_metadata = resolve_schema_cache(adapter).fetch(table_name)
-        bound_values = prepare_values(normalized, table_metadata, registry)
+        target = InsertTarget.new(@model)
+        bound_values = prepare_values(normalized, target)
 
         compiled = Arel::WriteCompiler.compile_insert(
-          table: table_name,
+          table: target.table_name,
           values: bound_values,
           returning: [Arel.sql("*")]
         )
-        result = adapter.execute(compiled.sql, compiled.binds, category: :insert)
-        rows = RowMapper.new(
-          model: @model,
-          table_metadata:,
-          registry:,
-          mode: :record
-        ).map(result)
+        result = target.adapter.execute(compiled.sql, compiled.binds, category: :insert)
+        rows = target.mapper(:record).map(result)
 
         unless rows.size == 1
           raise Error, "Expected INSERT ... RETURNING * to return 1 row, got #{rows.size}"
@@ -70,94 +102,22 @@ module ValueRecord
 
       private
 
-      def resolve_adapter!
-        resolved = @model.adapter
-        return resolved unless resolved.nil?
-
-        raise ConfigurationError, "adapter must be configured for #{@model.name || @model.inspect}"
-      end
-
-      def resolve_table_name!
-        unless @model.respond_to?(:table_name)
-          raise ConfigurationError, "table_name must be configured for #{@model.name || @model.inspect}"
-        end
-
-        resolved = @model.table_name
-        if resolved.nil? || resolved.to_s.empty?
-          raise ConfigurationError, "table_name must be configured for #{@model.name || @model.inspect}"
-        end
-
-        resolved.to_s
-      end
-
-      def resolve_schema_cache(adapter)
-        SchemaCacheStore.explicit_for(@model) || SchemaCacheStore.for_adapter(adapter)
-      end
-
       def normalize_attributes(attributes, kwargs)
         raw = if !attributes.equal?(UNSPECIFIED) && !kwargs.empty?
           raise ArgumentError, "Cannot pass both positional attributes and keyword arguments"
-        elsif !attributes.equal?(UNSPECIFIED)
-          unless attributes.is_a?(Hash)
-            raise ArgumentError, "Expected a Hash of attributes, got #{attributes.class}"
-          end
-
-          attributes
-        else
+        elsif attributes.equal?(UNSPECIFIED)
           kwargs
+        else
+          attributes
         end
-
-        normalized = {}
-        raw.each do |key, value|
-          symbol = normalize_key!(key)
-          if normalized.key?(symbol)
-            raise ArgumentError, "Duplicate attribute key: #{symbol.inspect}"
-          end
-
-          normalized[symbol] = value
-        end
-        normalized
+        InsertAttributes.normalize(raw)
       end
 
-      def normalize_key!(key)
-        unless key.is_a?(Symbol) || key.is_a?(String)
-          raise ArgumentError, "Attribute keys must be String or Symbol, got #{key.class}"
-        end
-
-        text = key.to_s
-        if text.empty?
-          raise ArgumentError, "Attribute keys cannot be empty"
-        end
-
-        text.to_sym
-      end
-
-      def prepare_values(attributes, table_metadata, registry)
-        bound_values = {}
-        attributes.each do |column_name, value|
-          column = table_metadata.column(column_name)
-          if column.nil?
-            raise ArgumentError, "Unknown column #{column_name.inspect} for table #{table_metadata.qualified_name.inspect}"
-          end
-
-          validate_insertable_column!(column, table_metadata)
-
-          codec = registry.for_column(column)
-          coerced = cast_value(codec, value, column.name)
-          bound_values[column.name] = Arel::BindValue.new(name: column.name.to_s, value: coerced, type: codec)
-        end
-        bound_values
-      end
-
-      def validate_insertable_column!(column, table_metadata)
-        if column.generated?
-          raise ArgumentError,
-            "Cannot supply database-generated column #{column.name.inspect} on create! for table #{table_metadata.qualified_name.inspect}"
-        end
-
-        if column.identity == :always
-          raise ArgumentError,
-            "Cannot supply GENERATED ALWAYS AS IDENTITY column #{column.name.inspect} on create! for table #{table_metadata.qualified_name.inspect}"
+      def prepare_values(attributes, target)
+        attributes.to_h do |name, value|
+          codec = target.insert_codec!(name)
+          coerced = cast_value(codec, value, name)
+          [name, Arel::BindValue.new(name: name.to_s, value: coerced, type: codec)]
         end
       end
 
@@ -178,6 +138,31 @@ module ValueRecord
       end
     end
     private_constant :Inserter
+
+    module InsertAttributes
+      def self.normalize(row)
+        raise ArgumentError, "Expected a Hash of attributes, got #{row.class}" unless row.is_a?(Hash)
+
+        normalized = {}
+        row.each do |key, value|
+          name = normalize_key!(key)
+          raise ArgumentError, "Duplicate attribute key: #{name.inspect}" if normalized.key?(name)
+
+          normalized[name] = value
+        end
+        normalized
+      end
+
+      def self.normalize_key!(key)
+        unless key.is_a?(Symbol) || key.is_a?(String)
+          raise ArgumentError, "Attribute keys must be String or Symbol, got #{key.class}"
+        end
+        raise ArgumentError, "Attribute keys cannot be empty" if key.empty?
+
+        key.to_sym
+      end
+    end
+    private_constant :InsertAttributes
 
     def adapter
       return @adapter if defined?(@adapter)
@@ -235,6 +220,24 @@ module ValueRecord
 
     def create!(attributes = UNSPECIFIED, **kwargs)
       Inserter.new(self).call(attributes, kwargs)
+    end
+
+    # Skip rows that conflict with a unique constraint. All rows must have the
+    # same columns. PostgreSQL supplies defaults for omitted columns.
+    # batch_size can reduce the number of rows per statement. Multiple
+    # statements share one transaction, including one DEFAULT VALUES per {}.
+    #
+    # BulkInsertResult#rows contains frozen hashes with typed values and
+    # symbol keys for a column name or list. By default, return the primary
+    # key if present. Use true or :* for persisted snapshots. Use false or []
+    # to omit RETURNING. The count always includes only rows inserted.
+    def insert_all(rows, returning: nil, batch_size: nil)
+      BulkInserter.new(self).call(rows, returning:, batch_size:, skip_duplicates: true)
+    end
+
+    # Like insert_all, but a conflict raises and rolls back all batches.
+    def insert_all!(rows, returning: nil, batch_size: nil)
+      BulkInserter.new(self).call(rows, returning:, batch_size:, skip_duplicates: false)
     end
   end
 end
