@@ -324,7 +324,7 @@ module ValueRecord
         if executor.respond_to?(:compile_manager)
           executor.compile_manager(manager)
         else
-          Arel::Compiler.compile(manager)
+          Arel::Compiler.compile(manager, bind_casted_literals: true)
         end
       end
 

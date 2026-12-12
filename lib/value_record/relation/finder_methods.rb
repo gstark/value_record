@@ -185,7 +185,11 @@ module ValueRecord
           manager = Arel::SelectManager.new(manager.as("distinct_rows"))
         end
         manager.projections = [Arel.sql("1 AS one")]
-        compiled = Arel::Compiler.compile(manager)
+        compiled = if @executor.respond_to?(:compile_manager)
+          @executor.compile_manager(manager)
+        else
+          Arel::Compiler.compile(manager, bind_casted_literals: true)
+        end
         !@executor.adapter.execute(compiled.sql, compiled.binds, category: :select).empty?
       end
 

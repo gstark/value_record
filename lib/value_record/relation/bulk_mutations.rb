@@ -103,13 +103,63 @@ module ValueRecord
         return if null_relation?
 
         predicate = where_clause.ast unless where_clause.empty?
-        unless predicate || allow_unfiltered.equal?(true)
+        if (!predicate || tautology_predicate?(predicate)) && !allow_unfiltered.equal?(true)
           raise ArgumentError, "Unfiltered bulk writes require allow_unfiltered: true"
         end
         unless @executor.is_a?(Executor)
           raise ConfigurationError, "Bulk writes require a query executor with an adapter for #{model_label}"
         end
         predicate
+      end
+
+      def tautology_predicate?(node)
+        case node
+        when Arel::Nodes::True
+          true
+        when Arel::Nodes::Grouping
+          tautology_predicate?(node.expr)
+        when Arel::Nodes::Not
+          contradiction_predicate?(node.expr)
+        when Arel::Nodes::NotIn
+          node.right.is_a?(Array) && (node.right.empty? || node.right.all? { |v| bulk_unboundable?(v) })
+        when Arel::Nodes::NotEqual
+          bulk_unboundable?(node.right)
+        when Arel::Nodes::GreaterThan, Arel::Nodes::GreaterThanOrEqual
+          bulk_unboundable?(node.right) == -1
+        when Arel::Nodes::LessThan, Arel::Nodes::LessThanOrEqual
+          bulk_unboundable?(node.right) == 1
+        when Arel::Nodes::And
+          !node.children.empty? && node.children.all? { |child| tautology_predicate?(child) }
+        when Arel::Nodes::Or
+          node.children.any? { |child| tautology_predicate?(child) }
+        else
+          false
+        end
+      end
+
+      def contradiction_predicate?(node)
+        case node
+        when Arel::Nodes::False
+          true
+        when Arel::Nodes::Grouping
+          contradiction_predicate?(node.expr)
+        when Arel::Nodes::Not
+          tautology_predicate?(node.expr)
+        when Arel::Nodes::In
+          node.right.is_a?(Array) && (node.right.empty? || node.right.all? { |v| bulk_unboundable?(v) })
+        when Arel::Nodes::Equality
+          bulk_unboundable?(node.right)
+        when Arel::Nodes::And
+          node.children.any? { |child| contradiction_predicate?(child) }
+        when Arel::Nodes::Or
+          !node.children.empty? && node.children.all? { |child| contradiction_predicate?(child) }
+        else
+          false
+        end
+      end
+
+      def bulk_unboundable?(value)
+        value.respond_to?(:unboundable?) && value.unboundable?
       end
     end
   end

@@ -272,7 +272,10 @@ module ValueRecord
     end
 
     def quote_ident(name)
-      %("#{name.to_s.gsub('"', '""')}")
+      str = name.to_s
+      raise ArgumentError, "Identifier cannot contain null bytes" if str.include?("\0")
+
+      %("#{str.gsub('"', '""')}")
     end
 
     def inspect

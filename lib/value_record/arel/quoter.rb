@@ -78,6 +78,8 @@ module ValueRecord
 
       def quote_identifier(identifier)
         str = identifier.is_a?(Symbol) ? identifier.name : identifier.to_s
+        raise ArgumentError, "Identifier cannot contain null bytes" if str.include?("\0")
+
         escaped = str.include?('"') ? str.gsub('"', '""') : str
         %("#{escaped}").freeze
       end
