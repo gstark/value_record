@@ -466,7 +466,7 @@ module ValueRecord
 
           mod.define_method(added_key) do
             @attributes.fetch(added_key) do
-              raise NoMethodError, "undefined method '#{added_key}' for an instance of #{self.class}"
+              ::Kernel.raise ::NoMethodError, "undefined method '#{added_key}' for an instance of #{self.class}"
             end
           end
         end
@@ -486,7 +486,7 @@ module ValueRecord
     def association(name)
       reflection = Associations::State.reflection!(self.class, name)
       @loaded_associations.fetch(reflection.name) do
-        raise Associations::AssociationNotLoadedError, "association #{reflection.name.inspect} is not loaded on #{self.class}"
+        ::Kernel.raise Associations::AssociationNotLoadedError, "association #{reflection.name.inspect} is not loaded on #{self.class}"
       end
     end
 
@@ -505,7 +505,7 @@ module ValueRecord
       updates.each do |key, value|
         sym = normalize_attribute_key(key)
         if normalized.key?(sym)
-          raise ArgumentError, "duplicate attribute: #{sym.inspect}"
+          ::Kernel.raise ::ArgumentError, "duplicate attribute: #{sym.inspect}"
         end
 
         normalized[sym] = if @attributes.key?(sym) && same_attribute_value?(value, @attributes[sym])
@@ -518,7 +518,7 @@ module ValueRecord
       if @persisted
         pk = self.class.primary_key
         if pk && normalized.key?(pk) && @baseline&.key?(pk) && !normalized[pk].eql?(@baseline[pk])
-          raise ImmutablePrimaryKeyError, "cannot change primary key #{pk.inspect} on a persisted #{self.class}"
+          ::Kernel.raise ImmutablePrimaryKeyError, "cannot change primary key #{pk.inspect} on a persisted #{self.class}"
         end
       end
 
@@ -547,7 +547,7 @@ module ValueRecord
     def deconstruct_keys(keys)
       return @attributes if keys.nil?
       unless keys.is_a?(Array)
-        raise TypeError, "wrong argument type #{keys.class} (expected Array or nil)"
+        ::Kernel.raise ::TypeError, "wrong argument type #{keys.class} (expected Array or nil)"
       end
 
       @attributes.slice(*keys).freeze
@@ -591,7 +591,7 @@ module ValueRecord
       if @attributes.key?(method_name)
         unless args.empty? && kwargs.empty?
           given = args.length + (kwargs.empty? ? 0 : 1)
-          raise ArgumentError, "wrong number of arguments (given #{given}, expected 0)"
+          ::Kernel.raise ::ArgumentError, "wrong number of arguments (given #{given}, expected 0)"
         end
 
         return @attributes[method_name]
@@ -634,7 +634,7 @@ module ValueRecord
 
       return sym if sym && @attributes.key?(sym)
 
-      raise ArgumentError, "unknown attribute: #{key.inspect}"
+      ::Kernel.raise ::ArgumentError, "unknown attribute: #{key.inspect}"
     end
 
     def compute_changes(attributes, baseline, persisted)
@@ -661,10 +661,18 @@ module ValueRecord
       false
     end
 
+    RESERVED_KERNEL_METHODS = %i[
+      abort at_exit autoload autoload? binding block_given? caller caller_locations
+      catch eval exec exit exit! fail fork format lambda load loop proc raise
+      require require_relative spawn sprintf syscall system throw trap warn
+    ].freeze
+    private_constant :RESERVED_KERNEL_METHODS
+
     RESERVED_READERS = (
       Object.public_instance_methods(true) +
       instance_methods(false) +
-      private_instance_methods(false)
+      private_instance_methods(false) +
+      RESERVED_KERNEL_METHODS
     ).each_with_object({}) { |name, hash| hash[name] = true }.freeze
     private_constant :RESERVED_READERS
   end

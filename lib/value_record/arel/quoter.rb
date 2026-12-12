@@ -23,7 +23,14 @@ module ValueRecord
       def quote_table_name(name)
         return name.to_s if name.is_a?(Nodes::SqlLiteral)
 
-        key = name.is_a?(Symbol) ? name.name : name.to_s
+        if name.is_a?(Symbol)
+          cached = lookup_cache(@table_cache, name)
+          return cached if cached
+
+          return store_cache(@table_cache, name, quote_identifier(name.name))
+        end
+
+        key = name.to_s
         cached = lookup_cache(@table_cache, key)
         return cached if cached
 
@@ -114,7 +121,7 @@ module ValueRecord
           value = cache[key]
           if value && cache.size > LRU_PROMOTE_THRESHOLD
             cache.delete(key)
-            cache[-key] = value
+            cache[key.is_a?(String) ? -key : key] = value
           end
           value
         end
@@ -124,7 +131,7 @@ module ValueRecord
         @mutex.synchronize do
           cache.delete(key)
           cache.shift while cache.size >= CACHE_LIMIT
-          cache[-key] = quoted
+          cache[key.is_a?(String) ? -key : key] = quoted
         end
         quoted
       end

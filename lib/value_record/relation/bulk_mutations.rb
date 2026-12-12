@@ -120,8 +120,10 @@ module ValueRecord
           tautology_predicate?(node.expr)
         when Arel::Nodes::Not
           contradiction_predicate?(node.expr)
+        when Arel::Nodes::IsNotDistinctFrom
+          node.left == node.right
         when Arel::Nodes::NotIn
-          node.right.is_a?(Array) && (node.right.empty? || node.right.all? { |v| bulk_unboundable?(v) })
+          empty_or_contradictory_in_rhs?(node.right)
         when Arel::Nodes::NotEqual
           bulk_unboundable?(node.right)
         when Arel::Nodes::GreaterThan, Arel::Nodes::GreaterThanOrEqual
@@ -132,6 +134,10 @@ module ValueRecord
           !node.children.empty? && node.children.all? { |child| tautology_predicate?(child) }
         when Arel::Nodes::Or
           node.children.any? { |child| tautology_predicate?(child) }
+        when Arel::Nodes::BoundSqlLiteral
+          node.positional_binds.empty? && node.named_binds.empty? && tautology_sql?(node.sql_with_placeholders)
+        when Arel::Nodes::SqlLiteral
+          tautology_sql?(node.to_s)
         else
           false
         end
@@ -145,17 +151,223 @@ module ValueRecord
           contradiction_predicate?(node.expr)
         when Arel::Nodes::Not
           tautology_predicate?(node.expr)
+        when Arel::Nodes::IsDistinctFrom
+          node.left == node.right
         when Arel::Nodes::In
-          node.right.is_a?(Array) && (node.right.empty? || node.right.all? { |v| bulk_unboundable?(v) })
+          empty_or_contradictory_in_rhs?(node.right)
         when Arel::Nodes::Equality
           bulk_unboundable?(node.right)
+        when Arel::Nodes::Between
+          inverted_between?(node)
         when Arel::Nodes::And
-          node.children.any? { |child| contradiction_predicate?(child) }
+          node.children.any? { |child| contradiction_predicate?(child) } || contradictory_range_and?(node.children)
         when Arel::Nodes::Or
           !node.children.empty? && node.children.all? { |child| contradiction_predicate?(child) }
+        when Arel::Nodes::BoundSqlLiteral
+          node.positional_binds.empty? && node.named_binds.empty? && contradiction_sql?(node.sql_with_placeholders)
+        when Arel::Nodes::SqlLiteral
+          contradiction_sql?(node.to_s)
         else
           false
         end
+      end
+
+      def empty_or_contradictory_in_rhs?(rhs)
+        case rhs
+        when Array
+          rhs.empty? || rhs.all? { |v| bulk_unboundable?(v) }
+        when Arel::SelectManager
+          contradictory_select_statement?(rhs.ast)
+        when Arel::Nodes::SelectStatement
+          contradictory_select_statement?(rhs)
+        else
+          false
+        end
+      end
+
+      def contradictory_select_statement?(stmt)
+        return false unless stmt.cores.is_a?(Array) && !stmt.cores.empty?
+
+        if stmt.limit && extract_bulk_scalar(stmt.limit.expr) == 0
+          return true
+        end
+
+        stmt.cores.all? do |core|
+          core.wheres.any? { |where_node| contradiction_predicate?(where_node) }
+        end
+      end
+
+      def inverted_between?(node)
+        rhs = node.right
+        return false unless rhs.is_a?(Arel::Nodes::And) && rhs.children.size == 2
+
+        low = extract_bulk_scalar(rhs.children[0])
+        high = extract_bulk_scalar(rhs.children[1])
+        return false if low.nil? || high.nil?
+
+        cmp = low <=> high
+        !cmp.nil? && cmp > 0
+      rescue ArgumentError, TypeError
+        false
+      end
+
+      def contradictory_range_and?(children)
+        lowers = []
+        uppers = []
+        children.each do |child|
+          case child
+          when Arel::Nodes::GreaterThan
+            val = extract_bulk_scalar(child.right)
+            lowers << [child.left, val, true] unless val.nil?
+          when Arel::Nodes::GreaterThanOrEqual
+            val = extract_bulk_scalar(child.right)
+            lowers << [child.left, val, false] unless val.nil?
+          when Arel::Nodes::LessThan
+            val = extract_bulk_scalar(child.right)
+            uppers << [child.left, val, true] unless val.nil?
+          when Arel::Nodes::LessThanOrEqual
+            val = extract_bulk_scalar(child.right)
+            uppers << [child.left, val, false] unless val.nil?
+          end
+        end
+
+        lowers.any? do |l_attr, low, l_strict|
+          uppers.any? do |u_attr, high, u_strict|
+            next false unless l_attr == u_attr
+
+            cmp = low <=> high
+            next false if cmp.nil?
+
+            cmp > 0 || (cmp == 0 && (l_strict || u_strict))
+          rescue ArgumentError, TypeError
+            false
+          end
+        end
+      end
+
+      def extract_bulk_scalar(node)
+        raw = case node
+        when Arel::Nodes::BindParam
+          bv = node.value
+          bv.respond_to?(:value) ? bv.value : bv
+        when Arel::Nodes::Casted, Arel::Nodes::Quoted
+          node.value
+        else
+          node
+        end
+        return raw if raw.is_a?(Numeric) || raw.is_a?(String) || raw.is_a?(Date) || raw.is_a?(Time)
+
+        nil
+      end
+
+      def normalize_sql_for_tautology(sql)
+        text = sql.to_s
+        text = text.gsub(%r{/\*.*?\*/}m, " ").gsub(/--[^\n]*/, " ").strip
+        loop do
+          break unless text.start_with?("(") && text.end_with?(")") && balanced_outer_parens?(text)
+
+          text = text[1..-2].strip
+        end
+        text
+      end
+
+      def balanced_outer_parens?(text)
+        depth = 0
+        i = 0
+        len = text.length
+        while i < len
+          ch = text.getbyte(i)
+          if ch == 40
+            depth += 1
+          elsif ch == 41
+            depth -= 1
+            return false if depth == 0 && i < len - 1
+            return false if depth < 0
+          end
+          i += 1
+        end
+        depth == 0
+      end
+
+      def tautology_sql?(sql)
+        normalized = normalize_sql_for_tautology(sql)
+        return false if normalized.empty?
+        return true if /\A(?:true|not\s+false|null\s+is\s+null)\z/i.match?(normalized)
+
+        if (m = /\A(-?\d+)\s*(=|!=|<>|<=|>=|<|>)\s*(-?\d+)\z/.match(normalized))
+          return compare_int_tautology(m[1].to_i, m[2], m[3].to_i)
+        end
+
+        if (m = /\A('(?:''|[^'])*')\s*(=|!=|<>)\s*('(?:''|[^'])*')\z/.match(normalized))
+          return (m[2] == "=") ? (m[1] == m[3]) : (m[1] != m[3])
+        end
+
+        parts = split_top_level_or(normalized)
+        parts.length > 1 && parts.any? { |part| tautology_sql?(part) }
+      end
+
+      def contradiction_sql?(sql)
+        normalized = normalize_sql_for_tautology(sql)
+        return false if normalized.empty?
+        return true if /\A(?:false|not\s+true|null\s+is\s+not\s+null)\z/i.match?(normalized)
+
+        if (m = /\A(-?\d+)\s*(=|!=|<>|<=|>=|<|>)\s*(-?\d+)\z/.match(normalized))
+          return !compare_int_tautology(m[1].to_i, m[2], m[3].to_i)
+        end
+
+        if (m = /\A('(?:''|[^'])*')\s*(=|!=|<>)\s*('(?:''|[^'])*')\z/.match(normalized))
+          return (m[2] == "=") ? (m[1] != m[3]) : (m[1] == m[3])
+        end
+
+        false
+      end
+
+      def compare_int_tautology(left, op, right)
+        case op
+        when "=" then left == right
+        when "!=", "<>" then left != right
+        when "<" then left < right
+        when ">" then left > right
+        when "<=" then left <= right
+        when ">=" then left >= right
+        else false
+        end
+      end
+
+      def split_top_level_or(text)
+        parts = []
+        depth = 0
+        in_single = false
+        start = 0
+        i = 0
+        len = text.length
+        while i < len
+          ch = text[i]
+          if in_single
+            if ch == "'"
+              if text[i + 1] == "'"
+                i += 2
+                next
+              end
+              in_single = false
+            end
+          elsif ch == "'"
+            in_single = true
+          elsif ch == "("
+            depth += 1
+          elsif ch == ")"
+            depth -= 1
+          elsif depth == 0 && text[i..].match?(/\A\s+OR\s+/i)
+            m = /\A\s+OR\s+/i.match(text[i..])
+            parts << text[start...i]
+            i += m[0].length
+            start = i
+            next
+          end
+          i += 1
+        end
+        parts << text[start..]
+        parts
       end
 
       def bulk_unboundable?(value)
