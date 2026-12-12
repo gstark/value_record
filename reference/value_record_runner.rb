@@ -5,11 +5,18 @@ require "reference/comparator"
 require "reference/named_queries"
 require "support/test_database"
 require "value_record"
+require "value_record/persistence"
+require "value_record/scoping"
+require "value_record/sql_expression"
 
 class User < ValueRecord::Record
+  extend ValueRecord::Persistence
   extend ValueRecord::Querying
+  extend ValueRecord::Scoping
 
   self.table_name = "users"
+  scope :active, -> { where(active: true) }
+  scope :for_company, ->(id) { where(company_id: id) }
 end
 
 class Company < ValueRecord::Record
@@ -57,8 +64,19 @@ module ReferenceComparison
       @compiled.clear
       @adapter.serialized_binds.clear
       capture = @adapter.capture_queries(include_schema: true) do
-        Normalizer.read(ValueRecord::RecordNotFound) do
-          NamedQueries.run(name, candidate: true).map(&:to_h)
+        Normalizer.read(ValueRecord::RecordNotFound) do |shape|
+          records = NamedQueries.run(name, candidate: true)
+          shape[:class] = records.first.class.name unless records.empty?
+          if name == "partial_users"
+            user = records.fetch(0)
+            shape[:deeply_frozen] = records.all? do |record|
+              record.frozen? && record.to_h.frozen? && record.to_h.values.all?(&:frozen?)
+            end
+            shape[:reader_error] = Normalizer.error_class { user.first_name }
+            shape[:fetch_error] = Normalizer.error_class { user.fetch(:first_name) }
+            shape[:update_error] = Normalizer.error_class { User.update!(user) }
+          end
+          records.map(&:to_h)
         end
       end
 
@@ -81,9 +99,14 @@ begin
     name = ARGV.fetch(0)
     runner.run(name).merge(warm: runner.run(name))
   end
+  fallback_methods = %i[find_by_sql connection default_scope before_save].select do |method|
+    User.respond_to?(method) || User.all.respond_to?(method)
+  end
   forbidden = %r{/(?:rails|active_?(?:record|model|support)|sequel)(?:/|\.rb|-[0-9])}
-  abort "Unexpected dependency in ValueRecord" if $LOADED_FEATURES.grep(forbidden).any?
-  puts JSON.generate(result.merge(rails_loaded: false))
+  forbidden_gems = Gem.loaded_specs.keys & %w[rails activerecord activemodel activesupport sequel]
+  loaded = $LOADED_FEATURES.grep(forbidden).any? || forbidden_gems.any?
+  abort "Unexpected dependency in ValueRecord" if loaded
+  puts JSON.generate(result.merge(rails_loaded: loaded, forbidden_gems: forbidden_gems, fallback_methods: fallback_methods))
 rescue => error
   abort "ValueRecord comparison failed (#{error.class})"
 end

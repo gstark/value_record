@@ -1,5 +1,11 @@
 # frozen_string_literal: true
 
+require "bundler"
+
+# Resolve the separate reference Gemfile without creating a lockfile.
+Bundler::Definition.no_lock = true
+Bundler.ui.silence { Bundler.setup }
+
 require "active_record"
 require "json"
 require "reference/comparator"
@@ -12,6 +18,8 @@ class Company < ActiveRecord::Base
 end
 
 class User < ActiveRecord::Base
+  scope :active, -> { where(active: true) }
+  scope :for_company, ->(id) { where(company_id: id) }
 end
 
 class Post < ActiveRecord::Base
@@ -39,11 +47,19 @@ module ReferenceComparison
           next
         end
 
-        binds = payload.fetch(:binds).map(&:value_for_database)
+        # Arel.sql can supply a plain Ruby value alongside query attributes.
+        binds = payload.fetch(:binds).map { |bind| bind.respond_to?(:value_for_database) ? bind.value_for_database : bind }
         queries << Normalizer.query(payload.fetch(:sql), binds)
       end
-      outcome = Normalizer.read(ActiveRecord::RecordNotFound) do
-        NamedQueries.run(name).map(&:attributes)
+      outcome = Normalizer.read(ActiveRecord::RecordNotFound) do |shape|
+        records = NamedQueries.run(name)
+        shape[:class] = records.first.class.name unless records.empty?
+        if name == "partial_users"
+          user = records.fetch(0)
+          shape[:active_record] = user.is_a?(ActiveRecord::Base)
+          shape[:reader_error] = Normalizer.error_class { user.first_name }
+        end
+        records.map(&:attributes)
       end
       Normalizer.result("active_record", ActiveRecord.version.to_s, name, queries, schema_count, outcome)
     ensure

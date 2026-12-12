@@ -39,22 +39,33 @@ module ReferenceComparison
     end
 
     def self.value_record_query(sql, binds)
-      # Rails binds LIMIT. ValueRecord emits a trailing integer literal. Preserve
-      # the executed SQL and compare the limit as the next typed parameter.
-      normalized = sql
-      if (limit = sql.match(/ LIMIT (\d+)\z/))
-        normalized = "#{limit.pre_match} LIMIT $#{binds.size + 1}"
-        binds += [Integer(limit[1], 10)]
+      # Rails binds pagination. ValueRecord emits trailing integer literals.
+      binds = binds.dup
+      normalized = sql.sub(/(?: LIMIT \d+)?(?: OFFSET \d+)?\z/) do |pagination|
+        pagination.gsub(/\d+/) do |value|
+          binds << Integer(value, 10)
+          "$#{binds.size}"
+        end
       end
       query(normalized, binds).merge(executed_sql: sql)
     end
 
     # Rescue inside the capture so a finder miss retains its SQL and events.
     def self.read(not_found)
-      rows = yield.map { |row| row.transform_values { |value| typed(value) } }
-      {rows: rows, error: nil}
+      shape = {}
+      rows = yield(shape).map { |row| row.transform_values { |value| typed(value) } }
+      {rows: rows, error: nil, shape: shape}
     rescue not_found => exception
       {rows: [], error: {kind: "record_not_found", class: exception.class.name}}
+    rescue ArgumentError => exception
+      {rows: [], error: {kind: "argument_error", class: exception.class.name, message: exception.message}}
+    end
+
+    def self.error_class
+      yield
+      nil
+    rescue => exception
+      exception.class.name
     end
 
     def self.result(engine, version, name, queries, schema_count, outcome)
@@ -107,9 +118,8 @@ module ReferenceComparison
         differences << {field: field.to_sym, reference: expected, candidate: actual} unless expected.eql?(actual)
       end
 
-      # Rails includes connection setup in SCHEMA. ValueRecord reads the
-      # catalog once per table and reuses that metadata on the second read.
-      expected_schema = warm ? 0 : 1
+      # Rails counts connection setup. ValueRecord reads each table once.
+      expected_schema = warm ? 0 : cold_schema_count(candidate["query_name"])
       actual_schema = candidate.fetch("schema_query_count")
       unless expected_schema.eql?(actual_schema)
         differences << {field: :schema_query_count, expected: expected_schema, candidate: actual_schema}
@@ -123,6 +133,15 @@ module ReferenceComparison
       differences
     end
     private_class_method :read_differences
+
+    def self.cold_schema_count(name)
+      case name
+      when "no_users", "incompatible_or", "incompatible_and", "raw_where", "raw_select", "raw_order" then 0
+      when "active_posts", "inactive_posts", "no_author_posts" then 2
+      else 1
+      end
+    end
+    private_class_method :cold_schema_count
 
     def self.sequence_differences(field, reference, candidate)
       # An insertion can shift the index of every remaining row.
@@ -142,7 +161,8 @@ module ReferenceComparison
       reference = engine == "active_record"
       gemfile = reference ? "gemfiles/reference.gemfile" : "Gemfile"
       env = {"BUNDLE_GEMFILE" => File.join(ROOT, gemfile), "RUBYOPT" => ""}
-      command = reference ? ["bundle", "exec", RbConfig.ruby] : [RbConfig.ruby, "-rbundler/setup", "-I#{ROOT}/lib"]
+      command = [RbConfig.ruby]
+      command.push("-rbundler/setup", "-I#{ROOT}/lib") unless reference
       runner = File.join(__dir__, "#{engine}_runner.rb")
       stdout, _, status = Bundler.with_unbundled_env do
         Open3.capture3(env, *command, "-I#{ROOT}/spec", "-I#{ROOT}", runner, query_name.to_s, database_name)

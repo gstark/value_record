@@ -8,15 +8,17 @@ require "tempfile"
 require File.expand_path("../comparator", __dir__)
 
 RSpec.describe ReferenceComparison::Comparator do
-  def run_pair(name, **options)
+  def run_pair(name, schema: 1, queries: 1, reference_queries: queries, **options)
     database = "value_record_test_ref_#{SecureRandom.hex(6)}"
     result = described_class.run_pair(name, database_name: database, **options)
     expect(result.candidate.fetch("rails_loaded")).to be(false)
-    expect(result.reference.fetch("schema_query_count")).to be_positive
-    expect(result.candidate.fetch("schema_query_count")).to eq(1)
+    expect(result.reference.fetch("schema_query_count")).to be_positive unless schema.zero?
+    expect(result.candidate.fetch("schema_query_count")).to eq(schema)
+    expect(result.reference.fetch("application_query_count")).to eq(reference_queries)
+    expect(result.candidate.fetch("application_query_count")).to eq(queries)
     [result.reference, result.candidate].each do |cold|
-      expect(cold.fetch("application_query_count")).to eq(1)
-      expect(cold.fetch("warm")).to eq(cold.except("warm", "rails_loaded").merge("schema_query_count" => 0))
+      read = cold.except("warm", "rails_loaded", "fallback_methods", "forbidden_gems")
+      expect(cold.fetch("warm")).to eq(read.merge("schema_query_count" => 0))
     end
     result
   ensure
@@ -27,6 +29,164 @@ RSpec.describe ReferenceComparison::Comparator do
     result = run_pair(:find_user_42)
     expect(result.reference).to include("engine" => "active_record", "version" => "8.1.4.1")
     expect(result.candidate).to include("engine" => "value_record", "rails_loaded" => false)
+    expect(result.candidate.fetch("fallback_methods")).to be_empty
+    expect(result.candidate.fetch("forbidden_gems")).to be_empty
+    expect(result.reference.fetch("schema_query_count")).to be > result.candidate.fetch("schema_query_count")
+    changed = result.candidate.merge("schema_query_count" => 2)
+    expect(described_class.compare(result.reference, changed).differences)
+      .to eq([{field: :schema_query_count, expected: 1, candidate: 2}])
+  end
+
+  it "pages the documented active users with email in id order" do
+    result = run_pair(:active_contacts_page)
+    expect(result.differences).to be_empty
+    expect(result.candidate.fetch("rows")).to eq([
+      {"id" => {"type" => "Integer", "value" => 43}, "email" => {"type" => "String", "value" => "alex@example.com"}},
+      {"id" => {"type" => "Integer", "value" => 46}, "email" => {"type" => "String", "value" => "jo@example.com"}}
+    ])
+    expect(result.reference.dig("queries", 0, "sql")).to end_with("LIMIT $2 OFFSET $3")
+    expect(result.candidate.dig("queries", 0, "executed_sql")).to end_with("LIMIT 2 OFFSET 1")
+    expect(result.candidate.dig("queries", 0, "serialized_binds")).to eq(["t"])
+  end
+
+  {
+    scopes_first: [43],
+    scopes_last: [45],
+    not_null: [42, 43, 44, 46],
+    excluded_ids: [44, 45, 46],
+    exclude_nothing: [42, 43, 44, 45, 46],
+    excluded_companies: [],
+    inclusive_range: [43, 44, 45],
+    exclusive_range: [43, 44],
+    endless_range: [44, 45, 46],
+    beginless_range: [42, 43],
+    nullable_emails: [42, 45],
+    either_condition: [42, 43, 45],
+    both_conditions: [45],
+    merged_clauses: [46, 45],
+    replaced_condition: [44],
+    without_filters: [42, 43, 44, 45, 46],
+    without_active: [44, 45],
+    without_order_limit: [42, 43, 45, 46],
+    ordered: [44, 46, 45, 43, 42],
+    reordered: [46, 45, 44, 43, 42],
+    reversed: [42, 43, 45, 46, 44],
+    reversed_default: [46, 45, 44, 43, 42]
+  }.each do |name, ids|
+    it "matches composed queries for #{name}" do
+      result = run_pair(name)
+      expect(result.differences).to be_empty
+      expect(result.candidate.fetch("error")).to be_nil
+      expect(result.candidate.fetch("rows").map { |row| row.dig("id", "value") }).to eq(ids)
+    end
+  end
+
+  it "returns no rows or application queries for none" do
+    result = run_pair(:no_users, schema: 0, queries: 0)
+    expect(result.differences).to be_empty
+    expect(result.candidate).to include("rows" => [], "error" => nil, "queries" => [])
+  end
+
+  def expect_differences(result, *fields)
+    expect(result.differences.map { |diff| [diff[:field], diff[:warm]] }.uniq)
+      .to eq([nil, true].flat_map { |warm| fields.map { |field| [field, warm] } })
+  end
+
+  it "executes a false predicate for an empty array while Rails skips the query" do
+    result = run_pair(:empty_ids, reference_queries: 0)
+    expect_differences(result, :query_count, :application_query_count, :sql, :binds)
+    expect(result.candidate).to include("rows" => [], "error" => nil)
+    expect(result.candidate.fetch("queries")).to match([a_hash_including("sql" => /WHERE 1=0 ORDER BY/, "binds" => [])])
+  end
+
+  {active_posts: [1, 2, 3], inactive_posts: [4], no_author_posts: []}.each do |name, ids|
+    it "runs #{name} as a single subquery" do
+      result = run_pair(name, schema: 2)
+      if name == :no_author_posts
+        expect_differences(result, :sql)
+        sql = result.reference.dig("queries", 0, "sql")
+        expect(result.candidate.dig("queries", 0, "sql")).to eq(sql.sub("WHERE (1=0)", "WHERE 1=0"))
+      else
+        expect(result.differences).to be_empty
+      end
+      expect(result.candidate.fetch("rows").map { |row| row.dig("id", "value") }).to eq(ids)
+      expect(result.candidate.dig("queries", 0, "sql")).to include('IN (SELECT "users"."id"')
+    end
+  end
+
+  it "returns immutable projections while Rails returns partial models" do
+    result = run_pair(:partial_users)
+    expect(result.differences).to be_empty
+    expect(result.reference.fetch("shape")).to eq(
+      "class" => "User", "active_record" => true, "reader_error" => "ActiveModel::MissingAttributeError"
+    )
+    expect(result.candidate.fetch("shape")).to eq(
+      "class" => "ValueRecord::Projection", "deeply_frozen" => true,
+      "reader_error" => "NoMethodError", "fetch_error" => "KeyError", "update_error" => "TypeError"
+    )
+    rows = result.candidate.fetch("rows")
+    expect(rows.map(&:keys)).to all(eq(%w[id email]))
+    expect(rows.fetch(3).fetch("email")).to eq("type" => "NilClass", "value" => nil)
+  end
+
+  it "restores complete models after reselect" do
+    result = run_pair(:restored_users)
+    expect(result.differences).to be_empty
+    [result.reference, result.candidate].each do |output|
+      expect(output.dig("shape", "class")).to eq("User")
+      expect(output.fetch("rows").first.keys).to match_array(TestSupport::Fixtures.data.fetch(:users).first.keys.map(&:to_s))
+    end
+  end
+
+  it "binds the SQL expression before the scope predicate" do
+    result = run_pair(:user_summaries)
+    expect(result.differences).to be_empty
+    query = result.candidate.fetch("queries").first
+    expect(query.fetch("sql")).to include("COALESCE(bio, $1) AS summary", '"active" = $2')
+    expect(query.fetch("serialized_binds")).to eq(["none", "t"])
+    expect(result.candidate.fetch("rows").map { |row| row.dig("summary", "value") })
+      .to eq(%w[Editor none Illustrator none])
+  end
+
+  {
+    aliased_users: ["user_id", [42, 43, 44, 45, 46]],
+    reselected_users: ["first_name", %w[Sam Alex Alex Ari Jo]],
+    distinct_companies: ["company_id", [1, 2, nil]],
+    repeated_companies: ["company_id", [1, 1, 2, 2, nil]]
+  }.each do |name, (column, values)|
+    it "matches #{name} except for the nil id Rails adds to partial models" do
+      result = run_pair(name)
+      expect_differences(result, :rows)
+      expect(result.candidate.dig("shape", "class")).to eq("ValueRecord::Projection")
+      rows = result.candidate.fetch("rows")
+      expect(rows.map { |row| row.fetch(column).fetch("value") }).to eq(values)
+      expect(rows.map(&:keys)).to all(eq((name == :aliased_users) ? %w[user_id contact] : [column]))
+      expect(result.reference.fetch("rows")).to eq(rows.map { |row| row.merge("id" => {"type" => "NilClass", "value" => nil}) })
+    end
+  end
+
+  %i[incompatible_or incompatible_and].each do |name|
+    it "rejects #{name} before execution in both engines" do
+      result = run_pair(name, schema: 0, queries: 0)
+      expect(result.differences).to be_empty
+      [result.reference, result.candidate].each do |output|
+        expect(output.fetch("error")).to include("kind" => "argument_error", "class" => "ArgumentError",
+          "message" => /structurally compatible.*limit/)
+        expect(output.fetch("queries")).to be_empty
+      end
+    end
+  end
+
+  {raw_where: "active = TRUE", raw_select: "UPPER(email) AS contact", raw_order: "id DESC"}.each do |name, fragment|
+    it "rejects #{name} without SQL while Rails executes the fragment" do
+      result = run_pair(name, schema: 0, queries: 0, reference_queries: 1)
+      expect_differences(result, :error, :query_count, :application_query_count, :sql, :binds, :rows)
+      expect(result.reference.fetch("error")).to be_nil
+      expect(result.reference.fetch("rows").size).to eq(1)
+      expect(result.reference.dig("queries", 0, "sql")).to include(fragment)
+      expect(result.candidate.dig("error", "class")).to eq("ArgumentError")
+      expect(result.candidate).to include("queries" => [], "rows" => [])
+    end
   end
 
   it "matches Sam Rivera's typed row and the id and limit binds in a single query" do
@@ -132,6 +292,16 @@ RSpec.describe ReferenceComparison::Comparator do
         {"type" => "Integer", "value" => 999_999}, {"type" => "Integer", "value" => 1}
       ])
     end
+  end
+
+  it "compares both literal pagination clauses as ordered integer binds" do
+    sql = "SELECT * FROM users WHERE active = $1 LIMIT 2 OFFSET 1"
+    query = ReferenceComparison::Normalizer.value_record_query(sql, [true])
+    expect(query.fetch(:executed_sql)).to eq(sql)
+    expect(query.fetch(:sql)).to end_with("LIMIT $2 OFFSET $3")
+    expect(query.fetch(:binds)).to eq([
+      {type: "TrueClass", value: true}, {type: "Integer", value: 2}, {type: "Integer", value: 1}
+    ])
   end
 
   it "normalizes whitespace and generated aliases without changing query semantics" do
