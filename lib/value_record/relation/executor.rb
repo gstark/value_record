@@ -190,7 +190,7 @@ module ValueRecord
         metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
         validate_eager_load_columns!(relation, metadata) unless eager_loads.empty?
 
-        mode = relation.select_values.empty? ? :record : :auto
+        mode = projection_mode(relation)
         mapper = RowMapper.cached(
           model: relation.model || @model,
           table_metadata: metadata,
@@ -278,6 +278,22 @@ module ValueRecord
         raise ArgumentError,
           "cannot use includes or preload with a partial select projection; " \
           "select full #{relation.table.name} records instead"
+      end
+
+      def projection_mode(relation)
+        selects = relation.select_values
+        return :record if selects.empty? || full_table_wildcard?(relation, selects)
+        return :auto if direct_table_columns_only?(relation, selects)
+
+        :projection
+      end
+
+      def direct_table_columns_only?(relation, selects)
+        selects.all? do |node|
+          node.is_a?(Arel::Attributes::Attribute) &&
+            node.relation == relation.table &&
+            node.name.to_s != "*"
+        end
       end
 
       def full_table_wildcard?(relation, selects)

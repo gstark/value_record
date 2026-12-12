@@ -49,7 +49,7 @@ module ValueRecord
 
         @registry = model.type_registry
         cache = model.schema_cache || SchemaCacheStore.for_adapter(@adapter)
-        @table = cache.fetch(@table_name)
+        @table = cache.fetch(@table_name, primary_key: primary_key_override(model))
         validate_locking_column! if locking_column
       end
 
@@ -143,6 +143,18 @@ module ValueRecord
       end
 
       private
+
+      def primary_key_override(model)
+        return nil unless model.respond_to?(:primary_key)
+        if model.respond_to?(:primary_key_explicit?)
+          return model.primary_key_explicit? ? model.primary_key : nil
+        end
+
+        pk = model.primary_key
+        return nil if pk.nil? || pk == :id
+
+        pk
+      end
 
       def validate_locking_column!
         column = table.column(locking_column)

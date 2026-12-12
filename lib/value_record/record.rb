@@ -43,6 +43,7 @@ module ValueRecord
     @explicit_fields = false
     @attribute_readers_module = nil
     @primary_key = :id
+    @primary_key_explicit = false
     @attribute_types = EMPTY_TYPES
     @attribute_casters = EMPTY_TYPES
     @schema_casters = [].freeze
@@ -50,7 +51,7 @@ module ValueRecord
     class << self
       def inherited(subclass)
         super
-        subclass.send(:initialize_record_class_state, primary_key: @primary_key)
+        subclass.send(:initialize_record_class_state, primary_key: @primary_key, primary_key_explicit: @primary_key_explicit)
       end
 
       def members
@@ -69,6 +70,11 @@ module ValueRecord
 
       def primary_key=(name)
         @primary_key = normalize_primary_key(name)
+        @primary_key_explicit = true
+      end
+
+      def primary_key_explicit?
+        @primary_key_explicit
       end
 
       def attribute_types(types = UNSPECIFIED)
@@ -85,6 +91,7 @@ module ValueRecord
       def fields(*names, primary_key: UNSPECIFIED, types: UNSPECIFIED)
         normalized = bind_schema(names, primary_key: primary_key, types: types)
         @explicit_fields = true
+        @primary_key_explicit = true unless primary_key.equal?(UNSPECIFIED)
         normalized
       end
 
@@ -130,13 +137,14 @@ module ValueRecord
 
       private
 
-      def initialize_record_class_state(primary_key: :id)
+      def initialize_record_class_state(primary_key: :id, primary_key_explicit: false)
         @schema_members = [].freeze
         @schema_member_index = EMPTY_TYPES
         @schema_loaded = false
         @explicit_fields = false
         @attribute_readers_module = nil
         @primary_key = primary_key
+        @primary_key_explicit = primary_key_explicit
         @attribute_types = EMPTY_TYPES
         @attribute_casters = EMPTY_TYPES
         @schema_casters = [].freeze
