@@ -3,20 +3,24 @@
 # Adapted from Ruby on Rails v8.1.4.1 (commit 3f290b759c8e2ffe7c257951b1255740751355e4)
 # Source: activerecord/lib/arel/visitors/to_sql.rb
 # License: MIT (see THIRD_PARTY_NOTICES.md)
-# Local changes: Namespaced under ValueRecord::Arel, required explicit quoter context, removed ActiveModel/ActiveSupport references and DML visitors, and avoided in-place mutation of IN/NOT IN arrays.
+# Local changes: Namespaced under ValueRecord::Arel, required an explicit quoter, bound write values, and avoided mutating IN arrays.
 
+require "value_record/arel/bind_value"
 require "value_record/arel/collectors/sql_string"
+require "value_record/arel/nodes/bind_param"
+require "value_record/arel/nodes/nary"
 require "value_record/arel/visitors/visitor"
 
 module ValueRecord
   module Arel
     module Visitors
       class ToSql < Visitor
-        def initialize(quoter)
+        def initialize(quoter, bind_literals: false)
           raise ArgumentError, "A quoter context is required" if quoter.nil?
 
           super()
           @quoter = quoter
+          @bind_literals = bind_literals
         end
 
         def compile(node, collector = Collectors::SQLString.new)
@@ -25,12 +29,99 @@ module ValueRecord
 
         private
 
+        def visit_Arel_Nodes_DeleteStatement(o, collector)
+          visit_write_target(o, collector, "DELETE FROM ")
+          visit_write_wheres(o.wheres, collector)
+          visit_returning(o, collector)
+        end
+
+        def visit_Arel_Nodes_UpdateStatement(o, collector)
+          Nodes::UpdateStatement.validate_assignments!(o.values)
+          visit_write_target(o, collector, "UPDATE ")
+          collect_nodes_for(o.values, collector, " SET ")
+          visit_write_wheres(o.wheres, collector)
+          visit_returning(o, collector)
+        end
+
+        def visit_write_target(o, collector, prefix)
+          if o.limit || o.offset || !o.orders.empty?
+            raise ArgumentError, "ORDER BY, LIMIT and OFFSET are unsupported on writes"
+          end
+
+          collector.retryable = false
+          collector << prefix
+          visit(o.relation, collector)
+        end
+
+        def visit_write_wheres(wheres, collector)
+          return if wheres.empty?
+
+          # Bind literal predicates on writes without changing how a shared SELECT tree compiles.
+          collector << " WHERE "
+          self.class.new(@quoter, bind_literals: true).accept(Nodes::And.new(wheres), collector)
+        end
+
+        def visit_Arel_Nodes_InsertStatement(o, collector)
+          collector.retryable = false
+          collector << "INSERT INTO "
+          visit(o.relation, collector)
+          unless o.columns.empty?
+            collector << " (" << column_names(o.columns) << ")"
+          end
+
+          if o.values && !o.values.empty?
+            raise ArgumentError, "INSERT requires a ValuesList" unless o.values.is_a?(Nodes::ValuesList)
+
+            maybe_visit(o.values, collector)
+          elsif o.select
+            maybe_visit(o.select, collector)
+          elsif o.columns.empty?
+            collector << " DEFAULT VALUES"
+          else
+            raise ArgumentError, "INSERT columns require values"
+          end
+          visit_returning(o, collector)
+        end
+
+        def visit_Arel_Nodes_ValuesList(o, collector)
+          collector << "VALUES "
+          o.rows.each_with_index do |row, index|
+            collector << ", " unless index.zero?
+            collector << "("
+            row.each_with_index do |value, i|
+              collector << ", " unless i.zero?
+              visit_write_value(value, collector)
+            end
+            collector << ")"
+          end
+          collector
+        end
+
+        def visit_write_value(value, collector)
+          value = Nodes::BindParam.new(BindValue.wrap(value)) unless value.is_a?(Nodes::BindParam)
+          visit(value, collector)
+        end
+
+        def column_names(columns)
+          columns.map do |column|
+            name = column.is_a?(Attributes::Attribute) ? column.name : column
+            (name.to_s == "*") ? "*" : quote_column_name(name.to_s)
+          end.join(", ")
+        end
+
+        def visit_returning(o, collector)
+          collector << " RETURNING " << column_names(o.returning) unless o.returning.empty?
+          collector
+        end
+
         def visit_Arel_Nodes_Exists(o, collector)
           collector << "EXISTS ("
           visit(o.expressions, collector) << ")"
         end
 
         def visit_Arel_Nodes_Casted(o, collector)
+          return visit_write_value(o.value_for_database, collector) if @bind_literals
+
           collector << quote(o.value_for_database).to_s
         end
         alias_method :visit_Arel_Nodes_Quoted, :visit_Arel_Nodes_Casted
@@ -398,15 +489,13 @@ module ValueRecord
           inject_join(o.children, collector, " OR ")
         end
 
+        def visit_Arel_Nodes_UnqualifiedColumn(o, collector)
+          collector << quote_column_name(o.name.to_s)
+        end
+
         def visit_Arel_Nodes_Assignment(o, collector)
-          collector = visit(o.left, collector)
-          collector << " = "
-          case o.right
-          when Nodes::Node, Attributes::Attribute
-            visit(o.right, collector)
-          else
-            collector << quote(o.right).to_s
-          end
+          visit(o.left, collector) << " = "
+          visit_write_value(o.right, collector)
         end
 
         def visit_Arel_Nodes_Equality(o, collector)
@@ -480,12 +569,16 @@ module ValueRecord
         end
 
         def visit_Arel_Nodes_SqlLiteral(o, collector)
+          return visit_write_value(o, collector) if @bind_literals
+
           collector.preparable = false
           collector.retryable &&= o.retryable
           collector << o.to_s
         end
 
         def visit_Integer(o, collector)
+          return visit_write_value(o, collector) if @bind_literals
+
           collector << o.to_s
         end
 

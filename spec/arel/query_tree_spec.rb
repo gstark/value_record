@@ -413,6 +413,24 @@ RSpec.describe ValueRecord::Arel do
   end
 
   describe "isolation and Rails coexistence", :isolation do
+    it "compiles writes without loading Record, Rails or pg" do
+      script = <<~RUBY
+        require "value_record/arel/write_compiler"
+
+        compiler = ValueRecord::Arel::WriteCompiler.new
+        query = compiler.compile_update(table: :users, assignments: {active: false}, where: {id: 42})
+        abort "Unexpected binds" unless query.binds == [false, 42]
+        abort "Loaded Record" if defined?(ValueRecord::Record)
+        abort "Loaded Rails" if defined?(::Arel) || defined?(ActiveRecord)
+        abort "Loaded pg" if defined?(PG)
+      RUBY
+
+      Bundler.with_unbundled_env do
+        _, stderr, status = Open3.capture3({"RUBYOPT" => ""}, RbConfig.ruby, "-Ilib", "-e", script)
+        expect(status).to be_success, stderr
+      end
+    end
+
     it "coexists with Rails activerecord 8.1.4.1 without colliding constants or compilation" do
       script = <<~'RUBY'
         abort "Expected ActiveRecord 8.1.4.1" unless ActiveRecord.gem_version.to_s == "8.1.4.1"
@@ -499,7 +517,8 @@ RSpec.describe ValueRecord::Arel do
       original_files = [
         File.join(root, "lib/value_record/arel/bind_value.rb"),
         File.join(root, "lib/value_record/arel/compiler.rb"),
-        File.join(root, "lib/value_record/arel/quoter.rb")
+        File.join(root, "lib/value_record/arel/quoter.rb"),
+        File.join(root, "lib/value_record/arel/write_compiler.rb")
       ]
       adapted_files = arel_files - original_files
 

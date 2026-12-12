@@ -3,7 +3,7 @@
 # Adapted from Ruby on Rails v8.1.4.1 (commit 3f290b759c8e2ffe7c257951b1255740751355e4)
 # Source: activerecord/lib/arel/visitors/postgresql.rb
 # License: MIT (see THIRD_PARTY_NOTICES.md)
-# Local changes: Namespaced under ValueRecord::Arel, omitted DML/UpdateStatement and unsupported node visitors, and handled raw nil cleanly in IS [NOT] DISTINCT FROM.
+# Local changes: Namespaced under ValueRecord::Arel, inherited bound write statements, and handled raw nil in IS [NOT] DISTINCT FROM.
 
 require "value_record/arel/visitors/to_sql"
 
