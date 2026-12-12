@@ -41,9 +41,9 @@ module ValueRecord
     private_constant :SchemaCacheStore
 
     class InsertTarget
-      attr_reader :adapter, :table_name, :table, :registry
+      attr_reader :adapter, :table_name, :table, :registry, :locking_column
 
-      def initialize(model)
+      def initialize(model, snapshot: nil)
         @model = model
         @adapter = model.adapter
         raise ConfigurationError, "adapter must be configured for #{model.name || model.inspect}" unless @adapter
@@ -53,9 +53,16 @@ module ValueRecord
           raise ConfigurationError, "table_name must be configured for #{model.name || model.inspect}"
         end
 
+        @locking_column = model.locking_column
+        @baseline = snapshot&.instance_variable_get(:@baseline)
+        if snapshot && locking_column && @baseline&.fetch(locking_column, nil).nil?
+          raise ArgumentError, "Missing baseline version for #{@model}"
+        end
+
         @registry = model.type_registry
         cache = SchemaCacheStore.explicit_for(model) || SchemaCacheStore.for_adapter(@adapter)
         @table = cache.fetch(@table_name)
+        validate_locking_column! if locking_column
       end
 
       def column!(name)
@@ -81,12 +88,39 @@ module ValueRecord
         table.primary_key || raise(MissingPrimaryKeyError, "Primary key is not defined for #{@model}")
       end
 
+      def snapshot_conditions
+        pk = primary_key!
+        id = @baseline&.fetch(pk, nil)
+        raise MissingPrimaryKeyError, "Missing primary key for #{@model}" if id.nil?
+
+        pk_bind = bind(pk, id, assignment: false)
+        raise MissingPrimaryKeyError, "Missing primary key for #{@model}" if pk_bind.value.nil?
+
+        where = {pk => pk_bind}
+        if locking_column
+          version = bind(locking_column, @baseline.fetch(locking_column), assignment: false)
+          raise ArgumentError, "Missing baseline version for #{@model}" if version.value.nil?
+
+          where[locking_column] = version
+        end
+        where
+      end
+
       def execute_write(compiled, category:)
         adapter.execute(compiled.sql, compiled.binds, category:)
       rescue ConstraintViolation => error
         # PostgreSQL can include the failing row in the driver's exception.
         safe = error.class.new(error.message, sqlstate: error.sqlstate, constraint_name: error.constraint_name)
         raise safe, cause: nil
+      end
+
+      def raise_write_miss!(action, where)
+        pk = primary_key!
+        raise record_not_found(pk) unless where.key?(locking_column) && row_exists?(pk, where.fetch(pk))
+
+        label = @model.name || @model.inspect
+        raise StaleRecordError.new("Attempted to #{action} a stale #{label}",
+          model: label, primary_key: pk, locking_column:)
       end
 
       def record_not_found(pk)
@@ -101,6 +135,21 @@ module ValueRecord
       end
 
       private
+
+      def validate_locking_column!
+        column = table.column(locking_column)
+        return if column && %w[int2 int4 int8].include?(column.type_name) &&
+          !column.primary_key? && !column.identity? && !column.generated?
+
+        raise ConfigurationError, "Invalid locking column #{locking_column.inspect} for table #{table.qualified_name.inspect}"
+      end
+
+      def row_exists?(pk, pk_bind)
+        relation = Arel::Table.new(table_name)
+        predicate = relation[pk].eq(Arel::Nodes::BindParam.new(pk_bind))
+        query = Arel::Compiler.compile(relation.project(1).where(predicate).take(1))
+        !adapter.execute(query.sql, query.binds, category: :select).rows.empty?
+      end
 
       def cast_value(codec, value, field)
         return value unless codec.respond_to?(:cast)
@@ -245,15 +294,53 @@ module ValueRecord
       @type_registry = value
     end
 
+    # Enable version checks on snapshot updates and deletes. Pass true for
+    # :lock_version, an integer column name, or false or nil to disable checks.
+    # Key-only updates increment the version. Key-only deletes match only the key.
+    def optimistic_locking(column = true)
+      self.locking_column = case column
+      when true then :lock_version
+      when false, nil then nil
+      else column
+      end
+    end
+
+    def optimistic_locking?
+      !locking_column.nil?
+    end
+
+    def locking_column(name = UNSPECIFIED)
+      return self.locking_column = name unless name.equal?(UNSPECIFIED)
+      return @locking_column if defined?(@locking_column)
+      return superclass.locking_column if respond_to?(:superclass) && superclass.respond_to?(:locking_column)
+
+      nil
+    end
+
+    def locking_column=(name)
+      valid_name = (name.is_a?(String) || name.is_a?(Symbol)) && /\A[[:alpha:]_][[:alnum:]_$]*\z/.match?(name)
+      unless name.nil? || valid_name
+        raise ArgumentError, "locking_column must be a column name or nil"
+      end
+
+      @locking_column = name&.to_sym
+    end
+
     def create!(attributes = UNSPECIFIED, **kwargs)
       Inserter.new(self).call(attributes, kwargs)
     end
 
+    # With locking enabled, update!(record) checks the original version.
+    # update!(id, attrs) has no baseline. It increments the version in PostgreSQL
+    # in the same statement so older snapshots become stale.
+    # Both forms reject explicit changes to the locking column.
     def update!(target, attributes = UNSPECIFIED, **kwargs)
       Updater.new(self).call(target, attributes, kwargs)
     end
 
     # Delete one row by primary key or persisted snapshot without callbacks or implicit cascades.
+    # With locking enabled, delete!(record) checks the original version.
+    # delete!(id) has no baseline and deletes by primary key alone.
     # Returns a deeply frozen, unpersisted snapshot of the deleted row from RETURNING *.
     def delete!(target)
       Deleter.new(self).call(target)

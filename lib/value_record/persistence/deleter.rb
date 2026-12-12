@@ -25,15 +25,8 @@ module ValueRecord
         raise RecordNotPersistedError, "cannot delete an unsaved #{@model}" unless record.persisted?
         ensure_model_primary_key!
 
-        write_target = InsertTarget.new(@model)
-        pk = write_target.primary_key!
-        id = record.instance_variable_get(:@baseline)&.fetch(pk, nil)
-        raise MissingPrimaryKeyError, "Missing primary key for #{@model}" if id.nil?
-
-        pk_bind = write_target.bind(pk, id, assignment: false)
-        raise MissingPrimaryKeyError, "Missing primary key for #{@model}" if pk_bind.value.nil?
-
-        execute_delete(write_target, pk, pk_bind)
+        write_target = InsertTarget.new(@model, snapshot: record)
+        execute_delete(write_target, write_target.snapshot_conditions)
       end
 
       def delete_by_key(id)
@@ -45,7 +38,7 @@ module ValueRecord
         pk_bind = write_target.bind(pk, id, assignment: false)
         raise ArgumentError, "Primary key cannot be nil for #{@model}" if pk_bind.value.nil?
 
-        execute_delete(write_target, pk, pk_bind)
+        execute_delete(write_target, {pk => pk_bind})
       end
 
       def ensure_model_primary_key!
@@ -66,14 +59,14 @@ module ValueRecord
         raise TypeError, "expected #{@model} or a primary key scalar, got #{id.class}"
       end
 
-      def execute_delete(write_target, pk, pk_bind)
+      def execute_delete(write_target, where)
         compiled = Arel::WriteCompiler.compile_delete(
           table: write_target.table_name,
-          where: {pk => pk_bind},
+          where:,
           returning: [Arel.sql("*")]
         )
         result = write_target.execute_write(compiled, category: :delete)
-        raise write_target.record_not_found(pk) if result.rows.empty?
+        write_target.raise_write_miss!(:delete, where) if result.rows.empty?
 
         rows = write_target.mapper(:record).map(result)
         unless rows.size == 1

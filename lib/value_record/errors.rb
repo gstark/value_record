@@ -70,6 +70,17 @@ module ValueRecord
     end
   end
 
+  class StaleRecordError < Error
+    attr_reader :model, :primary_key, :locking_column
+
+    def initialize(message = nil, model: nil, primary_key: nil, locking_column: nil)
+      @model = model
+      @primary_key = primary_key
+      @locking_column = locking_column
+      super(message)
+    end
+  end
+
   class MissingPrimaryKeyError < Error
   end
 end

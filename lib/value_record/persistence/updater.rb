@@ -31,13 +31,25 @@ module ValueRecord
       def update_snapshot(record)
         raise RecordNotPersistedError, "cannot update an unsaved #{@model}" unless record.persisted?
         return @model.send(:rebaseline_unchanged, record) unless record.changed?
+        reject_version_edit!(record.changes)
         raise MissingPrimaryKeyError, "Primary key is not defined for #{@model}" unless @model.primary_key
 
-        target = InsertTarget.new(@model)
-        pk = target.primary_key!
-        compiled = compile_snapshot_update(target, record, pk)
+        target = InsertTarget.new(@model, snapshot: record)
+        where = target.snapshot_conditions
+        assignments = record.changes.to_h do |name, (_, value)|
+          [name, target.bind(name, value)]
+        end
+        if (column = target.locking_column)
+          assignments[column] = target.bind(column, where.fetch(column).value + 1)
+        end
+        compiled = Arel::WriteCompiler.compile_update(
+          table: target.table_name,
+          assignments:,
+          where:,
+          returning: [Arel.sql("*")]
+        )
         result = target.execute_write(compiled, category: :update)
-        raise target.record_not_found(pk) if result.rows.empty?
+        target.raise_write_miss!(:update, where) if result.rows.empty?
 
         row = target.mapper(:projection).map(result).fetch(0)
         @model.send(:from_write_row, record, row.to_h)
@@ -46,6 +58,7 @@ module ValueRecord
       def update_by_key(id, attributes, kwargs)
         validate_key!(id)
         normalized = normalize_patch_attributes(attributes, kwargs)
+        reject_version_edit!(normalized)
         if @model.respond_to?(:primary_key) && @model.primary_key.nil?
           raise MissingPrimaryKeyError, "Primary key is not defined for #{@model}"
         end
@@ -62,12 +75,7 @@ module ValueRecord
         assignments = normalized.to_h do |name, value|
           [name, target.bind(name, value)]
         end
-        compiled = Arel::WriteCompiler.compile_update(
-          table: target.table_name,
-          assignments:,
-          where: {pk => pk_bind},
-          returning: [Arel.sql("*")]
-        )
+        compiled = compile_patch(target, assignments, pk, pk_bind)
         result = target.execute_write(compiled, category: :update)
         raise target.record_not_found(pk) if result.rows.empty?
 
@@ -77,6 +85,34 @@ module ValueRecord
         end
 
         rows.fetch(0)
+      end
+
+      def compile_patch(target, assignments, pk, pk_bind)
+        column = target.locking_column
+        unless column
+          return Arel::WriteCompiler.compile_update(
+            table: target.table_name, assignments:, where: {pk => pk_bind}, returning: [Arel.sql("*")]
+          )
+        end
+
+        # WriteCompiler binds every assignment value. Add the database increment
+        # as a complete assignment so only quoted identifiers enter the SQL.
+        table = Arel::Table.new(target.table_name)
+        manager = Arel::UpdateManager.new(table)
+        manager.set(assignments.map { |name, bind| [table[name], bind] })
+        quoter = Arel::Quoter.new
+        version = quoter.quote_column_name(column)
+        source = quoter.quote_table_name(target.table_name)
+        manager.ast.values << Arel.sql("#{version} = #{source}.#{version} + 1")
+        manager.where(table[pk].eq(Arel::Nodes::BindParam.new(pk_bind)))
+        Arel::Compiler.compile(manager.returning(Arel.star))
+      end
+
+      def reject_version_edit!(attributes)
+        column = @model.locking_column
+        if column && attributes.key?(column)
+          raise ArgumentError, "Cannot change locking column #{column.inspect} on #{@model}"
+        end
       end
 
       def validate_key!(id)
@@ -103,24 +139,6 @@ module ValueRecord
         raise ArgumentError, "Patch attributes cannot be empty" if normalized.empty?
 
         normalized
-      end
-
-      def compile_snapshot_update(target, record, pk)
-        id = record.instance_variable_get(:@baseline)&.fetch(pk, nil)
-        raise MissingPrimaryKeyError, "Missing primary key for #{@model}" if id.nil?
-
-        pk_bind = target.bind(pk, id, assignment: false)
-        raise MissingPrimaryKeyError, "Missing primary key for #{@model}" if pk_bind.value.nil?
-
-        assignments = record.changes.to_h do |name, (_, value)|
-          [name, target.bind(name, value)]
-        end
-        Arel::WriteCompiler.compile_update(
-          table: target.table_name,
-          assignments:,
-          where: {pk => pk_bind},
-          returning: [Arel.sql("*")]
-        )
       end
     end
     private_constant :Updater
