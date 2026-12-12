@@ -236,7 +236,7 @@ module ValueRecord
         when Arel::Nodes::SelectStatement, Arel::SelectManager
           NodeFreezer.freeze_node(node)
         when Arel::Nodes::BoundSqlLiteral, Arel::Nodes::SqlLiteral
-          node
+          raise ArgumentError, "cannot merge literal SQL when joined table aliases are remapped"
         else
           NodeFreezer.copy_node(node) { |child| remap_tables(child, table_remap) }
         end
