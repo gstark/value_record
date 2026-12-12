@@ -45,8 +45,9 @@ module ValueRecord
         end
 
         @registry = model.type_registry
-        cache = model.schema_cache || SchemaCacheStore.for_adapter(@adapter)
-        @table = cache.fetch(@table_name, primary_key: primary_key_override(model))
+        @schema_cache = model.schema_cache || SchemaCacheStore.for_adapter(@adapter)
+        @primary_key_override = primary_key_override(model)
+        @table = @schema_cache.fetch(@table_name, primary_key: @primary_key_override)
         validate_locking_column! if locking_column
       end
 
@@ -108,15 +109,30 @@ module ValueRecord
         if adapter.respond_to?(:execute_raw)
           adapter.execute_raw(compiled.sql, compiled.binds, category:, preparable: compiled.preparable?) do |pg_result|
             row_mapper.map_pg_result(pg_result, persisted:)
+          rescue IncompleteRecordError
+            raise unless mode == :record
+
+            reload_table_mapper.map_pg_result(pg_result, persisted:)
           end
         else
           result = adapter.execute(compiled.sql, compiled.binds, category:)
-          row_mapper.map(result, persisted:)
+          begin
+            row_mapper.map(result, persisted:)
+          rescue IncompleteRecordError
+            raise unless mode == :record
+
+            reload_table_mapper.map(result, persisted:)
+          end
         end
       rescue ConstraintViolation => error
         # PostgreSQL can include the failing row in the driver's exception.
         safe = error.class.new(error.message, sqlstate: error.sqlstate, constraint_name: error.constraint_name)
         raise safe, cause: nil
+      end
+
+      def reload_table_mapper
+        @table = @schema_cache.reload(@table_name, primary_key: @primary_key_override)
+        RowMapper.cached(model: @model, table_metadata: @table, registry:, mode: :record)
       end
 
       def raise_write_miss!(action, where)

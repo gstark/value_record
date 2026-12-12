@@ -197,13 +197,22 @@ module ValueRecord
         validate_eager_load_columns!(relation, metadata) unless eager_loads.empty?
 
         mode = projection_mode(relation)
+        target_model = relation.model || @model
         mapper = RowMapper.cached(
-          model: relation.model || @model,
+          model: target_model,
           table_metadata: metadata,
           registry: @type_registry,
           mode: mode
         )
-        records = execute_mapped(compiled.sql, compiled.binds, mapper, preparable: compiled.preparable?)
+        reload_table = (mode == :record) ? relation.table.name : nil
+        records = execute_mapped(
+          compiled.sql,
+          compiled.binds,
+          mapper,
+          preparable: compiled.preparable?,
+          reload_table:,
+          model: target_model
+        )
 
         return records if eager_loads.empty? || records.empty?
 
@@ -216,7 +225,8 @@ module ValueRecord
 
       def execute_find_by_pk(relation, id)
         metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
-        resolved = @point_templates.resolve_find(relation.model || @model, relation.table, metadata, @type_registry, @compiler)
+        target_model = relation.model || @model
+        resolved = @point_templates.resolve_find(target_model, relation.table, metadata, @type_registry, @compiler)
         return :missing_pk unless resolved
 
         pk, pk_codec, find_sql, mapper = resolved
@@ -224,35 +234,57 @@ module ValueRecord
         return :fallback if cast.nil?
 
         bound = pk_codec.serialize(cast, field: pk)
-        execute_mapped(find_sql, [bound], mapper, preparable: true).first
+        execute_mapped(find_sql, [bound], mapper, preparable: true, reload_table: relation.table.name, model: target_model).first
       end
 
       def execute_first(relation)
         metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
-        resolved = @point_templates.resolve_first(relation.model || @model, relation.table, metadata, @type_registry, @compiler)
+        target_model = relation.model || @model
+        resolved = @point_templates.resolve_first(target_model, relation.table, metadata, @type_registry, @compiler)
         return :missing_pk unless resolved
 
         first_sql, mapper = resolved
-        execute_mapped(first_sql, EMPTY_BINDS, mapper, preparable: true).first
+        execute_mapped(first_sql, EMPTY_BINDS, mapper, preparable: true, reload_table: relation.table.name, model: target_model).first
       end
 
       def execute_take(relation)
         metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
-        take_sql, mapper = @point_templates.resolve_take(relation.model || @model, relation.table, metadata, @type_registry, @compiler)
-        execute_mapped(take_sql, EMPTY_BINDS, mapper, preparable: true).first
+        target_model = relation.model || @model
+        take_sql, mapper = @point_templates.resolve_take(target_model, relation.table, metadata, @type_registry, @compiler)
+        execute_mapped(take_sql, EMPTY_BINDS, mapper, preparable: true, reload_table: relation.table.name, model: target_model).first
       end
 
       private
 
-      def execute_mapped(sql, binds, mapper, preparable: false)
+      def execute_mapped(sql, binds, mapper, preparable: false, reload_table: nil, model: nil)
         if @adapter.respond_to?(:execute_raw)
           @adapter.execute_raw(sql, binds, category: :select, preparable:) do |pg_result|
             mapper.map_pg_result(pg_result)
+          rescue IncompleteRecordError
+            raise unless reload_table
+
+            reloaded_mapper(reload_table, model || @model).map_pg_result(pg_result)
           end
         else
           result = @adapter.execute(sql, binds, category: :select)
-          mapper.map(result)
+          begin
+            mapper.map(result)
+          rescue IncompleteRecordError
+            raise unless reload_table
+
+            reloaded_mapper(reload_table, model || @model).map(result)
+          end
         end
+      end
+
+      def reloaded_mapper(table_name, model)
+        fresh_metadata = @schema_cache.reload(table_name, primary_key: @primary_key)
+        RowMapper.cached(
+          model: model,
+          table_metadata: fresh_metadata,
+          registry: @type_registry,
+          mode: :record
+        )
       end
 
       def validate_static_eager_load_projection!(relation)

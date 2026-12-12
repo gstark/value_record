@@ -183,7 +183,7 @@ module ValueRecord
     def map(result, persisted: true)
       record, plan = build_plan(result)
       if record && (!@model.schema_loaded? || @model.members != @names)
-        @model.bind_schema(@names, primary_key: @table_metadata.primary_key, types: plan.transform_values(&:last))
+        bind_model_schema(plan.transform_values(&:last))
       end
 
       return EMPTY_ROWS if result.rows.empty?
@@ -289,7 +289,7 @@ module ValueRecord
       end
 
       if record && (!@model.schema_loaded? || @model.members != @names)
-        @model.bind_schema(@names, primary_key: @table_metadata.primary_key, types: codecs_by_name)
+        bind_model_schema(codecs_by_name)
       end
 
       type_map_entry = PgTypeMap.for_registry(@registry)
@@ -620,6 +620,19 @@ module ValueRecord
       return false if @mode == :auto
 
       raise IncompleteRecordError.new(missing_columns: @names - selected, extra_columns: selected - @names)
+    end
+
+    def bind_model_schema(types)
+      merged_types = if @model.respond_to?(:explicit_attribute_types) && !@model.explicit_attribute_types.empty?
+        types.merge(@model.explicit_attribute_types.slice(*@names))
+      else
+        types
+      end
+      if @model.respond_to?(:primary_key_explicit?) && @model.primary_key_explicit?
+        @model.bind_schema(@names, types: merged_types)
+      else
+        @model.bind_schema(@names, primary_key: @table_metadata.primary_key, types: merged_types)
+      end
     end
 
     def codec_for(name, oid)

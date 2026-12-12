@@ -72,6 +72,7 @@ module ValueRecord
     class Copier
       def initialize(root = nil)
         @visiting = {}.compare_by_identity
+        @memo = {}.compare_by_identity
         @visiting[root] = true unless root.nil?
       end
 
@@ -86,6 +87,7 @@ module ValueRecord
         when Hash
           visit(value) do
             copied = {}
+            copied.compare_by_identity if value.compare_by_identity?
             value.each { |key, item| copied[copy(key)] = copy(item) }
             copied.freeze
           end
@@ -101,23 +103,38 @@ module ValueRecord
             return visit(value) { ::Set.new(value) { |item| copy(item) }.freeze }
           end
 
-          value.frozen? ? value : value.dup.freeze
+          copy_object(value)
         end
       end
 
       private
 
       def visit(value)
+        return @memo[value] if @memo.key?(value)
         if @visiting.key?(value)
           raise CyclicValueError, "cyclic record value involving #{value.class}"
         end
 
-        # Only ancestors on the current path form cycles. Siblings can share a value.
+        # Only ancestors on the current path form cycles. Siblings share the memoized frozen copy.
         @visiting[value] = true
         begin
-          yield
+          result = yield
         ensure
           @visiting.delete(value)
+        end
+        @memo[value] = result
+      end
+
+      def copy_object(value)
+        ivars = value.instance_variables
+        return value.frozen? ? value : value.dup.freeze if ivars.empty?
+
+        visit(value) do
+          copied = value.dup
+          ivars.each do |ivar|
+            copied.instance_variable_set(ivar, copy(value.instance_variable_get(ivar)))
+          end
+          copied.freeze
         end
       end
 

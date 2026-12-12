@@ -45,13 +45,19 @@ module ValueRecord
     @primary_key = :id
     @primary_key_explicit = false
     @attribute_types = EMPTY_TYPES
+    @explicit_attribute_types = EMPTY_TYPES
     @attribute_casters = EMPTY_TYPES
     @schema_casters = [].freeze
 
     class << self
       def inherited(subclass)
         super
-        subclass.send(:initialize_record_class_state, primary_key: @primary_key, primary_key_explicit: @primary_key_explicit)
+        subclass.send(
+          :initialize_record_class_state,
+          primary_key: @primary_key,
+          primary_key_explicit: @primary_key_explicit,
+          explicit_attribute_types: @explicit_attribute_types
+        )
       end
 
       def members
@@ -84,14 +90,19 @@ module ValueRecord
       end
 
       def attribute_types=(types)
-        @attribute_types = normalize_attribute_types(types)
+        normalized = normalize_attribute_types(types)
+        @explicit_attribute_types = normalized
+        @attribute_types = normalized
         rebuild_casters!
       end
+
+      attr_reader :explicit_attribute_types
 
       def fields(*names, primary_key: UNSPECIFIED, types: UNSPECIFIED)
         normalized = bind_schema(names, primary_key: primary_key, types: types)
         @explicit_fields = true
         @primary_key_explicit = true unless primary_key.equal?(UNSPECIFIED)
+        @explicit_attribute_types = normalize_attribute_types(types) unless types.equal?(UNSPECIFIED)
         normalized
       end
 
@@ -137,7 +148,7 @@ module ValueRecord
 
       private
 
-      def initialize_record_class_state(primary_key: :id, primary_key_explicit: false)
+      def initialize_record_class_state(primary_key: :id, primary_key_explicit: false, explicit_attribute_types: EMPTY_TYPES)
         @schema_members = [].freeze
         @schema_member_index = EMPTY_TYPES
         @schema_loaded = false
@@ -145,9 +156,11 @@ module ValueRecord
         @attribute_readers_module = nil
         @primary_key = primary_key
         @primary_key_explicit = primary_key_explicit
-        @attribute_types = EMPTY_TYPES
+        @explicit_attribute_types = explicit_attribute_types
+        @attribute_types = explicit_attribute_types
         @attribute_casters = EMPTY_TYPES
         @schema_casters = [].freeze
+        rebuild_casters! unless @attribute_types.empty?
       end
 
       def rebuild_casters!

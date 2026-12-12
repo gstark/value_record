@@ -79,19 +79,41 @@ module ValueRecord
       private
 
       def decode_plucked_rows(executor, result, columns)
-        codecs = result.column_types.map.with_index do |column, index|
+        decoders = result.column_types.map.with_index do |column, index|
           node = columns.empty? ? @table[column.name] : unwrap_alias_node(columns[index])
-          codec_for_node(executor, node, column.oid)
+          codec = codec_for_node(executor, node, column.oid)
+          override_field = model_attribute_override_field(node, codec)
+          if override_field
+            lambda do |raw|
+              decoded = codec.deserialize(raw)
+              @model.send(:cast_and_freeze_attribute_value, override_field, decoded)
+            end
+          else
+            lambda { |raw| codec.deserialize(raw) }
+          end
         end
 
-        if codecs.size == 1
-          codec = codecs.first
-          return result.rows.map { |row| codec.deserialize(row.first) }.freeze
+        if decoders.size == 1
+          decoder = decoders.first
+          return result.rows.map { |row| decoder.call(row.first) }.freeze
         end
 
         result.rows.map do |row|
-          Array.new(codecs.size) { |index| codecs[index].deserialize(row[index]) }.freeze
+          Array.new(decoders.size) { |index| decoders[index].call(row[index]) }.freeze
         end.freeze
+      end
+
+      def model_attribute_override_field(node, codec)
+        return nil unless node.is_a?(Arel::Attributes::Attribute)
+        return nil unless @model.respond_to?(:attribute_types)
+        same_table = node.relation == @table || (node.relation.respond_to?(:name) && node.relation.name.to_s == @table.name)
+        return nil unless same_table
+
+        field = node.name.to_sym
+        override = @model.attribute_types[field]
+        return nil if override.nil? || override.equal?(codec)
+
+        field
       end
 
       def calculate(operation, column_name)
