@@ -13,6 +13,26 @@ module ValueRecord
       def find(*ids)
         raise_missing_primary_key! if explicitly_keyless_model?
 
+        if ids.length == 1
+          id = ids[0]
+          if !id.nil? && !id.is_a?(Array) && !(defined?(ValueRecord::Record) && id.is_a?(ValueRecord::Record)) &&
+              point_template_eligible?(check_predicate_builder: true)
+            record = @executor.execute_find_by_pk(self, id)
+            raise_missing_primary_key! if record.equal?(:missing_pk)
+            unless record.equal?(:fallback)
+              return record unless record.nil?
+
+              pk = resolve_primary_key!
+              raise RecordNotFound.new(
+                "Couldn't find #{model_label} with primary key #{pk.inspect}",
+                model: model_label,
+                primary_key: pk,
+                id: id
+              )
+            end
+          end
+        end
+
         many = ids.length > 1 || ids.first.is_a?(Array)
         if ids.length == 1 && ids.first.is_a?(Array)
           ids = ids.first
@@ -65,6 +85,11 @@ module ValueRecord
       end
 
       def first(limit = nil)
+        if limit.nil? && !explicitly_keyless_model? && point_template_eligible?
+          record = @executor.execute_first(self)
+          raise_missing_primary_key! if record.equal?(:missing_pk)
+          return record
+        end
         return ordered_for_finder.take if limit.nil?
 
         validate_finder_count!(limit)
@@ -93,6 +118,9 @@ module ValueRecord
       end
 
       def take(count = UNSPECIFIED)
+        if count.equal?(UNSPECIFIED) && point_template_eligible?
+          return @executor.execute_take(self)
+        end
         return limit(capped_limit(1)).to_a.first if count.equal?(UNSPECIFIED)
 
         validate_finder_count!(count)
@@ -137,6 +165,15 @@ module ValueRecord
       end
 
       private
+
+      def point_template_eligible?(check_predicate_builder: false)
+        return false unless @state.equal?(QueryState.empty) && @executor.is_a?(Executor)
+        return true unless check_predicate_builder
+
+        @predicate_builder.nil? ||
+          @predicate_builder.instance_of?(PredicateBuilder) ||
+          (@predicate_builder.respond_to?(:standard_predicate_builder?) && @predicate_builder.standard_predicate_builder?)
+      end
 
       def exists_in_scope?
         return !limit(1).to_a.empty? unless @executor.is_a?(Executor)

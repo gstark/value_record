@@ -15,13 +15,13 @@ module ValueRecord
     private_constant :UNSPECIFIED, :CACHE_MUTEX
 
     class LazyPredicateBuilder
+      Snapshot = Data.define(:table_name, :metadata, :registry, :builder)
+      private_constant :Snapshot
+
       def initialize(model)
         @model = model
         @mutex = Mutex.new
-        @cached_table_name = nil
-        @cached_metadata = nil
-        @cached_registry = nil
-        @cached_builder = nil
+        @snapshot = nil
       end
 
       def build_from_hash(attributes)
@@ -36,29 +36,38 @@ module ValueRecord
         resolve.build_bind_attribute(column_name, value)
       end
 
+      def standard_predicate_builder?
+        true
+      end
+
       private
 
       def resolve
         table = @model.arel_table
         metadata = @model.table_metadata
         registry = @model.type_registry
+        snap = @snapshot
+        if snap && snap.table_name == table.name && snap.metadata.equal?(metadata) && snap.registry.equal?(registry)
+          return snap.builder
+        end
 
         @mutex.synchronize do
-          if @cached_builder &&
-              @cached_table_name == table.name &&
-              @cached_metadata.equal?(metadata) &&
-              @cached_registry.equal?(registry)
-            return @cached_builder
+          snap = @snapshot
+          if snap && snap.table_name == table.name && snap.metadata.equal?(metadata) && snap.registry.equal?(registry)
+            return snap.builder
           end
 
-          @cached_table_name = table.name
-          @cached_metadata = metadata
-          @cached_registry = registry
-          @cached_builder = Relation::PredicateBuilder.new(table, metadata, type_registry: registry)
+          builder = Relation::PredicateBuilder.new(table, metadata, type_registry: registry)
+          @snapshot = Snapshot.new(table_name: table.name, metadata:, registry:, builder:)
+          builder
         end
       end
     end
     private_constant :LazyPredicateBuilder
+
+    ExecutorCache = Data.define(:adapter, :schema_cache, :type_registry, :primary_key, :executor)
+    RootRelationCache = Data.define(:relation_class, :table, :executor, :predicate_builder, :relation)
+    private_constant :ExecutorCache, :RootRelationCache
 
     def table_name(value = UNSPECIFIED)
       return self.table_name = value unless value.equal?(UNSPECIFIED)
@@ -70,6 +79,8 @@ module ValueRecord
     def table_name=(value)
       if value.nil?
         @table_name = nil
+        @arel_table_cache = nil
+        @root_relation_cache = nil
         return
       end
 
@@ -83,10 +94,16 @@ module ValueRecord
       end
 
       @table_name = normalized.dup.freeze
+      @arel_table_cache = nil
+      @root_relation_cache = nil
     end
 
     def arel_table
-      Arel::Table.new(table_name).freeze
+      current_name = table_name
+      cached = @arel_table_cache if defined?(@arel_table_cache)
+      return cached if cached && cached.name == current_name
+
+      @arel_table_cache = Arel::Table.new(current_name).freeze
     end
 
     def adapter
@@ -201,12 +218,7 @@ module ValueRecord
     end
 
     def all
-      Relation.new(
-        self,
-        table: arel_table,
-        executor: query_executor,
-        predicate_builder: predicate_builder
-      )
+      cached_root_relation(Relation)
     end
 
     def none
@@ -381,6 +393,11 @@ module ValueRecord
     private
 
     def default_schema_cache_for(current_adapter)
+      if defined?(@default_schema_cache_adapter) && @default_schema_cache_adapter.equal?(current_adapter) &&
+          defined?(@default_schema_cache) && @default_schema_cache
+        return @default_schema_cache
+      end
+
       CACHE_MUTEX.synchronize do
         if defined?(@default_schema_cache) && defined?(@default_schema_cache_adapter) &&
             @default_schema_cache_adapter.equal?(current_adapter)
@@ -393,19 +410,59 @@ module ValueRecord
     end
 
     def default_predicate_builder
+      return @default_predicate_builder if defined?(@default_predicate_builder) && @default_predicate_builder
+
       CACHE_MUTEX.synchronize do
         @default_predicate_builder ||= LazyPredicateBuilder.new(self)
       end
     end
 
     def build_default_query_executor(current_adapter)
-      Relation::Executor.new(
+      current_cache = schema_cache
+      current_registry = type_registry
+      current_pk = schema_primary_key_override
+      cached = @default_executor_cache if defined?(@default_executor_cache)
+      if cached && cached.adapter.equal?(current_adapter) && cached.schema_cache.equal?(current_cache) &&
+          cached.type_registry.equal?(current_registry) && cached.primary_key == current_pk
+        return cached.executor
+      end
+
+      executor = Relation::Executor.new(
         model: self,
         adapter: current_adapter,
-        schema_cache: schema_cache,
-        type_registry: type_registry,
-        primary_key: schema_primary_key_override
+        schema_cache: current_cache,
+        type_registry: current_registry,
+        primary_key: current_pk
       )
+      @default_executor_cache = ExecutorCache.new(
+        adapter: current_adapter,
+        schema_cache: current_cache,
+        type_registry: current_registry,
+        primary_key: current_pk,
+        executor:
+      )
+      executor
+    end
+
+    def cached_root_relation(rel_class)
+      table = arel_table
+      executor = query_executor
+      builder = predicate_builder
+      cached = @root_relation_cache if defined?(@root_relation_cache)
+      if cached && cached.relation_class.equal?(rel_class) && cached.table.equal?(table) &&
+          cached.executor.equal?(executor) && cached.predicate_builder.equal?(builder)
+        return cached.relation
+      end
+
+      relation = rel_class.new(self, table:, executor:, predicate_builder: builder)
+      @root_relation_cache = RootRelationCache.new(
+        relation_class: rel_class,
+        table:,
+        executor:,
+        predicate_builder: builder,
+        relation:
+      )
+      relation
     end
 
     def inherited_explicit_query_executor

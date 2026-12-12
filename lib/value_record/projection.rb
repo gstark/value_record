@@ -10,6 +10,16 @@ module ValueRecord
 
     attr_reader :members
 
+    class << self
+      private
+
+      def hydrate_trusted(attributes, members = nil)
+        instance = allocate
+        instance.send(:initialize_trusted, attributes, members)
+        instance
+      end
+    end
+
     def initialize(attributes)
       @attributes = ValueFreezer.freeze_attributes(attributes.transform_keys(&:to_sym))
       @members = @attributes.keys.freeze
@@ -67,6 +77,12 @@ module ValueRecord
     alias_method :to_s, :inspect
 
     private
+
+    def initialize_trusted(attributes, members)
+      @attributes = attributes
+      @members = members || attributes.keys.freeze
+      freeze
+    end
 
     def method_missing(name, *args)
       return @attributes[name] if args.empty? && reader?(name)

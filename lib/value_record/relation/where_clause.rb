@@ -16,6 +16,14 @@ module ValueRecord
         @empty ||= new([])
       end
 
+      def self.from_trusted(frozen_predicates)
+        return empty if frozen_predicates.empty?
+
+        instance = allocate
+        instance.send(:initialize_trusted, frozen_predicates)
+        instance
+      end
+
       def initialize(predicates = [])
         @predicates = Array(predicates).dup.freeze
         freeze
@@ -34,7 +42,10 @@ module ValueRecord
       end
 
       def +(other)
-        WhereClause.new(predicates + other.predicates)
+        return other if predicates.empty?
+        return self if other.predicates.empty?
+
+        WhereClause.from_trusted((predicates + other.predicates).freeze)
       end
 
       def -(other)
@@ -85,12 +96,12 @@ module ValueRecord
         return WhereClause.empty if nodes.empty?
 
         inverted_predicates = if nodes.size == 1
-          [invert_predicate(nodes.first)]
+          [invert_predicate(nodes.first)].freeze
         else
-          [Arel::Nodes::Not.new(ast)]
+          [Arel::Nodes::Not.new(ast)].freeze
         end
 
-        WhereClause.new(inverted_predicates)
+        WhereClause.from_trusted(inverted_predicates)
       end
 
       def ast
@@ -309,6 +320,11 @@ module ValueRecord
               matches_qualified_column?(attr, qualified_columns)
           end
         end
+      end
+
+      def initialize_trusted(frozen_predicates)
+        @predicates = frozen_predicates
+        freeze
       end
 
       def matches_qualified_column?(attr, qualified_columns)

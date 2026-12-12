@@ -30,16 +30,22 @@ module ValueRecord
     EMPTY_TYPES = {}.freeze
     private_constant :EMPTY_TYPES
 
+    Caster = Data.define(:key, :codec, :accepts_field_keyword, :trusted_frozen)
+    private_constant :Caster
+
     class GeneratedReaders < Module
     end
     private_constant :GeneratedReaders
 
     @schema_members = [].freeze
+    @schema_member_index = EMPTY_TYPES
     @schema_loaded = false
     @explicit_fields = false
     @attribute_readers_module = nil
     @primary_key = :id
     @attribute_types = EMPTY_TYPES
+    @attribute_casters = EMPTY_TYPES
+    @schema_casters = [].freeze
 
     class << self
       def inherited(subclass)
@@ -73,6 +79,7 @@ module ValueRecord
 
       def attribute_types=(types)
         @attribute_types = normalize_attribute_types(types)
+        rebuild_casters!
       end
 
       def fields(*names, primary_key: UNSPECIFIED, types: UNSPECIFIED)
@@ -90,9 +97,11 @@ module ValueRecord
           normalize_attribute_types(types)
         end
         @schema_members = normalized
+        @schema_member_index = normalized.each_with_object({}) { |col, idx| idx[col] = true }.freeze
         @schema_loaded = true
         @primary_key = resolved_primary_key
         @attribute_types = resolved_types
+        rebuild_casters!
         sync_attribute_readers(normalized)
         normalized
       end
@@ -103,20 +112,102 @@ module ValueRecord
           raise SchemaNotLoadedError, "schema not loaded for #{label}; bind schema or declare fields"
         end
 
-        coerced = cast_attributes(coerce_new_attributes(positional, keyword))
-        attributes = ValueFreezer.freeze_attributes(coerced)
-        allocate_record(attributes, baseline: nil, persisted: false)
+        if !positional.empty?
+          unless keyword.empty?
+            raise ArgumentError, "cannot mix positional and keyword arguments"
+          end
+          unless positional.length == @schema_members.length
+            raise ArgumentError, "wrong number of arguments (given #{positional.length}, expected #{@schema_members.length})"
+          end
+
+          attributes = build_new_positional_attributes(positional)
+          return allocate_record(attributes, baseline: nil, persisted: false, members: @schema_members)
+        end
+
+        attributes = build_new_keyword_attributes(keyword)
+        allocate_record(attributes, baseline: nil, persisted: false, members: @schema_members)
       end
 
       private
 
       def initialize_record_class_state(primary_key: :id)
         @schema_members = [].freeze
+        @schema_member_index = EMPTY_TYPES
         @schema_loaded = false
         @explicit_fields = false
         @attribute_readers_module = nil
         @primary_key = primary_key
         @attribute_types = EMPTY_TYPES
+        @attribute_casters = EMPTY_TYPES
+        @schema_casters = [].freeze
+      end
+
+      def rebuild_casters!
+        casters_by_key = {}
+        @attribute_types.each do |key, codec|
+          casters_by_key[key] = build_caster(key, codec)
+        end
+        @attribute_casters = casters_by_key.empty? ? EMPTY_TYPES : casters_by_key.freeze
+
+        @schema_casters = @schema_members.map do |key|
+          @attribute_casters[key] || Caster.new(key: key, codec: nil, accepts_field_keyword: false, trusted_frozen: false)
+        end.freeze
+      end
+
+      def build_caster(key, codec)
+        trusted = defined?(Types) && Types.respond_to?(:trusted_builtin_codec?) && Types.trusted_builtin_codec?(codec)
+        accepts_field = trusted || codec_accepts_field_keyword?(codec)
+        Caster.new(key: key, codec: codec, accepts_field_keyword: accepts_field, trusted_frozen: trusted)
+      end
+
+      def build_new_positional_attributes(positional)
+        attrs = {}
+        casters = @schema_casters
+        i = 0
+        len = casters.length
+        while i < len
+          caster = casters[i]
+          attrs[caster.key] = cast_and_freeze_with_caster(caster, positional[i])
+          i += 1
+        end
+        attrs.freeze
+      end
+
+      def build_new_keyword_attributes(keyword)
+        unless keyword.empty?
+          member_index = @schema_member_index
+          unknown = nil
+          keyword.each_key do |key|
+            next if member_index.key?(key)
+
+            (unknown ||= []) << key
+          end
+          if unknown
+            raise ArgumentError, "unknown attribute#{"s" if unknown.length > 1}: #{unknown.map(&:inspect).join(", ")}"
+          end
+        end
+
+        attrs = {}
+        casters = @schema_casters
+        i = 0
+        len = casters.length
+        while i < len
+          caster = casters[i]
+          key = caster.key
+          attrs[key] = cast_and_freeze_with_caster(caster, keyword.fetch(key, nil))
+          i += 1
+        end
+        attrs.freeze
+      end
+
+      def cast_and_freeze_with_caster(caster, value)
+        codec = caster.codec
+        if codec
+          cast = caster.accepts_field_keyword ? codec.cast(value, field: caster.key) : codec.cast(value)
+          caster.trusted_frozen ? cast : ValueFreezer.freeze_copy(cast)
+        else
+          ValueFreezer.freeze_copy(value)
+        end
       end
 
       def normalize_attribute_types(types)
@@ -142,22 +233,31 @@ module ValueRecord
       end
 
       def cast_attributes(attributes)
-        return attributes if @attribute_types.empty?
+        return attributes if @attribute_casters.empty?
 
-        attributes.each_with_object({}) do |(key, value), cast|
+        cast = {}
+        attributes.each do |key, value|
           cast[key] = cast_attribute_value(key, value)
         end
+        cast
       end
 
       def cast_attribute_value(key, value)
-        codec = @attribute_types[key]
-        return value unless codec
+        caster = @attribute_casters[key]
+        return value unless caster
 
-        if codec_accepts_field_keyword?(codec)
-          codec.cast(value, field: key)
+        if caster.accepts_field_keyword
+          caster.codec.cast(value, field: key)
         else
-          codec.cast(value)
+          caster.codec.cast(value)
         end
+      end
+
+      def cast_and_freeze_attribute_value(key, value)
+        caster = @attribute_casters[key]
+        return ValueFreezer.freeze_copy(value) unless caster
+
+        cast_and_freeze_with_caster(caster, value)
       end
 
       def codec_accepts_field_keyword?(codec)
@@ -202,31 +302,22 @@ module ValueRecord
         end.freeze
       end
 
-      def coerce_new_attributes(positional, keyword)
-        if !positional.empty? && !keyword.empty?
-          raise ArgumentError, "cannot mix positional and keyword arguments"
-        end
-
-        if !positional.empty?
-          unless positional.length == members.length
-            raise ArgumentError, "wrong number of arguments (given #{positional.length}, expected #{members.length})"
-          end
-
-          return members.zip(positional).to_h
-        end
-
-        unknown = keyword.keys - members
-        unless unknown.empty?
-          raise ArgumentError, "unknown attribute#{"s" if unknown.length > 1}: #{unknown.map(&:inspect).join(", ")}"
-        end
-
-        members.each_with_object({}) { |key, hash| hash[key] = keyword.fetch(key, nil) }
+      def allocate_record(attributes, baseline:, persisted:, loaded_associations: EMPTY_ASSOCIATIONS, members: nil)
+        instance = allocate
+        instance.send(:initialize_record, attributes, baseline, persisted, loaded_associations, members)
+        instance
       end
 
-      def allocate_record(attributes, baseline:, persisted:, loaded_associations: EMPTY_ASSOCIATIONS)
-        instance = allocate
-        instance.send(:initialize_record, attributes, baseline, persisted, loaded_associations)
-        instance
+      def hydrate_trusted(attributes, persisted: true, loaded_associations: EMPTY_ASSOCIATIONS, members: nil)
+        resolved_members = members || @schema_members
+        baseline = persisted ? attributes : nil
+        allocate_record(
+          attributes,
+          baseline: baseline,
+          persisted: persisted,
+          loaded_associations: loaded_associations,
+          members: resolved_members
+        )
       end
 
       def with_loaded_associations(record, loaded_map)
@@ -235,13 +326,24 @@ module ValueRecord
         allocate_record(record.instance_variable_get(:@attributes),
           baseline: record.instance_variable_get(:@baseline),
           persisted: record.instance_variable_get(:@persisted),
-          loaded_associations: loaded)
+          loaded_associations: loaded,
+          members: record.members)
+      end
+
+      def with_trusted_loaded_associations(record, loaded_map)
+        allocate_record(record.instance_variable_get(:@attributes),
+          baseline: record.instance_variable_get(:@baseline),
+          persisted: record.instance_variable_get(:@persisted),
+          loaded_associations: loaded_map,
+          members: record.members)
       end
 
       def from_read_row(attributes)
         normalized = normalize_snapshot_attributes(attributes)
-        bind_inferred_schema(normalized.keys)
-        allocate_record(normalized, baseline: normalized, persisted: true)
+        keys = normalized.keys
+        bind_inferred_schema(keys)
+        resolved_members = (@schema_members == keys) ? @schema_members : keys.freeze
+        allocate_record(normalized, baseline: normalized, persisted: true, members: resolved_members)
       end
 
       def from_write_row(record, returned_attributes)
@@ -267,7 +369,7 @@ module ValueRecord
         return record if attributes.equal?(baseline) && record.instance_variable_get(:@loaded_associations).empty?
 
         clean_attributes = baseline || attributes
-        allocate_record(clean_attributes, baseline: clean_attributes, persisted: true)
+        allocate_record(clean_attributes, baseline: clean_attributes, persisted: true, members: record.members)
       end
 
       def validate_record_instance!(record)
@@ -280,7 +382,9 @@ module ValueRecord
         return from_read_row(attributes) if baseline.equal?(UNSPECIFIED) && persisted
 
         normalized = normalize_snapshot_attributes(attributes)
-        bind_inferred_schema(normalized.keys)
+        keys = normalized.keys
+        bind_inferred_schema(keys)
+        resolved_members = (@schema_members == keys) ? @schema_members : keys.freeze
 
         resolved_baseline = if baseline.equal?(UNSPECIFIED) || baseline.nil?
           nil
@@ -288,7 +392,7 @@ module ValueRecord
           normalize_snapshot_attributes(baseline)
         end
 
-        allocate_record(normalized, baseline: resolved_baseline, persisted: !!persisted)
+        allocate_record(normalized, baseline: resolved_baseline, persisted: !!persisted, members: resolved_members)
       end
 
       def bind_inferred_schema(columns)
@@ -340,9 +444,9 @@ module ValueRecord
           next if added_key == :association || added_key == :loaded_associations
 
           mod.define_method(added_key) do
-            return @attributes[added_key] if @attributes.key?(added_key)
-
-            raise NoMethodError, "undefined method '#{added_key}' for an instance of #{self.class}"
+            @attributes.fetch(added_key) do
+              raise NoMethodError, "undefined method '#{added_key}' for an instance of #{self.class}"
+            end
           end
         end
       end
@@ -379,7 +483,7 @@ module ValueRecord
           raise ArgumentError, "duplicate attribute: #{sym.inspect}"
         end
 
-        normalized[sym] = ValueFreezer.freeze_copy(self.class.send(:cast_attribute_value, sym, value))
+        normalized[sym] = self.class.send(:cast_and_freeze_attribute_value, sym, value)
       end
 
       if @persisted
@@ -392,7 +496,7 @@ module ValueRecord
       next_attributes = @attributes.merge(normalized).freeze
       loaded = Associations::State.after_update(self.class, @loaded_associations, @attributes, normalized)
       self.class.send(:allocate_record, next_attributes,
-        baseline: @baseline, persisted: @persisted, loaded_associations: loaded)
+        baseline: @baseline, persisted: @persisted, loaded_associations: loaded, members: @members)
     end
 
     def changed?(attribute = nil)
@@ -471,13 +575,23 @@ module ValueRecord
       @attributes.key?(method_name) || super
     end
 
-    def initialize_record(attributes, baseline, persisted, loaded_associations)
+    def initialize_record(attributes, baseline, persisted, loaded_associations, members = nil)
       @loaded_associations = loaded_associations
       @attributes = attributes
-      @members = @attributes.keys.freeze
+      @members = members || @attributes.keys.freeze
       @baseline = baseline
       @persisted = persisted
       @changes = compute_changes(attributes, baseline, persisted)
+      freeze
+    end
+
+    def initialize_trusted_fast(attributes, persisted, members)
+      @loaded_associations = EMPTY_ASSOCIATIONS
+      @attributes = attributes
+      @members = members
+      @baseline = persisted ? attributes : nil
+      @persisted = persisted
+      @changes = EMPTY_CHANGES
       freeze
     end
 

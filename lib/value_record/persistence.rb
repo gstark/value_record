@@ -69,7 +69,7 @@ module ValueRecord
       end
 
       def mapper(mode)
-        RowMapper.new(model: @model, table_metadata: table, registry:, mode:)
+        RowMapper.cached(model: @model, table_metadata: table, registry:, mode:)
       end
 
       def primary_key!
@@ -96,6 +96,22 @@ module ValueRecord
 
       def execute_write(compiled, category:)
         adapter.execute(compiled.sql, compiled.binds, category:)
+      rescue ConstraintViolation => error
+        # PostgreSQL can include the failing row in the driver's exception.
+        safe = error.class.new(error.message, sqlstate: error.sqlstate, constraint_name: error.constraint_name)
+        raise safe, cause: nil
+      end
+
+      def execute_write_and_map(compiled, category:, mode:, persisted: true)
+        row_mapper = mapper(mode)
+        if adapter.respond_to?(:execute_raw)
+          adapter.execute_raw(compiled.sql, compiled.binds, category:, preparable: true) do |pg_result|
+            row_mapper.map_pg_result(pg_result, persisted:)
+          end
+        else
+          result = adapter.execute(compiled.sql, compiled.binds, category:)
+          row_mapper.map(result, persisted:)
+        end
       rescue ConstraintViolation => error
         # PostgreSQL can include the failing row in the driver's exception.
         safe = error.class.new(error.message, sqlstate: error.sqlstate, constraint_name: error.constraint_name)
@@ -150,6 +166,8 @@ module ValueRecord
       end
 
       def accepts_field_keyword?(codec, method_name)
+        return true if codec.is_a?(Types::Codec) && (method_name == :cast || method_name == :deserialize || method_name == :serialize)
+
         codec.method(method_name).parameters.any? do |type, param_name|
           type == :keyrest || ((type == :key || type == :keyreq) && param_name == :field)
         end
@@ -172,8 +190,7 @@ module ValueRecord
           values: bound_values,
           returning: [Arel.sql("*")]
         )
-        result = target.adapter.execute(compiled.sql, compiled.binds, category: :insert)
-        rows = target.mapper(:record).map(result)
+        rows = target.execute_write_and_map(compiled, category: :insert, mode: :record)
 
         unless rows.size == 1
           raise Error, "Expected INSERT ... RETURNING * to return 1 row, got #{rows.size}"

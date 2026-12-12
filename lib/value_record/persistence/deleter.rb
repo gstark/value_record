@@ -65,16 +65,15 @@ module ValueRecord
           where:,
           returning: [Arel.sql("*")]
         )
-        result = write_target.execute_write(compiled, category: :delete)
-        write_target.raise_write_miss!(:delete, where) if result.rows.empty?
+        # Return a deeply frozen snapshot marked unpersisted because the row no longer exists in PostgreSQL.
+        rows = write_target.execute_write_and_map(compiled, category: :delete, mode: :record, persisted: false)
+        write_target.raise_write_miss!(:delete, where) if rows.empty?
 
-        rows = write_target.mapper(:record).map(result)
         unless rows.size == 1
           raise Error, "Expected DELETE ... RETURNING * to return 1 row, got #{rows.size}"
         end
 
-        # Return a deeply frozen snapshot marked unpersisted because the row no longer exists in PostgreSQL.
-        @model.send(:instantiate_snapshot, rows.fetch(0).to_h, baseline: nil, persisted: false)
+        rows.fetch(0)
       end
     end
     private_constant :Deleter

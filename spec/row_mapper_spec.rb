@@ -248,5 +248,72 @@ RSpec.describe ValueRecord::RowMapper do
         expect(error.extra_columns).to eq([:contact])
       end
     end
+
+    describe "#map_pg_result C decoder parity" do
+      it "preserves CastError on PostgreSQL infinity timestamps, infinity dates, BC dates, and non-ISO DateStyle" do
+        proj_mapper = described_class.new(mode: :projection)
+
+        expect do
+          adapter.execute_raw("SELECT 'infinity'::timestamptz AS ts") { |pg| proj_mapper.map_pg_result(pg) }
+        end.to raise_error(ValueRecord::Types::CastError)
+
+        expect do
+          adapter.execute_raw("SELECT 'infinity'::date AS d") { |pg| proj_mapper.map_pg_result(pg) }
+        end.to raise_error(ValueRecord::Types::CastError)
+
+        expect do
+          adapter.execute_raw("SELECT '0044-03-15 00:00:00 BC'::timestamp AS ts") { |pg| proj_mapper.map_pg_result(pg) }
+        end.to raise_error(ValueRecord::Types::CastError)
+
+        adapter.transaction do
+          adapter.execute("SET LOCAL DateStyle = 'Postgres, MDY'")
+          expect do
+            adapter.execute_raw("SELECT '2025-01-15 12:00:00+00'::timestamptz AS ts") { |pg| proj_mapper.map_pg_result(pg) }
+          end.to raise_error(ValueRecord::Types::CastError)
+          expect do
+            adapter.execute_raw("SELECT '2025-01-15'::date AS d") { |pg| proj_mapper.map_pg_result(pg) }
+          end.to raise_error(ValueRecord::Types::CastError)
+        end
+      end
+
+      it "honors custom registry codecs and model attribute_types overrides instead of bypassing them" do
+        upcase_text = Class.new(ValueRecord::Types::Codec) do
+          def convert(value)
+            value.is_a?(String) ? value.upcase : nil
+          end
+        end.new(:text)
+
+        custom_registry = ValueRecord::Types.default_registry.register(codec: upcase_text, type_name: :text, oid: 25)
+        custom_mapper = described_class.new(model:, table_metadata: table, registry: custom_registry, mode: :record)
+        rows = adapter.execute_raw("SELECT * FROM users WHERE id = 42") { |pg| custom_mapper.map_pg_result(pg) }
+        expect(rows.first.first_name).to eq("SAM").and be_frozen
+
+        override_model = Class.new(ValueRecord::Record) do
+          fields(*%i[id company_id first_name last_name email active lock_version bio created_at updated_at])
+          attribute_types first_name: upcase_text
+        end
+        override_mapper = described_class.new(model: override_model, table_metadata: table, mode: :record)
+        override_rows = adapter.execute_raw("SELECT * FROM users WHERE id = 42") { |pg| override_mapper.map_pg_result(pg) }
+        expect(override_rows.first.first_name).to eq("SAM").and be_frozen
+      end
+
+      it "hydrates reordered full-column selects in canonical table_metadata order and leaves borrowed connections untouched" do
+        reordered = adapter.execute_raw(<<~SQL) { |pg| mapper.map_pg_result(pg) }
+          SELECT email, id, last_name, first_name, company_id, active, lock_version, bio, updated_at, created_at
+          FROM users WHERE id = 42
+        SQL
+        expect(reordered.first).to be_instance_of(model).and be_frozen
+        expect(reordered.first.members).to eq(table.column_names)
+        expect(reordered.first.email).to eq("sam@example.com").and be_frozen
+        expect(reordered.first.created_at).to be_utc.and be_frozen
+
+        TestSupport::TestDatabase.connect do |conn|
+          original_map = conn.type_map_for_results
+          borrowed = ValueRecord::Adapter.from_connection(conn)
+          borrowed.execute_raw("SELECT * FROM users WHERE id = 42") { |pg| mapper.map_pg_result(pg) }
+          expect(conn.type_map_for_results).to equal(original_map)
+        end
+      end
+    end
   end
 end

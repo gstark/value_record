@@ -2,6 +2,8 @@
 
 module ValueRecord
   class Adapter
+    DEFAULT_PREPARED_STATEMENT_LIMIT = 1000
+    EMPTY_BINDS = [].freeze
     SPECIAL_FLOATS = {"Infinity" => Float::INFINITY, "-Infinity" => -Float::INFINITY, "NaN" => Float::NAN}.freeze
     Transaction = Struct.new(:rollback_only, :savepoint_count)
     BEGIN_SQL = {
@@ -10,26 +12,139 @@ module ValueRecord
       :repeatable_read => "BEGIN ISOLATION LEVEL REPEATABLE READ",
       :serializable => "BEGIN ISOLATION LEVEL SERIALIZABLE"
     }.freeze
-    private_constant :SPECIAL_FLOATS, :Transaction, :BEGIN_SQL
 
-    def self.from_config(config, connector: nil, subscriber: nil)
-      new(ConnectionProvider.from_config(config, connector:), subscriber:)
+    class PreparedStatementCache
+      def initialize(limit)
+        @limit = limit
+        @statements = {}
+        @pending_deallocations = []
+        @counter = 0
+      end
+
+      def lookup(sql)
+        name = @statements.delete(sql)
+        return nil unless name
+
+        @statements[sql] = name
+      end
+
+      def prepare(connection, sql)
+        flush_pending_deallocations(connection)
+        evict_if_full(connection)
+
+        @counter += 1
+        name = "vr_#{@counter}".freeze
+        connection.prepare(name, sql)
+        @statements[sql.frozen? ? sql : -sql] = name
+      end
+
+      def invalidate(connection, sql)
+        name = @statements.delete(sql)
+        return unless name
+
+        deallocate_or_queue(connection, name)
+      end
+
+      def clear_on_connection(connection)
+        return if @statements.empty? && @pending_deallocations.empty?
+        return if connection.finished? || connection.transaction_status != ::PG::PQTRANS_IDLE
+
+        names = @pending_deallocations + @statements.values
+        @pending_deallocations.clear
+        @statements.clear
+        names.each { |name| safe_deallocate(connection, name) }
+      end
+
+      private
+
+      def evict_if_full(connection)
+        return if @statements.size < @limit
+
+        oldest_sql, oldest_name = @statements.shift
+        return unless oldest_sql
+
+        deallocate_or_queue(connection, oldest_name)
+      end
+
+      def flush_pending_deallocations(connection)
+        return if @pending_deallocations.empty?
+        return unless connection.transaction_status == ::PG::PQTRANS_IDLE
+
+        @pending_deallocations.each { |name| safe_deallocate(connection, name) }
+        @pending_deallocations.clear
+      end
+
+      def deallocate_or_queue(connection, name)
+        if !connection.finished? && connection.transaction_status == ::PG::PQTRANS_IDLE
+          safe_deallocate(connection, name)
+        else
+          @pending_deallocations << name
+        end
+      end
+
+      def safe_deallocate(connection, name)
+        result = connection.exec("DEALLOCATE #{name}")
+        result&.clear
+      rescue ::PG::Error
+        nil
+      end
+    end
+    private_constant :DEFAULT_PREPARED_STATEMENT_LIMIT, :EMPTY_BINDS, :SPECIAL_FLOATS, :Transaction, :BEGIN_SQL,
+      :PreparedStatementCache
+
+    def self.from_config(config, connector: nil, subscriber: nil, prepared_statements: nil, prepared_statement_limit: nil)
+      resolved = config.is_a?(Hash) ? Config.new(**config) : config
+      ps = if prepared_statements.nil?
+        resolved.is_a?(Config) ? resolved.prepared_statements? : true
+      else
+        prepared_statements
+      end
+      limit = if prepared_statement_limit.nil?
+        resolved.is_a?(Config) ? resolved.prepared_statement_limit : DEFAULT_PREPARED_STATEMENT_LIMIT
+      else
+        prepared_statement_limit
+      end
+      new(
+        ConnectionProvider.from_config(resolved, connector:),
+        subscriber:,
+        prepared_statements: ps,
+        prepared_statement_limit: limit
+      )
     end
 
-    def self.from_connection(connection, subscriber: nil)
-      new(ConnectionProvider.from_connection(connection), subscriber:)
+    def self.from_connection(connection, subscriber: nil, prepared_statements: true, prepared_statement_limit: DEFAULT_PREPARED_STATEMENT_LIMIT)
+      new(
+        ConnectionProvider.from_connection(connection),
+        subscriber:,
+        prepared_statements:,
+        prepared_statement_limit:
+      )
     end
 
     attr_reader :provider
 
-    def initialize(provider, subscriber: nil)
+    def initialize(provider, subscriber: nil, prepared_statements: true, prepared_statement_limit: DEFAULT_PREPARED_STATEMENT_LIMIT)
       raise ConfigurationError, "Expected a ValueRecord::ConnectionProvider" unless provider.is_a?(ConnectionProvider)
+      unless prepared_statements.equal?(true) || prepared_statements.equal?(false)
+        raise ConfigurationError, "prepared_statements must be true or false"
+      end
+      unless prepared_statement_limit.is_a?(Integer) && prepared_statement_limit.positive?
+        raise ConfigurationError, "prepared_statement_limit must be a positive integer"
+      end
 
       @provider = provider
+      @prepared_statements = prepared_statements
+      @prepared_statement_limit = prepared_statement_limit
+      @prepared_caches = ObjectSpace::WeakKeyMap.new
+      @prepared_mutex = Mutex.new
       @instrumentation = Instrumentation::Bus.new
       @instrumentation.subscribe(subscriber) if subscriber
       @transactions = {}
       @transaction_mutex = Mutex.new
+    end
+
+    def prepared_statements?
+      @prepared_statements
     end
 
     def owned?
@@ -41,6 +156,7 @@ module ValueRecord
     end
 
     def close
+      deallocate_borrowed_statements if !owned? && @prepared_statements && !closed?
       provider.close
     end
 
@@ -116,11 +232,22 @@ module ValueRecord
       capture_queries(...).count
     end
 
-    def execute(sql, binds = [], category: nil, schema: false)
-      return execute_statement(sql, binds) unless @instrumentation.has_subscribers?
+    def execute(sql, binds = EMPTY_BINDS, category: nil, schema: false, preparable: false)
+      return execute_statement(sql, binds, preparable:) unless @instrumentation.has_subscribers?
 
       category = :schema if schema
-      @instrumentation.instrument(sql, binds.length, category) { execute_statement(sql, binds) }
+      @instrumentation.instrument(sql, binds.length, category) { execute_statement(sql, binds, preparable:) }
+    end
+
+    def execute_raw(sql, binds = EMPTY_BINDS, category: nil, schema: false, preparable: false, &block)
+      raise ArgumentError, "A block is required" unless block
+
+      return execute_raw_statement(sql, binds, preparable:, &block) unless @instrumentation.has_subscribers?
+
+      category = :schema if schema
+      @instrumentation.instrument_raw(sql, binds.length, category) do |record_affected_rows|
+        execute_raw_statement(sql, binds, preparable:, on_affected_rows: record_affected_rows, &block)
+      end
     end
 
     def quote_ident(name)
@@ -134,10 +261,20 @@ module ValueRecord
 
     private
 
-    def execute_statement(sql, binds)
+    def execute_statement(sql, binds, preparable: false)
+      execute_raw_statement(sql, binds, preparable:) { |result| extract_result(result) }
+    end
+
+    def execute_raw_statement(sql, binds, preparable: false, on_affected_rows: nil)
       with_connection do |connection|
-        result = connection.exec_params(sql, binds.map { |value| encode(value) })
-        extract_result(result)
+        encoded = binds.empty? ? EMPTY_BINDS : binds.map { |value| encode(value) }
+        result = if preparable && @prepared_statements && defined?(::PG::Connection) && connection.instance_of?(::PG::Connection)
+          exec_prepared_statement(connection, sql, encoded)
+        else
+          connection.exec_params(sql, encoded)
+        end
+        on_affected_rows&.call(result.cmd_tuples)
+        yield result
       rescue => error
         raise unless defined?(PG::Error) && error.is_a?(PG::Error)
 
@@ -147,6 +284,44 @@ module ValueRecord
         result&.clear
         diagnostics&.clear unless diagnostics.equal?(result)
       end
+    end
+
+    def exec_prepared_statement(connection, sql, encoded)
+      cache = prepared_cache_for(connection)
+      retried = false
+      begin
+        stmt_name = cache.lookup(sql) || cache.prepare(connection, sql)
+        connection.exec_prepared(stmt_name, encoded)
+      rescue ::PG::Error => error
+        diagnostics = error.result if error.respond_to?(:result)
+        sqlstate = diagnostics&.error_field(::PG::PG_DIAG_SQLSTATE)
+        if !retried && (sqlstate == "0A000" || sqlstate == "26000")
+          cache.invalidate(connection, sql)
+          if !connection.finished? && connection.transaction_status == ::PG::PQTRANS_IDLE && !in_transaction?
+            diagnostics&.clear
+            retried = true
+            retry
+          end
+        end
+        raise
+      end
+    end
+
+    def prepared_cache_for(connection)
+      @prepared_mutex.synchronize do
+        @prepared_caches[connection] ||= PreparedStatementCache.new(@prepared_statement_limit)
+      end
+    end
+
+    def deallocate_borrowed_statements
+      with_connection do |connection|
+        next unless defined?(::PG::Connection) && connection.instance_of?(::PG::Connection)
+
+        cache = @prepared_mutex.synchronize { @prepared_caches[connection] }
+        cache&.clear_on_connection(connection)
+      end
+    rescue ConnectionClosedError
+      nil
     end
 
     def transaction_stack
@@ -166,7 +341,7 @@ module ValueRecord
     end
 
     def run_transaction(stack, savepoint: nil, isolation: nil)
-      execute(savepoint ? "SAVEPOINT #{savepoint}" : BEGIN_SQL.fetch(isolation), category: :transaction)
+      execute_transaction_control(savepoint ? "SAVEPOINT #{savepoint}" : BEGIN_SQL.fetch(isolation))
       frame = Transaction.new(false, 0)
       stack.push(frame)
       begin
@@ -182,20 +357,37 @@ module ValueRecord
       end
       return unless commit
 
-      execute(savepoint ? "RELEASE SAVEPOINT #{savepoint}" : "COMMIT", category: :transaction)
+      execute_transaction_control(savepoint ? "RELEASE SAVEPOINT #{savepoint}" : "COMMIT")
       value
     end
 
     def rollback_transaction(stack, savepoint, preserve_error:)
       if savepoint
-        execute("ROLLBACK TO SAVEPOINT #{savepoint}", category: :transaction)
-        execute("RELEASE SAVEPOINT #{savepoint}", category: :transaction)
+        execute_transaction_control("ROLLBACK TO SAVEPOINT #{savepoint}")
+        execute_transaction_control("RELEASE SAVEPOINT #{savepoint}")
       else
-        execute("ROLLBACK", category: :transaction)
+        execute_transaction_control("ROLLBACK")
       end
     rescue
       stack.last.rollback_only = true if savepoint
       raise unless preserve_error
+    end
+
+    def execute_transaction_control(sql)
+      return execute(sql, category: :transaction) if @instrumentation.has_subscribers?
+
+      with_connection do |connection|
+        result = connection.exec_params(sql, EMPTY_BINDS)
+        nil
+      rescue => error
+        raise unless defined?(PG::Error) && error.is_a?(PG::Error)
+
+        diagnostics = error.result if error.respond_to?(:result)
+        raise translate_error(error, diagnostics)
+      ensure
+        result&.clear
+        diagnostics&.clear unless diagnostics.equal?(result)
+      end
     end
 
     def extract_result(result)

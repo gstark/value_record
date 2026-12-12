@@ -8,52 +8,89 @@ module ValueRecord
   module Types
     class TimestampTzCodec < Codec
       TIMESTAMP = /\A
-        (?<year>\d{4})-(?<month>\d{2})-(?<day>\d{2})[T\x20]
-        (?<hour>[01]\d|2[0-3]):(?<minute>[0-5]\d):(?<second>[0-5]\d)(?:\.(?<fraction>\d+))?
-        (?<zone>
+        (\d{4})-(\d{2})-(\d{2})[T\x20]
+        ([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.(\d+))?
+        (
           Z|
-          (?<zone_sign>[+-])(?<zone_hour>[01]\d|2[0-3])
-          (?::(?<zone_minute>[0-5]\d)(?::(?<zone_second>[0-5]\d))?|(?<zone_compact_minute>[0-5]\d))?
+          ([+-])([01]\d|2[0-3])
+          (?::([0-5]\d)(?::([0-5]\d))?|([0-5]\d))?
         )?
       \z/x
 
       private
 
       def convert(value)
-        time = case value
-        when Time then value
-        when DateTime then value.to_time
-        when String then parse(value)
+        case value
+        when Time
+          if value.instance_of?(Time) && value.utc? && (value.nsec % 1000 == 0)
+            return value.frozen? ? value : value.dup
+          end
+
+          value.getutc.floor(6)
+        when DateTime
+          value.to_time.getutc.floor(6)
+        when String
+          parse(value)
         end
-        time&.getutc&.floor(6)
       end
 
       def parse(value)
         match = TIMESTAMP.match(value)
         return unless match
-        return unless match[:zone] || type_name == :timestamp
+        return unless match.begin(8) || type_name == :timestamp
 
-        year = match[:year].to_i
-        month = match[:month].to_i
-        day = match[:day].to_i
+        year = parse_digits(value, match.begin(1), 4)
+        month = parse_digits(value, match.begin(2), 2)
+        day = parse_digits(value, match.begin(3), 2)
         return unless Date.valid_date?(year, month, day, Date::GREGORIAN)
 
-        second = match[:second].to_i
-        if (fraction = match[:fraction])
-          usec = fraction.byteslice(0, 6).ljust(6, "0").to_i
-          second += Rational(usec, 1_000_000)
-        end
+        hour = parse_digits(value, match.begin(4), 2)
+        minute = parse_digits(value, match.begin(5), 2)
+        second = parse_digits(value, match.begin(6), 2)
+        usec = parse_usec(value, match.begin(7), match.end(7))
 
-        Time.new(year, month, day, match[:hour].to_i, match[:minute].to_i, second, zone_offset(match))
+        offset = zone_offset(value, match)
+        utc = Time.utc(year, month, day, hour, minute, second, usec)
+        offset.zero? ? utc : utc - offset
       end
 
-      def zone_offset(match)
-        sign = match[:zone_sign]
-        return 0 unless sign
+      def parse_digits(str, start, length)
+        result = 0
+        idx = 0
+        while idx < length
+          result = (result * 10) + (str.getbyte(start + idx) - 48)
+          idx += 1
+        end
+        result
+      end
 
-        minutes = (match[:zone_minute] || match[:zone_compact_minute]).to_i
-        offset = (match[:zone_hour].to_i * 3600) + (minutes * 60) + match[:zone_second].to_i
-        (sign == "-") ? -offset : offset
+      def parse_usec(str, start, finish)
+        return 0 unless start
+
+        length = finish - start
+        length = 6 if length > 6
+        usec = 0
+        scale = 100_000
+        idx = 0
+        while idx < length
+          usec += (str.getbyte(start + idx) - 48) * scale
+          scale /= 10
+          idx += 1
+        end
+        usec
+      end
+
+      def zone_offset(str, match)
+        sign_pos = match.begin(9)
+        return 0 unless sign_pos
+
+        hours = parse_digits(str, match.begin(10), 2)
+        minute_pos = match.begin(11) || match.begin(13)
+        minutes = minute_pos ? parse_digits(str, minute_pos, 2) : 0
+        second_pos = match.begin(12)
+        seconds = second_pos ? parse_digits(str, second_pos, 2) : 0
+        offset = (hours * 3600) + (minutes * 60) + seconds
+        (str.getbyte(sign_pos) == 45) ? -offset : offset
       end
 
       def encode(value)

@@ -20,27 +20,53 @@ module ValueRecord
     class PredicateBuilder
       def initialize(table, table_metadata, type_registry: Types.default_registry)
         @table = table
-        @columns = table_metadata.columns.to_h { |column| [column.name.to_s, column] }.freeze
+        columns = {}
+        attributes = {}
+        table_metadata.columns.each do |column|
+          columns[column.name] = column
+          columns[column.name.name] = column
+          attributes[column.name] = table[column.name].freeze
+        end
+        @columns = columns.freeze
+        @attributes = attributes.freeze
         @type_registry = type_registry
+        @codecs = {}
+        if type_registry.respond_to?(:resolve_or_nil)
+          table_metadata.columns.each do |column|
+            codec = type_registry.resolve_or_nil(type_name: column.type_name, oid: column.oid)
+            @codecs[column.name] = codec if codec
+          end
+        end
+        @codecs.freeze
+        @basic_handler = BasicObjectHandler.new(self)
+        @array_handler = ArrayHandler.new(self)
+        @range_handler = RangeHandler.new(self)
+        @relation_handler = RelationHandler.new
         @handlers = []
-        register_handler(BasicObject, BasicObjectHandler.new(self))
-        register_handler(Array, ArrayHandler.new(self))
-        register_handler(Range, RangeHandler.new(self))
-        register_handler(Relation, RelationHandler.new)
+        @custom_handlers = false
+        register_default_handlers
       end
 
       def register_handler(klass, handler)
+        @custom_handlers = true
         @handlers.unshift([klass, handler])
       end
 
       def build_from_hash(attributes)
+        if attributes.size == 1
+          attributes.each do |key, value|
+            column = column_for(key)
+            return [build(@attributes[column.name], value)]
+          end
+        end
+
         seen = {}
         attributes.map do |key, value|
           column = column_for(key)
           raise ArgumentError, "Duplicate column #{column.name}" if seen[column.name]
 
           seen[column.name] = true
-          build(@table[column.name], value)
+          build(@attributes[column.name], value)
         end
       end
 
@@ -49,30 +75,47 @@ module ValueRecord
       end
 
       def column_codec(column_name)
-        @type_registry.for_column(column_for(column_name))
+        column = column_for(column_name)
+        @codecs.fetch(column.name) { @type_registry.for_column(column) }
       end
 
       def build_bind_attribute(column_name, value)
         column = column_for(column_name)
-        codec = @type_registry.for_column(column)
+        codec = @codecs.fetch(column.name) { @type_registry.for_column(column) }
         cast = codec.cast(value, field: column.name)
         bind = Arel::BindValue.new(name: column.name, value: cast, type: codec)
-        Arel::Nodes::BindParam.new(bind)
+        Arel::Nodes::BindParam.new(bind).freeze
       end
 
       private
 
+      def register_default_handlers
+        @handlers.unshift([BasicObject, @basic_handler])
+        @handlers.unshift([Array, @array_handler])
+        @handlers.unshift([Range, @range_handler])
+        @handlers.unshift([Relation, @relation_handler])
+      end
+
       def handler_for(value)
+        unless @custom_handlers
+          case value
+          when Relation then return @relation_handler
+          when Range then return @range_handler
+          when Array then return @array_handler
+          else return @basic_handler
+          end
+        end
+
         @handlers.find { |klass, _| klass === value }.last
       end
 
       def column_for(key)
-        unless key.is_a?(String) || key.is_a?(Symbol)
+        unless key.is_a?(Symbol) || key.is_a?(String)
           raise ArgumentError, "Column name must be a String or Symbol"
         end
         raise ArgumentError, "Column name cannot be empty" if key.empty?
 
-        @columns.fetch(key.to_s) do
+        @columns.fetch(key) do
           raise UnknownColumnError, "Unknown column #{key.inspect} on #{@table.name}"
         end
       end

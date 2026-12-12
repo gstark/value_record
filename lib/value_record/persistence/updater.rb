@@ -48,11 +48,11 @@ module ValueRecord
           where:,
           returning: [Arel.sql("*")]
         )
-        result = target.execute_write(compiled, category: :update)
-        target.raise_write_miss!(:update, where) if result.rows.empty?
+        rows = target.execute_write_and_map(compiled, category: :update, mode: :auto)
+        target.raise_write_miss!(:update, where) if rows.empty?
 
-        row = target.mapper(:projection).map(result).fetch(0)
-        @model.send(:from_write_row, record, row.to_h)
+        row = rows.fetch(0)
+        row.instance_of?(@model) ? row : @model.send(:from_write_row, record, row.to_h)
       end
 
       def update_by_key(id, attributes, kwargs)
@@ -76,10 +76,9 @@ module ValueRecord
           [name, target.bind(name, value)]
         end
         compiled = compile_patch(target, assignments, pk, pk_bind)
-        result = target.execute_write(compiled, category: :update)
-        raise target.record_not_found(pk) if result.rows.empty?
+        rows = target.execute_write_and_map(compiled, category: :update, mode: :record)
+        raise target.record_not_found(pk) if rows.empty?
 
-        rows = target.mapper(:record).map(result)
         unless rows.size == 1
           raise Error, "Expected UPDATE ... RETURNING * to return 1 row, got #{rows.size}"
         end

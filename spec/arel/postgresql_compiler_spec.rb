@@ -328,6 +328,10 @@ RSpec.describe "PostgreSQL Arel compiler and binds" do
       expect(compiled.sql).not_to include(unicode)
       expect(compiled.sql).not_to include("DROP TABLE")
       expect(compiled.sql).not_to include(placeholder_text)
+      expect(compiled.inspect).to include("bind_count=4")
+      expect(compiled.inspect).not_to include(apostrophe)
+      expect(compiled.inspect).not_to include(injection)
+      expect(compiled.to_s).to eq(compiled.inspect)
     end
 
     it "serializes custom BindValue types without mutating AST or BindValue, preserves BindValues on demand, and is repeatable" do

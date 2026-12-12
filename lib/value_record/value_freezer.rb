@@ -7,21 +7,72 @@ module ValueRecord
   end
 
   module ValueFreezer
+    COMPOSITE = Object.new.freeze
+    private_constant :COMPOSITE
+
     def self.freeze_attributes(attributes)
-      unless attributes.is_a?(Hash) && attributes.each_key.all?(Symbol)
+      unless attributes.is_a?(Hash)
         raise ArgumentError, "expected a Hash with Symbol keys"
       end
 
-      freeze_copy(attributes)
+      result = {}
+      copier = nil
+      attributes.each do |key, value|
+        unless key.is_a?(Symbol)
+          raise ArgumentError, "expected a Hash with Symbol keys"
+        end
+
+        copied = fast_freeze_leaf(value)
+        if copied.equal?(COMPOSITE)
+          copier ||= Copier.new(attributes)
+          copied = copier.copy(value)
+        end
+        result[key] = copied
+      end
+      result.freeze
     end
 
     def self.freeze_copy(value)
+      copied = fast_freeze_leaf(value)
+      return copied unless copied.equal?(COMPOSITE)
+
       Copier.new.copy(value)
     end
 
+    def self.fast_freeze_leaf(value)
+      case value
+      when nil, true, false, Integer, Float, Symbol, Rational, Complex
+        value
+      when String
+        if value.instance_of?(String)
+          value.frozen? ? value : value.dup.freeze
+        else
+          COMPOSITE
+        end
+      when Time
+        if value.instance_of?(Time)
+          value.frozen? ? value : value.dup.freeze
+        else
+          COMPOSITE
+        end
+      else
+        if defined?(::Date) && value.instance_of?(::Date)
+          value.frozen? ? value : value.dup.freeze
+        elsif defined?(::BigDecimal) && value.instance_of?(::BigDecimal)
+          value.frozen? ? value : value.dup.freeze
+        elsif defined?(Record) && value.is_a?(Record)
+          value
+        else
+          COMPOSITE
+        end
+      end
+    end
+    private_class_method :fast_freeze_leaf
+
     class Copier
-      def initialize
+      def initialize(root = nil)
         @visiting = {}.compare_by_identity
+        @visiting[root] = true unless root.nil?
       end
 
       def copy(value)
@@ -33,7 +84,11 @@ module ValueRecord
         when Array
           visit(value) { value.map { |item| copy(item) }.freeze }
         when Hash
-          visit(value) { value.to_h { |key, item| [copy(key), copy(item)] }.freeze }
+          visit(value) do
+            copied = {}
+            value.each { |key, item| copied[copy(key)] = copy(item) }
+            copied.freeze
+          end
         when Range
           visit(value) { Range.new(copy(value.begin), copy(value.end), value.exclude_end?).freeze }
         when Struct

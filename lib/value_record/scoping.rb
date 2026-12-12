@@ -17,6 +17,10 @@ module ValueRecord
     end
 
     def all
+      if respond_to?(:cached_root_relation, true)
+        return cached_root_relation(relation_class)
+      end
+
       relation_class.new(self, table: arel_table, executor: query_executor, predicate_builder: predicate_builder)
     end
 
@@ -24,6 +28,8 @@ module ValueRecord
       return @scopes || {}.freeze unless superclass.respond_to?(:scopes)
 
       inherited = superclass.scopes
+      return @scopes || {}.freeze if inherited.empty?
+
       @scopes ? inherited.merge(@scopes).freeze : inherited
     end
 
@@ -32,22 +38,38 @@ module ValueRecord
       name = scope_name!(name)
       raise ArgumentError, "scope body must respond to #call" unless body.respond_to?(:call)
 
-      relation_class.define_method(name) do |*args, **kwargs, &block|
-        result = if body.is_a?(Proc)
-          instance_exec(*args, **kwargs, &body)
-        else
-          body.call(self, *args, **kwargs, &block)
-        end
-        next self if result.nil?
-        unless result.is_a?(Relation) && result.model == model && result.table == table
-          raise TypeError, "scope #{name.inspect} must return nil or a ValueRecord::Relation for the same model and table"
+      if body.is_a?(Proc) && body.arity == 0
+        relation_class.define_method(name) do
+          result = instance_exec(&body)
+          next self if result.nil?
+          unless result.is_a?(Relation) && result.model == model && result.table == table
+            raise TypeError, "scope #{name.inspect} must return nil or a ValueRecord::Relation for the same model and table"
+          end
+
+          result.instance_of?(self.class) ? result : with_state(result.state)
         end
 
-        result.instance_of?(self.class) ? result : with_state(result.state)
-      end
+        define_singleton_method(name) do
+          all.public_send(name)
+        end
+      else
+        relation_class.define_method(name) do |*args, **kwargs, &block|
+          result = if body.is_a?(Proc)
+            instance_exec(*args, **kwargs, &body)
+          else
+            body.call(self, *args, **kwargs, &block)
+          end
+          next self if result.nil?
+          unless result.is_a?(Relation) && result.model == model && result.table == table
+            raise TypeError, "scope #{name.inspect} must return nil or a ValueRecord::Relation for the same model and table"
+          end
 
-      define_singleton_method(name) do |*args, **kwargs, &block|
-        all.public_send(name, *args, **kwargs, &block)
+          result.instance_of?(self.class) ? result : with_state(result.state)
+        end
+
+        define_singleton_method(name) do |*args, **kwargs, &block|
+          all.public_send(name, *args, **kwargs, &block)
+        end
       end
 
       @scopes = (@scopes || {}).merge(name => body).freeze

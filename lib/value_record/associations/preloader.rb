@@ -107,7 +107,10 @@ module ValueRecord
         plan.each { |node| load_node(records, node, loaded) }
 
         records.map.with_index do |record, i|
-          model.send(:with_loaded_associations, record, loaded[i])
+          existing = record.loaded_associations
+          additions = loaded[i]
+          merged = existing.empty? ? additions.freeze : existing.merge(additions).freeze
+          model.send(:with_trusted_loaded_associations, record, merged)
         end.freeze
       end
 
@@ -130,12 +133,12 @@ module ValueRecord
           children = preload_plan(children, reflection.target_class, child_plan)
         end
 
-        grouped = Hash.new { |hash, key| hash[key] = [] }
-        children.each { |child| grouped[child.to_h.fetch(target_key)] << child }
+        grouped = {}
+        children.each { |child| (grouped[child.to_h.fetch(target_key)] ||= []) << child }
         grouped.each_value(&:freeze)
 
         keys.each_with_index do |key, i|
-          loaded[i][reflection.name] = key.nil? ? EMPTY_COLLECTION : (grouped[key] || EMPTY_COLLECTION)
+          loaded[i][reflection.name] = key.nil? ? EMPTY_COLLECTION : grouped.fetch(key, EMPTY_COLLECTION)
         end
       end
 

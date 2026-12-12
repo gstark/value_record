@@ -53,7 +53,12 @@ module ValueRecord
 
         executor = resolve_calculation_executor!
         compiled = with_state(@state.with(select_values: columns)).compiled_query
-        result = executor.adapter.execute(compiled.sql, compiled.binds, category: :select)
+        adapter = executor.adapter
+        result = if adapter.is_a?(Adapter)
+          adapter.execute(compiled.sql, compiled.binds, category: :select, preparable: true)
+        else
+          adapter.execute(compiled.sql, compiled.binds, category: :select)
+        end
         return EMPTY_RESULT if result.empty?
 
         decode_plucked_rows(executor, result, columns)

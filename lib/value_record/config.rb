@@ -7,14 +7,21 @@ module ValueRecord
     DEFAULT = Object.new.freeze
     private_constant :DEFAULT
 
-    attr_reader :pool_size, :checkout_timeout
+    attr_reader :pool_size, :checkout_timeout, :prepared_statements, :prepared_statement_limit
 
     def initialize(url: nil, host: nil, port: nil, dbname: nil, user: nil, password: nil,
-      pool_size: 5, checkout_timeout: 5.0, connect_timeout: DEFAULT, application_name: DEFAULT)
+      pool_size: 5, checkout_timeout: 5.0, connect_timeout: DEFAULT, application_name: DEFAULT,
+      prepared_statements: true, prepared_statement_limit: 1000)
       raise ConfigurationError, "Specify a URL or database name" unless url || dbname
 
       unless pool_size.is_a?(Integer) && pool_size.positive?
         raise ConfigurationError, "pool_size must be a positive integer"
+      end
+      unless prepared_statements.equal?(true) || prepared_statements.equal?(false)
+        raise ConfigurationError, "prepared_statements must be true or false"
+      end
+      unless prepared_statement_limit.is_a?(Integer) && prepared_statement_limit.positive?
+        raise ConfigurationError, "prepared_statement_limit must be a positive integer"
       end
 
       params = url ? parse_url(url) : {}
@@ -28,10 +35,16 @@ module ValueRecord
 
       @pool_size = pool_size
       @checkout_timeout = checkout_timeout
+      @prepared_statements = prepared_statements
+      @prepared_statement_limit = prepared_statement_limit
       @params = params.merge({host:, port:, dbname:, user:, password:}.compact)
         .merge(connect_timeout:, application_name:)
         .compact.transform_values { |value| value.is_a?(String) ? -value : value }.freeze
       freeze
+    end
+
+    def prepared_statements?
+      @prepared_statements
     end
 
     def to_pg_params

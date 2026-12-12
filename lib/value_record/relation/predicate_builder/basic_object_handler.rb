@@ -14,10 +14,10 @@ module ValueRecord
         end
 
         def call(attribute, value)
-          return attribute.eq(nil) if value.nil?
+          return attribute.eq(nil).freeze if value.nil?
 
           bind = @predicate_builder.build_bind_attribute(attribute.name, value)
-          attribute.eq(bind)
+          attribute.eq(bind).freeze
         end
       end
     end

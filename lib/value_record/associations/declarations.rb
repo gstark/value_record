@@ -23,10 +23,15 @@ module ValueRecord
         end
       end
 
+      EMPTY_ASSOCIATIONS = {}.freeze
+      private_constant :EMPTY_ASSOCIATIONS
+
       def associations
-        return @associations || {}.freeze unless superclass.respond_to?(:associations)
+        return @associations || EMPTY_ASSOCIATIONS unless superclass.respond_to?(:associations)
 
         inherited = superclass.associations
+        return @associations || EMPTY_ASSOCIATIONS if inherited.empty?
+
         @associations ? inherited.merge(@associations).freeze : inherited
       end
 

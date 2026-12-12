@@ -64,8 +64,29 @@ module ValueRecord
       .register(codec: ArrayCodec.new(element_codec: JSON_CODEC, type_name: :_json), oid: 199)
       .register(codec: ArrayCodec.new(element_codec: JSONB_CODEC, type_name: :_jsonb), oid: 3807)
 
+    BUILTIN_CODEC_CLASSES = {
+      ArrayCodec => true,
+      BooleanCodec => true,
+      DateCodec => true,
+      DecimalCodec => true,
+      FloatCodec => true,
+      IntegerCodec => true,
+      JsonCodec => true,
+      TextCodec => true,
+      TimestampTzCodec => true,
+      UuidCodec => true
+    }.freeze
+    private_constant :BUILTIN_CODEC_CLASSES
+
     def self.default_registry
       DEFAULT_REGISTRY
+    end
+
+    def self.trusted_builtin_codec?(codec)
+      return false unless BUILTIN_CODEC_CLASSES.key?(codec.class)
+      return BUILTIN_CODEC_CLASSES.key?(codec.element_codec.class) if codec.instance_of?(ArrayCodec)
+
+      true
     end
   end
 end

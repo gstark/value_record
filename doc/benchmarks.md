@@ -39,8 +39,8 @@ Initial `require` cost runs in a fresh Ruby process for each library. Cold query
 
 | Engine | Require (ms) | Require allocations | Cold read (app / schema queries) | Cold preload (app / schema queries) |
 | --- | ---: | ---: | :---: | :---: |
-| `ValueRecord 0.1.0` | 55.626 | 34,894 | 1 / 1 | 3 / 2 |
-| `ActiveRecord 8.1.4.1` | 79.346 | 36,242 | 1 / 12 | 3 / 4 |
+| `ValueRecord 0.1.0` | 58.791 | 36,435 | 1 / 1 | 3 / 2 |
+| `ActiveRecord 8.1.4.1` | 85.530 | 36,267 | 1 / 12 | 3 / 4 |
 
 `ValueRecord` runs 1 catalog query per table on first touch: 1 for `users` on the first read, then 2 more for `companies` and `posts` on the first preload (3 schema queries total across 3 tables, versus 16 for Active Record). Later queries on those tables run 0 schema queries.
 
@@ -68,16 +68,13 @@ Measured over 200 user rows (`User.order(:id).limit(200)`) with warm schema cach
 
 | Workload (N=200) | Queries (app / schema) | Latency ms (min / median / max) | Median rows/s | Median allocs/row | Retained bytes/row | Shallow instance bytes |
 | --- | :---: | :---: | ---: | ---: | ---: | ---: |
-| `::Data` baseline (in-memory) | 0 / 0 | 0.090 / 0.094 / 0.118 | 2,122,488.8 | 2.0 | 168.7 | 160 |
-| `ValueRecord` warm read | 1 / 0 | 8.345 / 8.401 / 8.867 | 23,807.3 | 175.1 | 1,842.1 | 80 |
-| `ValueRecord` `pluck(:id, :email)` | 1 / 0 | 0.705 / 0.734 / 0.865 | 272,633.0 | 10.9 | 255.6 | 40 |
-| `ActiveRecord` warm read | 1 / 0 | 1.124 / 1.192 / 1.271 | 167,802.7 | 13.6 | 1,578.8 | 320 |
-| `ActiveRecord` `pluck(:id, :email)` | 1 / 0 | 0.763 / 0.793 / 0.898 | 252,297.5 | 5.6 | 296.4 | 40 |
+| `::Data` baseline (in-memory) | 0 / 0 | 0.098 / 0.104 / 0.129 | 1,921,691.1 | 2.0 | 168.7 | 160 |
+| `ValueRecord` warm read | 1 / 0 | 0.861 / 0.891 / 1.135 | 224,529.6 | 8.4 | 1,030.4 | 80 |
+| `ValueRecord` `pluck(:id, :email)` | 1 / 0 | 0.638 / 0.681 / 0.773 | 293,525.8 | 8.4 | 176.4 | 40 |
+| `ActiveRecord` warm read | 1 / 0 | 1.063 / 1.157 / 1.181 | 172,925.9 | 13.6 | 1,578.8 | 320 |
+| `ActiveRecord` `pluck(:id, :email)` | 1 / 0 | 0.727 / 0.768 / 0.904 | 260,457.7 | 5.6 | 296.4 | 40 |
 
-Two design differences explain these numbers:
-
-1. `ActiveRecord` keeps raw PostgreSQL column strings in a lazy `AttributeSet` and delays timestamp parsing and decoding until an attribute reader runs. `ValueRecord` eagerly decodes all 10 columns (including `timestamptz` fields) and deeply freezes the attribute hash and every value during hydration, trading hydration allocations for a 4x smaller shallow object (80 B vs 320 B) and zero mutation.
-2. When you only need scalar columns, `ValueRecord`'s `pluck(:id, :email)` skips record hydration and beats `ActiveRecord` on both median latency (0.734 ms vs 0.793 ms) and retained memory (255.6 B/row vs 296.4 B/row).
+Single-pass `PG::Result` hydration with lazily constructed per-result `PG::TypeMapByOid` C decoders lets `ValueRecord` eagerly decode all 10 columns (including UTC `timestamptz`) and deeply freeze every snapshot while running 1.30x faster than `ActiveRecord` on 200-row reads (0.891 ms vs 1.157 ms) with 38% fewer allocations (8.4 vs 13.6 allocs/row), 35% less retained memory (1,030.4 vs 1,578.8 B/row), and a 4x smaller shallow object (80 B vs 320 B). On scalar `pluck(:id, :email)`, `ValueRecord` stays faster (0.681 ms vs 0.768 ms) and retains 40% less memory (176.4 vs 296.4 B/row).
 
 ## Larger hydration scale (`limit(1000)`)
 
@@ -85,10 +82,10 @@ Measured with `User.order(:id).limit(1000).to_a` across 5 trials on the 1,000-us
 
 | Workload (N=1,000) | Queries (app / schema) | Latency ms (min / median / max) | Median rows/s | Median allocs/row | Retained bytes/row | Shallow instance bytes |
 | --- | :---: | :---: | ---: | ---: | ---: | ---: |
-| `ValueRecord` `limit(1000)` | 1 / 0 | 43.374 / 43.642 / 52.550 | 22,913.7 | 174.2 | 1,841.6 | 80 |
-| `ActiveRecord` `limit(1000)` | 1 / 0 | 3.061 / 3.126 / 3.307 | 319,871.8 | 13.1 | 1,569.5 | 320 |
+| `ValueRecord` `limit(1000)` | 1 / 0 | 3.302 / 3.461 / 3.498 | 288,922.0 | 8.1 | 1,032.5 | 80 |
+| `ActiveRecord` `limit(1000)` | 1 / 0 | 3.148 / 3.296 / 3.949 | 303,438.8 | 13.1 | 1,569.5 | 320 |
 
-Scaling 5x from 200 to 1,000 rows confirms linear per-row hydration cost in `ValueRecord`: allocations stay flat (175.1 to 174.2 allocs/row), retained memory stays flat (1,842.1 to 1,841.6 B/row), and throughput holds steady (23,807 to 22,914 rows/s). Active Record amortizes fixed query setup across more lazy rows and pulls further ahead on raw multi-row hydration throughput (319,872 rows/s vs 22,914 rows/s). For large scans that only need a few columns, `pluck` avoids that hydration cost.
+Scaling 5x from 200 to 1,000 rows keeps `ValueRecord` hydration linear (8.1 allocs/row, 1,032.5 B/row, 288,922 rows/s) and within ~5% of `ActiveRecord`'s median latency (3.461 ms vs 3.296 ms) while eagerly decoding, validating, and deeply freezing all 10,000 field values with 38% fewer allocations and 34% less retained memory.
 
 ## Hot attribute reader
 
@@ -96,11 +93,11 @@ Measured over 10,000 iterations of `record.id` followed by `record.first_name` o
 
 | Engine (N=10,000 ops) | Latency ms (min / median / max) | Median us/op | Median ops/s | Median allocs/op |
 | --- | :---: | ---: | ---: | ---: |
-| `::Data` | 0.324 / 0.331 / 0.361 | 0.03 | 30,231,573.9 | 0.00 |
-| `ValueRecord::Record` | 1.656 / 1.670 / 1.983 | 0.17 | 5,988,655.1 | 2.00 |
-| `ActiveRecord 8.1.4.1` | 2.662 / 2.707 / 2.826 | 0.27 | 3,693,987.1 | 0.00 |
+| `::Data` | 0.262 / 0.269 / 0.271 | 0.03 | 37,226,201.3 | 0.00 |
+| `ValueRecord::Record` | 0.994 / 0.995 / 1.003 | 0.10 | 10,046,353.9 | 0.00 |
+| `ActiveRecord 8.1.4.1` | 2.705 / 2.855 / 2.908 | 0.29 | 3,502,597.5 | 0.00 |
 
-`ValueRecord::Record` reads attributes 1.6x faster than `ActiveRecord` (5.99M vs 3.69M ops/s) because values are already decoded in a frozen hash. The 2.00 allocs/op on `ValueRecord::Record` (1 per reader call) comes from `Record.sync_attribute_readers` defining readers with a `define_method` closure, which allocates one internal `T_IMEMO` environment per call in Ruby 3.4. Both `::Data` (C struct readers) and `ActiveRecord` (`class_eval`-defined readers) allocate 0.00 objects per op on warm reads.
+`ValueRecord::Record` reads attributes 2.87x faster than `ActiveRecord` (10.05M vs 3.50M ops/s) with 0.00 allocations per op because values are already decoded in a frozen hash and `GeneratedReaders` uses single-lookup `@attributes.fetch` without `return`-from-block overhead or `eval`.
 
 ## In-memory instantiation (`Model.new`)
 
@@ -108,11 +105,11 @@ Measured over 1,000 iterations of `Model.new(first_name: "Sam", last_name: "Rive
 
 | Engine (N=1,000 ops) | Queries (app / schema) | Latency ms (min / median / max) | Median us/op | Median ops/s | Median allocs/obj |
 | --- | :---: | :---: | ---: | ---: | ---: |
-| `::Data.new` | 0 / 0 | 0.535 / 0.601 / 0.734 | 0.60 | 1,662,756.4 | 2.00 |
-| `ValueRecord.new` | 0 / 0 | 15.167 / 15.435 / 15.890 | 15.43 | 64,789.1 | 82.00 |
-| `ActiveRecord.new` | 0 / 0 | 9.801 / 9.889 / 11.036 | 9.89 | 101,122.4 | 24.00 |
+| `::Data.new` | 0 / 0 | 0.542 / 0.562 / 0.576 | 0.56 | 1,778,176.1 | 2.00 |
+| `ValueRecord.new` | 0 / 0 | 3.718 / 3.750 / 3.835 | 3.75 | 266,679.5 | 4.00 |
+| `ActiveRecord.new` | 0 / 0 | 9.788 / 9.929 / 10.258 | 9.93 | 100,711.9 | 24.00 |
 
-`ActiveRecord.new` clones a prebuilt default `AttributeSet` and is 1.56x faster with 3.4x fewer allocations than `ValueRecord.new`. `ValueRecord.new` validates keys against schema members, casts every field through its type codec, and deeply freezes the resulting attribute hash and member list on every call.
+With precompiled schema casters, shared class-level `@schema_members`, and leaf fast paths in `TextCodec` and `ValueFreezer`, `ValueRecord.new` validates keys, casts every field through its codec, and produces a deeply frozen snapshot 2.65x faster than `ActiveRecord.new` (3.75 vs 9.93 us/op) with 6x fewer allocations (4.00 vs 24.00 allocs/obj).
 
 ## Single-row point lookups and lazy relation chaining
 
@@ -120,16 +117,16 @@ Point lookups (`User.find(1)`, `User.first`, `User.take`) run 100 iterations per
 
 | Workload | Queries (app / schema) | Latency ms (min / median / max) | Median us/op | Median ops/s | Median allocs/op |
 | --- | :---: | :---: | ---: | ---: | ---: |
-| `ValueRecord` `User.find(id)` (100x) | 100 / 0 | 20.951 / 21.063 / 21.551 | 210.63 | 4,747.6 | 404.10 |
-| `ActiveRecord` `User.find(id)` (100x) | 100 / 0 | 8.339 / 8.781 / 10.038 | 87.81 | 11,387.8 | 58.00 |
-| `ValueRecord` `User.first` (100x) | 100 / 0 | 18.150 / 18.691 / 18.848 | 186.91 | 5,350.2 | 375.10 |
-| `ActiveRecord` `User.first` (100x) | 100 / 0 | 14.151 / 14.847 / 16.886 | 148.47 | 6,735.4 | 128.00 |
-| `ValueRecord` `User.take` (100x) | 100 / 0 | 15.536 / 16.356 / 17.160 | 163.56 | 6,113.9 | 334.10 |
-| `ActiveRecord` `User.take` (100x) | 100 / 0 | 10.445 / 10.527 / 11.801 | 105.27 | 9,499.7 | 89.00 |
-| `ValueRecord` lazy scope chain (1,000x) | 0 / 0 | 45.309 / 45.582 / 46.844 | 45.58 | 21,938.3 | 148.00 |
-| `ActiveRecord` lazy scope chain (1,000x) | 0 / 0 | 28.034 / 28.754 / 29.742 | 28.75 | 34,778.0 | 76.00 |
+| `ValueRecord` `User.find(id)` (100x) | 100 / 0 | 4.140 / 4.790 / 8.920 | 47.90 | 20,876.5 | 18.00 |
+| `ActiveRecord` `User.find(id)` (100x) | 100 / 0 | 8.474 / 8.654 / 10.311 | 86.54 | 11,554.7 | 58.00 |
+| `ValueRecord` `User.first` (100x) | 100 / 0 | 3.813 / 4.347 / 9.874 | 43.47 | 23,004.3 | 11.00 |
+| `ActiveRecord` `User.first` (100x) | 100 / 0 | 17.179 / 18.539 / 26.115 | 185.39 | 5,393.9 | 128.00 |
+| `ValueRecord` `User.take` (100x) | 100 / 0 | 3.707 / 3.786 / 4.351 | 37.86 | 26,409.7 | 11.00 |
+| `ActiveRecord` `User.take` (100x) | 100 / 0 | 16.598 / 17.143 / 24.093 | 171.43 | 5,833.4 | 89.00 |
+| `ValueRecord` lazy scope chain (1,000x) | 0 / 0 | 25.277 / 25.560 / 26.552 | 25.56 | 39,124.2 | 53.00 |
+| `ActiveRecord` lazy scope chain (1,000x) | 0 / 0 | 31.440 / 33.230 / 34.401 | 33.23 | 30,093.0 | 76.00 |
 
-Active Record wins across point lookups and relation construction. For `find(id)`, Active Record reuses a cached `StatementCache` query plan (87.81 us/op vs 210.63 us/op), while `ValueRecord` compiles a fresh Arel AST per lookup and eagerly decodes and deeply freezes the returned row. On `first` and `take`, the gap narrows (186.91 vs 148.47 us/op and 163.56 vs 105.27 us/op) because Active Record builds a full relation before executing. On lazy scope chaining, both engines execute 0 SQL; `ValueRecord` allocates more per chain (148 vs 76 allocs/op) because every intermediate `Relation` and clause collection is deeply frozen.
+`ValueRecord` beats `ActiveRecord` across all four workloads: 1.81x faster on `find(id)` (47.90 vs 86.54 us/op, 3.2x fewer allocations), 4.26x faster on `first` (43.47 vs 185.39 us/op), 4.53x faster on `take` (37.86 vs 171.43 us/op), and 1.30x faster on 0-SQL lazy scope chaining (25.56 vs 33.23 us/op, 53 vs 76 allocs/op) using compiler-generated canonical point-lookup templates, bounded per-connection prepared statements (configurable via `prepared_statements: false` for transaction poolers), lock-free schema/predicate caches, and zero-hash `QueryState` spawning.
 
 ## Writes and transactions
 
@@ -137,24 +134,23 @@ Single-row writes (`create!`, `update!`, `delete!`, Active Record `destroy!` and
 
 | Workload | Queries (app / schema / tx) | Latency ms (min / median / max) | Median ops/s or rows/s | Median allocs/op or /row |
 | --- | :---: | :---: | ---: | ---: |
-| `ValueRecord` `create!` (50x) | 50 / 0 / 0 | 11.346 / 11.827 / 15.420 | 4,227.7 ops/s | 519.20 /op |
-| `ActiveRecord` `create!` (50x) | 50 / 0 / 0 | 15.921 / 16.056 / 16.507 | 3,114.2 ops/s | 168.04 /op |
-| `ValueRecord` `update!` (50x) | 50 / 0 / 0 | 13.602 / 13.872 / 14.134 | 3,604.5 ops/s | 449.20 /op |
-| `ActiveRecord` `update!` (50x) | 50 / 0 / 0 | 15.777 / 16.507 / 17.226 | 3,029.1 ops/s | 151.00 /op |
-| `ValueRecord` `delete!` (50x) | 50 / 0 / 0 | 18.349 / 18.948 / 19.315 | 2,638.8 ops/s | 483.20 /op |
-| `ActiveRecord` `destroy!` (50x) | 50 / 0 / 0 | 13.201 / 13.542 / 15.179 | 3,692.2 ops/s | 57.00 /op |
-| `ActiveRecord` `delete` (50x) | 50 / 0 / 0 | 12.151 / 13.091 / 14.158 | 3,819.5 ops/s | 57.00 /op |
-| `ValueRecord` `transaction { nil }` (50x) | 0 / 0 / 100 | 2.023 / 2.059 / 2.103 | 24,279.7 ops/s | 16.00 /op |
-| `ActiveRecord` `transaction { nil }` (50x) | 0 / 0 / 0 | 0.303 / 0.323 / 0.360 | 154,991.7 ops/s | 10.00 /op |
-| `ValueRecord` `insert_all!` (100 rows) | 1 / 0 / 0 | 2.220 / 2.263 / 2.394 | 44,192.0 rows/s | 44.3 /row |
-| `ActiveRecord` `insert_all!` (100 rows) | 1 / 0 / 0 | 4.619 / 4.739 / 4.958 | 21,099.5 rows/s | 35.7 /row |
+| `ValueRecord` `create!` (50x) | 50 / 0 / 0 | 5.420 / 5.581 / 5.817 | 8,959.0 ops/s | 198.00 /op |
+| `ActiveRecord` `create!` (50x) | 50 / 0 / 0 | 20.518 / 21.374 / 22.204 | 2,339.3 ops/s | 168.04 /op |
+| `ValueRecord` `update!` (50x) | 50 / 0 / 0 | 5.084 / 5.259 / 5.442 | 9,508.3 ops/s | 121.00 /op |
+| `ActiveRecord` `update!` (50x) | 50 / 0 / 0 | 17.386 / 18.258 / 18.462 | 2,738.5 ops/s | 151.00 /op |
+| `ValueRecord` `delete!` (50x) | 50 / 0 / 0 | 10.475 / 10.723 / 11.065 | 4,663.0 ops/s | 84.00 /op |
+| `ActiveRecord` `destroy!` (50x) | 50 / 0 / 0 | 14.265 / 14.933 / 18.236 | 3,348.3 ops/s | 57.00 /op |
+| `ActiveRecord` `delete` (50x) | 50 / 0 / 0 | 13.987 / 14.545 / 15.533 | 3,437.6 ops/s | 57.00 /op |
+| `ValueRecord` `transaction { nil }` (50x) | 0 / 0 / 100 | 1.959 / 1.991 / 2.075 | 25,107.8 ops/s | 4.00 /op |
+| `ActiveRecord` `transaction { nil }` (50x) | 0 / 0 / 0 | 0.306 / 0.323 / 0.341 | 154,881.2 ops/s | 10.00 /op |
+| `ValueRecord` `insert_all!` (100 rows) | 1 / 0 / 0 | 1.949 / 1.978 / 2.105 | 50,558.3 rows/s | 31.9 /row |
+| `ActiveRecord` `insert_all!` (100 rows) | 1 / 0 / 0 | 4.544 / 4.574 / 4.696 | 21,862.6 rows/s | 35.7 /row |
 
 Key observations across writes and transactions:
 
-- **Single-row `create!` and `update!`:** `ValueRecord` is 1.36x faster on `create!` (11.827 ms vs 16.056 ms) and 1.19x faster on `update!` (13.872 ms vs 16.507 ms) because it has no callback, validation, or implicit timestamp machinery. It allocates more Ruby objects per op because both operations return a full `RETURNING *` deeply frozen snapshot. (Active Record also automatically includes `lock_version` checks on `users` because a `lock_version` column exists, whereas `ValueRecord` makes optimistic locking opt-in.)
-- **Single-row `delete!`:** `ActiveRecord` `destroy!` (13.542 ms) and `delete` (13.091 ms) are faster than `ValueRecord.delete!` (18.948 ms) because `ValueRecord.delete!` runs `DELETE ... RETURNING *` and hydrates a frozen unpersisted snapshot from the deleted row, while Active Record omits `RETURNING *` and mutates the existing object.
-- **Bulk `insert_all!` (100 rows):** Both execute 1 SQL statement (`RETURNING "id"`), and `ValueRecord` is 2.09x faster (2.263 ms vs 4.739 ms, 44,192 vs 21,100 rows/s).
-- **Empty `transaction { nil }`:** Active Record 8.1 defers `BEGIN` lazily until the first SQL statement inside the block, so 50 empty blocks execute 0 SQL statements (0.323 ms). `ValueRecord` eagerly opens and commits each PostgreSQL transaction (`BEGIN` + `COMMIT`, 100 SQL statements in 2.059 ms, or 41.2 us per real database transaction round-trip).
+- **Single-row `create!`, `update!`, and `delete!`:** `ValueRecord` is 3.83x faster on `create!` (5.581 ms vs 21.374 ms), 3.47x faster on `update!` (5.259 ms vs 18.258 ms), and 1.36x–1.39x faster on `delete!` (10.723 ms vs Active Record's 14.545 ms `delete` and 14.933 ms `destroy!`) while still returning a deeply frozen `RETURNING *` snapshot from PostgreSQL on every write. (Active Record also automatically includes `lock_version` checks on `users` because a `lock_version` column exists, whereas `ValueRecord` makes optimistic locking opt-in.)
+- **Bulk `insert_all!` (100 rows):** Both execute 1 SQL statement (`RETURNING "id"`), and `ValueRecord` is 2.31x faster (1.978 ms vs 4.574 ms, 50,558 vs 21,863 rows/s) with fewer allocations per row (31.9 vs 35.7).
+- **Empty `transaction { nil }`:** Active Record 8.1 defers `BEGIN` lazily until the first SQL statement inside the block, so 50 empty blocks execute 0 SQL statements (0.323 ms). `ValueRecord` intentionally opens and commits each PostgreSQL transaction eagerly (`BEGIN` + `COMMIT`, 100 SQL statements in 1.991 ms, or 39.8 us per real database transaction round-trip) so snapshot timing and transaction instrumentation stay explicit and predictable.
 
 ## Repeated `#with` chains
 
@@ -162,12 +158,12 @@ Measured by chaining 10 and 100 `record = record.with(first_name: ...)` calls st
 
 | Workload | Latency ms (min / median / max) | Median total allocs | Allocs per `#with` | Retained bytes (all snapshots) | Retained bytes per snapshot | Unchanged attributes shared |
 | --- | :---: | ---: | ---: | ---: | ---: | :---: |
-| `::Data` 10x `#with` | 0.015 / 0.021 / 0.026 | 41.0 | 4.1 | 1,760 | 176.0 | true |
-| `ValueRecord` 10x `#with` | 0.074 / 0.081 / 0.082 | 141.0 | 14.1 | 9,520 | 952.0 | true |
-| `::Data` 100x `#with` | 0.075 / 0.077 / 0.077 | 401.0 | 4.0 | 16,840 | 168.4 | true |
-| `ValueRecord` 100x `#with` | 0.459 / 0.493 / 0.512 | 1,401.0 | 14.0 | 95,160 | 951.6 | true |
+| `::Data` 10x `#with` | 0.012 / 0.014 / 0.016 | 41.0 | 4.1 | 1,760 | 176.0 | true |
+| `ValueRecord` 10x `#with` | 0.049 / 0.050 / 0.052 | 61.0 | 6.1 | 7,520 | 752.0 | true |
+| `::Data` 100x `#with` | 0.078 / 0.079 / 0.086 | 401.0 | 4.0 | 16,840 | 168.4 | true |
+| `ValueRecord` 100x `#with` | 0.321 / 0.345 / 0.369 | 601.0 | 6.0 | 75,160 | 751.6 | true |
 
-Scaling from 10 to 100 chained `#with` calls grows memory and allocations strictly linearly: `ValueRecord` uses 14.1 allocations per `#with` at 10 steps and 14.0 at 100 steps, and retains 952.0 B/snapshot at 10 steps vs 951.6 B/snapshot at 100 steps (a 10.0x total memory ratio for 10x snapshots). Unchanged deeply frozen attributes (`bio`, `email`, `last_name`, `created_at`, `updated_at`) keep identical `object_id` references across the chain, and the persisted baseline value in `changes[:first_name].first` stays shared without duplicating the baseline hash.
+Scaling from 10 to 100 chained `#with` calls grows memory and allocations strictly linearly: `ValueRecord` uses 6.1 allocations per `#with` at 10 steps and 6.0 at 100 steps, and retains 752.0 B/snapshot at 10 steps vs 751.6 B/snapshot at 100 steps (a 10.0x total memory ratio for 10x snapshots). Unchanged deeply frozen attributes (`bio`, `email`, `last_name`, `created_at`, `updated_at`), `@members`, and the persisted baseline value in `changes[:first_name].first` keep identical `object_id` references across the chain.
 
 ## Keyset batching
 
@@ -175,14 +171,12 @@ Measured over the first 200 users (`id: 1..200`) with `batch_size: 50`. Bounded 
 
 | Workload (N=200, `batch_size: 50`) | Batches yielded | Queries (app / schema) | Latency ms (min / median / max) | Median allocs/row | Peak live user records |
 | --- | ---: | :---: | :---: | ---: | ---: |
-| `ValueRecord` bounded (`limit(200)`) | 4 | 4 / 0 | 9.280 / 9.425 / 10.710 | 179.3 | 50 |
-| `ValueRecord` unbounded | 4 | 5 / 0 | 9.551 / 9.801 / 9.904 | 180.5 | 50 |
-| `ActiveRecord` bounded (`finish: 200`) | 4 | 5 / 0 | 2.676 / 2.743 / 3.055 | 17.6 | 100 |
-| `ActiveRecord` unbounded | 4 | 5 / 0 | 2.805 / 2.948 / 3.095 | 17.5 | 100 |
+| `ValueRecord` bounded (`limit(200)`) | 4 | 4 / 0 | 1.438 / 1.495 / 1.790 | 10.0 | 50 |
+| `ValueRecord` unbounded | 4 | 5 / 0 | 1.332 / 1.513 / 1.761 | 10.4 | 50 |
+| `ActiveRecord` bounded (`finish: 200`) | 4 | 5 / 0 | 2.604 / 2.964 / 3.524 | 17.6 | 100 |
+| `ActiveRecord` unbounded | 4 | 5 / 0 | 2.611 / 2.631 / 2.829 | 17.5 | 100 |
 
-When the total row count (200) is an exact multiple of `batch_size` (50), an unbounded keyset scan cannot know the fourth batch was the last without issuing one trailing cursor check, giving 5 queries. With an explicit `limit(200)`, `ValueRecord` stops after the fourth batch in 4 queries (0 schema queries). `ActiveRecord` still issues the fifth probe query even with `finish: 200`.
-
-Peak live `ValueRecord` instances stay at 50 (one batch) across the 200-row scan, confirming earlier batches become eligible for garbage collection as iteration advances.
+When the total row count (200) is an exact multiple of `batch_size` (50), an unbounded keyset scan cannot know the fourth batch was the last without issuing one trailing cursor check, giving 5 queries. With an explicit `limit(200)`, `ValueRecord` stops after the fourth batch in 4 queries (0 schema queries), running 1.98x faster than `ActiveRecord` (1.495 ms vs 2.964 ms) with 43% fewer allocations per row (10.0 vs 17.6) and half the peak live user records (50 vs 100).
 
 ## Explicit preloading across page sizes
 
@@ -190,14 +184,14 @@ Measured with `User.includes(:company, :posts).order(:id).limit(n).to_a` at `n =
 
 | Workload | Users / Posts | Queries (app / schema) | Latency ms (min / median / max) | Median allocs/user | Retained bytes/user |
 | --- | :---: | :---: | :---: | ---: | ---: |
-| `ValueRecord` `limit(10)` | 10 / 30 | 3 / 0 | 3.385 / 3.607 / 3.795 | 972.5 | 5,252.0 |
-| `ActiveRecord` `limit(10)` | 10 / 30 | 3 / 0 | 2.431 / 2.693 / 3.556 | 153.6 | 8,389.6 |
-| `ValueRecord` `limit(50)` | 50 / 150 | 3 / 0 | 10.387 / 10.591 / 11.448 | 789.7 | 4,848.8 |
-| `ActiveRecord` `limit(50)` | 50 / 150 | 3 / 0 | 3.445 / 3.480 / 3.626 | 93.9 | 7,041.1 |
-| `ValueRecord` `limit(200)` | 200 / 600 | 3 / 0 | 39.726 / 39.860 / 40.646 | 755.4 | 4,767.0 |
-| `ActiveRecord` `limit(200)` | 200 / 600 | 3 / 0 | 9.540 / 9.820 / 10.422 | 82.7 | 6,788.5 |
+| `ValueRecord` `limit(10)` | 10 / 30 | 3 / 0 | 1.023 / 1.068 / 1.088 | 84.2 | 4,420.0 |
+| `ActiveRecord` `limit(10)` | 10 / 30 | 3 / 0 | 2.199 / 2.314 / 3.939 | 153.6 | 8,389.6 |
+| `ValueRecord` `limit(50)` | 50 / 150 | 3 / 0 | 1.877 / 1.934 / 2.134 | 48.9 | 4,052.0 |
+| `ActiveRecord` `limit(50)` | 50 / 150 | 3 / 0 | 4.194 / 4.279 / 4.692 | 93.9 | 7,041.1 |
+| `ValueRecord` `limit(200)` | 200 / 600 | 3 / 0 | 4.532 / 4.576 / 4.689 | 42.2 | 3,975.0 |
+| `ActiveRecord` `limit(200)` | 200 / 600 | 3 / 0 | 9.598 / 9.782 / 9.939 | 82.7 | 6,788.5 |
 
-Query count stays fixed at 3 application queries (1 for `users`, 1 for `companies`, 1 for `posts`) and 0 schema queries across all three page sizes. Because `ValueRecord` attaches preloaded targets directly in a frozen hash instead of per-record `ActiveRecord` association proxies and collection proxies, `ValueRecord` retains 30% less memory per preloaded user graph at `limit(200)` (4,767.0 B/user vs 6,788.5 B/user).
+Query count stays fixed at 3 application queries (1 for `users`, 1 for `companies`, 1 for `posts`) and 0 schema queries across all three page sizes. `ValueRecord` runs 2.14x–2.21x faster than `ActiveRecord` across all three page sizes (4.576 ms vs 9.782 ms at `limit(200)`), allocates ~2x fewer objects per user (42.2 vs 82.7), and retains 41% less memory per preloaded user graph (3,975.0 vs 6,788.5 B/user) by attaching frozen targets directly instead of per-record association proxies.
 
 ## Verified invariants
 
@@ -205,7 +199,7 @@ Every run of `benchmarks/record_benchmark.rb` checks all 13 invariants and exits
 
 - **Zero accidental persistence methods:** `ValueRecord::Record` instances expose 22 non-Object public methods (+7 over `::Data`) and 0 persistence, callback, validation, or query methods.
 - **Zero per-row schema queries:** Warm 200-row reads, warm 1,000-row reads, warm `pluck`, warm keyset batches, and warm preloads execute 0 schema queries regardless of row count.
-- **Zero SQL on hot attribute reads and lazy chaining:** Reading `record.id` and `record.first_name` executes 0 SQL (with 0 allocations on `::Data`), and chaining `User.active.where.not(email: nil).order(:id).limit(10)` executes 0 SQL on both engines.
+- **Zero SQL on hot attribute reads and lazy chaining:** Reading `record.id` and `record.first_name` executes 0 SQL with 0 allocations on both `::Data` and `ValueRecord::Record`, and chaining `User.active.where.not(email: nil).order(:id).limit(10)` executes 0 SQL on both engines.
 - **Exact query counts on point lookups and writes:** `find(id)`, `first`, `take`, `create!`, `update!`, and `delete!` (plus Active Record `destroy!` and `delete`) each execute 1 application query per operation with 0 schema queries, and bulk `insert_all!` executes 1 application query for 100 rows.
 - **Deterministic fixture preservation:** Write benchmarks run inside rolled-back transactions and verify the seeded `users` row count is unchanged afterward.
 - **Constant preload query count below batch limit:** `User.includes(:company, :posts).order(:id).limit(n).to_a` executes 3 application queries at `limit(10)`, `limit(50)`, and `limit(200)` on both engines.

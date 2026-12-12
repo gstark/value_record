@@ -355,6 +355,29 @@ RSpec.describe ValueRecord::Record do
         :with, :changes, :changed?
       )
     end
+
+    it "allocates zero objects on warm generated attribute reader calls" do
+      user_class = Class.new(described_class) do
+        fields :id, :first_name
+      end
+
+      user = user_class.new(id: 42, first_name: "Ada")
+      user.id
+      user.first_name
+
+      base_start = GC.stat(:total_allocated_objects)
+      base_end = GC.stat(:total_allocated_objects)
+      stat_overhead = base_end - base_start
+
+      before_count = GC.stat(:total_allocated_objects)
+      100.times do
+        user.id
+        user.first_name
+      end
+      after_count = GC.stat(:total_allocated_objects)
+
+      expect(after_count - before_count - stat_overhead).to eq(0)
+    end
   end
 
   describe "dependency isolation", :isolation do

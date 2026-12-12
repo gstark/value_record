@@ -81,19 +81,36 @@ module ValueRecord
         duration_ms = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000
         # A successful ROLLBACK can run while the original exception is still active.
         error = $! unless result
+        emit_query_event(sql, bind_count, category, duration_ms, result&.affected_rows, error)
+      end
+
+      def instrument_raw(sql, bind_count, category)
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        completed = false
+        affected_rows = nil
+        value = yield(->(count) { affected_rows = count })
+        completed = true
+        value
+      ensure
+        duration_ms = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000
+        error = $! unless completed
+        emit_query_event(sql, bind_count, category, duration_ms, affected_rows, error)
+      end
+
+      private
+
+      def emit_query_event(sql, bind_count, category, duration_ms, affected_rows, error)
         statement_error = error if error.is_a?(StatementError)
         # Strip caller metadata, including instance variables on frozen strings.
         sql = sql.is_a?(String) ? String.new(sql).freeze : ""
         category = category_for(sql, category)
         emit(QueryEvent.new(
-          category:, sql:, bind_count:, duration_ms:, affected_rows: result&.affected_rows,
+          category:, sql:, bind_count:, duration_ms:, affected_rows:,
           schema: category == :schema, error_class: error&.class&.name,
           sqlstate: statement_error&.sqlstate&.dup&.freeze,
           constraint_name: statement_error&.constraint_name&.dup&.freeze
         ))
       end
-
-      private
 
       def category_for(sql, category)
         return category if %i[select insert update delete transaction schema].include?(category)

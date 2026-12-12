@@ -12,8 +12,15 @@ module ValueRecord
     # Immutable compiled PostgreSQL statement with ordered positional bind values.
     CompiledQuery = Data.define(:sql, :binds) do
       def initialize(sql:, binds:)
-        super(sql: sql.dup.freeze, binds: binds.dup.freeze)
+        frozen_sql = sql.frozen? ? sql : sql.dup.freeze
+        frozen_binds = binds.frozen? ? binds : binds.dup.freeze
+        super(sql: frozen_sql, binds: frozen_binds)
       end
+
+      def inspect
+        "#<#{self.class} sql=#{sql.inspect} bind_count=#{binds.length}>"
+      end
+      alias_method :to_s, :inspect
     end
 
     # Compiles ValueRecord::Arel ASTs and TreeManagers into PostgreSQL SQL and ordered binds.
@@ -31,19 +38,23 @@ module ValueRecord
       end
 
       def compile(ast_or_manager)
-        raw = compile_with_bind_values(ast_or_manager)
-        unwrapped_binds = raw.binds.map { |bind| unwrap_bind(bind) }
-        CompiledQuery.new(sql: raw.sql, binds: unwrapped_binds)
+        sql, raw_binds = accept_ast(ast_or_manager)
+        unwrapped_binds = raw_binds.map { |bind| unwrap_bind(bind) }.freeze
+        CompiledQuery.new(sql: sql.freeze, binds: unwrapped_binds)
       end
 
       def compile_with_bind_values(ast_or_manager)
-        node = ast_or_manager.is_a?(TreeManager) ? ast_or_manager.ast : ast_or_manager
-        collector = Collectors::Composite.new(Collectors::SQLString.new, Collectors::Bind.new)
-        sql, binds = @visitor.accept(node, collector).value
-        CompiledQuery.new(sql: sql, binds: binds)
+        sql, raw_binds = accept_ast(ast_or_manager)
+        CompiledQuery.new(sql: sql.freeze, binds: raw_binds.freeze)
       end
 
       private
+
+      def accept_ast(ast_or_manager)
+        node = ast_or_manager.is_a?(TreeManager) ? ast_or_manager.ast : ast_or_manager
+        collector = Collectors::Composite.new(Collectors::SQLString.new, Collectors::Bind.new)
+        @visitor.accept(node, collector).value
+      end
 
       def unwrap_bind(bind)
         if bind.respond_to?(:value_for_database)

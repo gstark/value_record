@@ -12,10 +12,90 @@ require "value_record/types"
 module ValueRecord
   class Relation
     class Executor
+      EMPTY_BINDS = [].freeze
       EMPTY_RESULT = [].freeze
       EMPTY_SQL = ""
       NULL_PREDICATE = Arel::Nodes::In.new(Arel::Nodes::SqlLiteral.new("1").freeze, [].freeze).freeze
-      private_constant :EMPTY_RESULT, :EMPTY_SQL, :NULL_PREDICATE
+      class PointTemplateCache
+        def initialize
+          @model = nil
+          @table_name = nil
+          @metadata = nil
+          @registry = nil
+          @pk = nil
+          @pk_codec = nil
+          @mapper = nil
+          @find_sql = nil
+          @first_sql = nil
+          @take_sql = nil
+          @mutex = Mutex.new
+        end
+
+        def resolve_find(model, table, metadata, registry, compiler)
+          ensure_context(model, table, metadata, registry)
+          return nil unless @pk && @pk_codec
+
+          sql = @find_sql
+          unless sql
+            bind = Arel::Nodes::BindParam.new(Arel::BindValue.wrap(1, name: @pk))
+            sql = compiler.compile(table.from.project(table[Arel.star]).where(table[@pk].eq(bind)).take(1)).sql
+            @find_sql = sql
+          end
+          [@pk, @pk_codec, sql, @mapper]
+        end
+
+        def resolve_first(model, table, metadata, registry, compiler)
+          ensure_context(model, table, metadata, registry)
+          return nil unless @pk
+
+          sql = @first_sql
+          unless sql
+            sql = compiler.compile(table.from.project(table[Arel.star]).order(table[@pk].asc).take(1)).sql
+            @first_sql = sql
+          end
+          [sql, @mapper]
+        end
+
+        def resolve_take(model, table, metadata, registry, compiler)
+          ensure_context(model, table, metadata, registry)
+          sql = @take_sql
+          unless sql
+            sql = compiler.compile(table.from.project(table[Arel.star]).take(1)).sql
+            @take_sql = sql
+          end
+          [sql, @mapper]
+        end
+
+        private
+
+        def ensure_context(model, table, metadata, registry)
+          if @model.equal?(model) && @table_name == table.name &&
+              @metadata.equal?(metadata) && @registry.equal?(registry)
+            return
+          end
+
+          @mutex.synchronize do
+            if @model.equal?(model) && @table_name == table.name &&
+                @metadata.equal?(metadata) && @registry.equal?(registry)
+              return
+            end
+
+            pk = metadata.primary_key
+            pk_col = pk ? metadata.column(pk) : nil
+            @model = model
+            @table_name = table.name
+            @metadata = metadata
+            @registry = registry
+            @pk = pk
+            @pk_codec = pk_col ? registry.for_column(pk_col) : nil
+            @mapper = RowMapper.cached(model:, table_metadata: metadata, registry:, mode: :record)
+            @find_sql = nil
+            @first_sql = nil
+            @take_sql = nil
+          end
+        end
+      end
+      private_constant :EMPTY_BINDS, :EMPTY_RESULT, :EMPTY_SQL, :NULL_PREDICATE, :PointTemplateCache
 
       attr_reader :model, :adapter, :schema_cache, :type_registry, :primary_key
 
@@ -75,6 +155,7 @@ module ValueRecord
         @type_registry = type_registry
         @primary_key = primary_key
         @compiler = Arel::Compiler.new(quoter: quoter)
+        @point_templates = PointTemplateCache.new
         freeze
       end
 
@@ -108,14 +189,14 @@ module ValueRecord
         metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
         validate_eager_load_columns!(relation, metadata) unless eager_loads.empty?
 
-        result = @adapter.execute(compiled.sql, compiled.binds, category: :select)
         mode = relation.select_values.empty? ? :record : :auto
-        records = RowMapper.new(
+        mapper = RowMapper.cached(
           model: relation.model || @model,
           table_metadata: metadata,
           registry: @type_registry,
           mode: mode
-        ).map(result)
+        )
+        records = execute_mapped(compiled.sql, compiled.binds, mapper, preparable: true)
 
         return records if eager_loads.empty? || records.empty?
 
@@ -126,7 +207,46 @@ module ValueRecord
         Associations::Preloader.preload(records, eager_loads)
       end
 
+      def execute_find_by_pk(relation, id)
+        metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
+        resolved = @point_templates.resolve_find(relation.model || @model, relation.table, metadata, @type_registry, @compiler)
+        return :missing_pk unless resolved
+
+        pk, pk_codec, find_sql, mapper = resolved
+        cast = pk_codec.cast(id, field: pk)
+        return :fallback if cast.nil?
+
+        bound = pk_codec.serialize(cast, field: pk)
+        execute_mapped(find_sql, [bound], mapper, preparable: true).first
+      end
+
+      def execute_first(relation)
+        metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
+        resolved = @point_templates.resolve_first(relation.model || @model, relation.table, metadata, @type_registry, @compiler)
+        return :missing_pk unless resolved
+
+        first_sql, mapper = resolved
+        execute_mapped(first_sql, EMPTY_BINDS, mapper, preparable: true).first
+      end
+
+      def execute_take(relation)
+        metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
+        take_sql, mapper = @point_templates.resolve_take(relation.model || @model, relation.table, metadata, @type_registry, @compiler)
+        execute_mapped(take_sql, EMPTY_BINDS, mapper, preparable: true).first
+      end
+
       private
+
+      def execute_mapped(sql, binds, mapper, preparable: false)
+        if @adapter.respond_to?(:execute_raw)
+          @adapter.execute_raw(sql, binds, category: :select, preparable:) do |pg_result|
+            mapper.map_pg_result(pg_result)
+          end
+        else
+          result = @adapter.execute(sql, binds, category: :select)
+          mapper.map(result)
+        end
+      end
 
       def validate_static_eager_load_projection!(relation)
         selects = relation.select_values

@@ -234,4 +234,53 @@ RSpec.describe ValueRecord::Adapter do
     expect(row.take(2)).to eq(values.take(2))
     expect(row.last).to be_nan
   end
+
+  describe "prepared statement cache" do
+    it "reuses opaque prepared statement names, evicts LRU entries, and cleans up borrowed connections on close" do
+      database.connect do |connection|
+        borrowed = described_class.from_connection(connection, prepared_statement_limit: 2)
+        expect(borrowed).to be_prepared_statements
+
+        expect(borrowed.execute("SELECT $1::int AS a", [1], preparable: true).rows).to eq([[1]])
+        expect(borrowed.execute("SELECT $1::int AS b", [2], preparable: true).rows).to eq([[2]])
+        expect(borrowed.execute("SELECT $1::int AS a", [3], preparable: true).rows).to eq([[3]])
+
+        names = connection.exec("SELECT name FROM pg_prepared_statements ORDER BY name").column_values(0)
+        expect(names).to eq(%w[vr_1 vr_2])
+
+        # Third distinct statement evicts vr_2 (LRU) because vr_1 was just used.
+        expect(borrowed.execute("SELECT $1::int AS c", [4], preparable: true).rows).to eq([[4]])
+        names_after_eviction = connection.exec("SELECT name FROM pg_prepared_statements ORDER BY name").column_values(0)
+        expect(names_after_eviction).to eq(%w[vr_1 vr_3])
+
+        borrowed.close
+        expect(connection.exec("SELECT name FROM pg_prepared_statements").ntuples).to eq(0)
+      end
+    end
+
+    it "can be disabled via prepared_statements: false for transaction poolers" do
+      database.connect do |connection|
+        borrowed = described_class.from_connection(connection, prepared_statements: false)
+        expect(borrowed).not_to be_prepared_statements
+
+        expect(borrowed.execute("SELECT $1::int", [42], preparable: true).rows).to eq([[42]])
+        expect(connection.exec("SELECT name FROM pg_prepared_statements").ntuples).to eq(0)
+        borrowed.close
+      end
+    end
+
+    it "invalidates and retries once on cached plan change (0A000) outside transactions" do
+      database.connect do |connection|
+        borrowed = described_class.from_connection(connection)
+        connection.exec("CREATE TEMP TABLE ps_plan_test (id int)")
+        connection.exec("INSERT INTO ps_plan_test VALUES (1)")
+
+        expect(borrowed.execute("SELECT * FROM ps_plan_test", preparable: true).rows).to eq([[1]])
+        connection.exec("ALTER TABLE ps_plan_test ADD COLUMN label text DEFAULT 'ok'")
+
+        expect(borrowed.execute("SELECT * FROM ps_plan_test", preparable: true).rows).to eq([[1, "ok"]])
+        borrowed.close
+      end
+    end
+  end
 end

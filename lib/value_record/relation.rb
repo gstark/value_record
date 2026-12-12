@@ -228,9 +228,38 @@ module ValueRecord
       module_function
 
       def freeze_node(node)
-        return node if node.frozen?
+        return node if deeply_frozen?(node)
 
         copy_node(node) { |child| freeze_node(child) }
+      end
+
+      def deeply_frozen?(node)
+        case node
+        when nil, true, false, Integer, Float, Symbol
+          true
+        when String
+          node.frozen?
+        when Arel::BindValue
+          node.frozen? && deeply_frozen?(node.value)
+        when Arel::Nodes::BindParam
+          node.frozen? && deeply_frozen?(node.value)
+        when Arel::Nodes::Unary
+          node.frozen? && deeply_frozen?(node.expr)
+        when Arel::Nodes::Nary
+          node.frozen? && node.children.frozen? && node.children.all? { |child| deeply_frozen?(child) }
+        when Arel::Nodes::Binary
+          node.frozen? && deeply_frozen?(node.left) && deeply_frozen?(node.right)
+        when Arel::Nodes::Function
+          node.frozen? && deeply_frozen?(node.expressions) && (!node.respond_to?(:name) || deeply_frozen?(node.name))
+        when Arel::Attributes::Attribute
+          node.frozen? && deeply_frozen?(node.name) && node.relation.frozen?
+        when Array
+          node.frozen? && node.all? { |item| deeply_frozen?(item) }
+        when Arel::Nodes::Node
+          node.frozen?
+        else
+          false
+        end
       end
 
       def copy_node(node)
@@ -261,6 +290,10 @@ module ValueRecord
           copy.freeze
         when Array
           node.map { |item| yield(item) }.freeze
+        when Arel::Nodes::BindParam
+          Arel::Nodes::BindParam.new(yield(node.value)).freeze
+        when Arel::BindValue
+          node.with(value: ValueFreezer.freeze_copy(node.value))
         when Arel::Nodes::Node
           node.dup.freeze
         else
@@ -270,16 +303,41 @@ module ValueRecord
     end
     private_constant :NodeFreezer
 
-    QueryState = Data.define(:where_clause, :select_values, :joins_values, :includes_values, :preload_values, :group_values, :having_clause, :order_values, :limit_value, :offset_value, :distinct_value, :null_relation) do
+    EMPTY_ARRAY = [].freeze
+    private_constant :EMPTY_ARRAY
+
+    class QueryState
+      MEMBERS = %i[
+        where_clause
+        select_values
+        joins_values
+        includes_values
+        preload_values
+        group_values
+        having_clause
+        order_values
+        limit_value
+        offset_value
+        distinct_value
+        null_relation
+      ].freeze
+      private_constant :MEMBERS
+
+      attr_reader(*MEMBERS)
+
+      def self.members
+        MEMBERS
+      end
+
       def self.empty
         @empty ||= new(
           where_clause: WhereClause.empty,
-          select_values: [].freeze,
-          includes_values: [].freeze,
-          preload_values: [].freeze,
-          group_values: [].freeze,
+          select_values: EMPTY_ARRAY,
+          includes_values: EMPTY_ARRAY,
+          preload_values: EMPTY_ARRAY,
+          group_values: EMPTY_ARRAY,
           having_clause: WhereClause.empty,
-          order_values: [].freeze,
+          order_values: EMPTY_ARRAY,
           limit_value: nil,
           null_relation: false
         )
@@ -289,11 +347,11 @@ module ValueRecord
         where_clause:,
         order_values:,
         limit_value:,
-        select_values: [].freeze,
-        joins_values: [].freeze,
-        includes_values: [].freeze,
-        preload_values: [].freeze,
-        group_values: [].freeze,
+        select_values: EMPTY_ARRAY,
+        joins_values: EMPTY_ARRAY,
+        includes_values: EMPTY_ARRAY,
+        preload_values: EMPTY_ARRAY,
+        group_values: EMPTY_ARRAY,
         having_clause: WhereClause.empty,
         offset_value: nil,
         distinct_value: nil,
@@ -305,11 +363,11 @@ module ValueRecord
         unless select_values.is_a?(Array)
           raise ArgumentError, "select_values must be an Array"
         end
-        unless joins_values.is_a?(Array) && joins_values.all?(Associations::JoinBuilder::Join)
+        if !joins_values.is_a?(Array) || (!joins_values.empty? && !joins_values.all?(Associations::JoinBuilder::Join))
           raise ArgumentError, "joins_values must be an Array of association joins"
         end
-        frozen_includes = EagerLoadSpec.normalize_state_values(includes_values, :includes_values)
-        frozen_preloads = EagerLoadSpec.normalize_state_values(preload_values, :preload_values)
+        frozen_includes = includes_values.equal?(EMPTY_ARRAY) ? EMPTY_ARRAY : EagerLoadSpec.normalize_state_values(includes_values, :includes_values)
+        frozen_preloads = preload_values.equal?(EMPTY_ARRAY) ? EMPTY_ARRAY : EagerLoadSpec.normalize_state_values(preload_values, :preload_values)
         unless group_values.is_a?(Array)
           raise ArgumentError, "group_values must be an Array"
         end
@@ -328,30 +386,208 @@ module ValueRecord
           raise ArgumentError, "null_relation must be true or false"
         end
 
-        frozen_selects = select_values.map { |node| NodeFreezer.freeze_node(node) }.freeze
-        frozen_groups = group_values.map { |node| NodeFreezer.freeze_node(node) }.freeze
-        frozen_orders = order_values.map { |node| NodeFreezer.freeze_node(node) }.freeze
-        super(
-          where_clause: where_clause,
-          select_values: frozen_selects,
-          joins_values: joins_values.dup.freeze,
-          includes_values: frozen_includes,
-          preload_values: frozen_preloads,
-          group_values: frozen_groups,
-          having_clause: having_clause,
-          order_values: frozen_orders,
-          limit_value: limit_value,
-          offset_value: offset_value,
-          distinct_value: distinct_value,
-          null_relation: null_relation
+        @where_clause = where_clause
+        @select_values = freeze_node_array(select_values)
+        @joins_values = if joins_values.empty?
+          EMPTY_ARRAY
+        elsif joins_values.frozen?
+          joins_values
+        else
+          joins_values.dup.freeze
+        end
+        @includes_values = frozen_includes
+        @preload_values = frozen_preloads
+        @group_values = freeze_node_array(group_values)
+        @having_clause = having_clause
+        @order_values = freeze_node_array(order_values)
+        @limit_value = limit_value
+        @offset_value = offset_value
+        @distinct_value = distinct_value
+        @null_relation = null_relation
+        freeze
+      end
+
+      def with(**changes)
+        return self if changes.empty?
+
+        changes.each_key do |key|
+          raise ArgumentError, "unknown keyword: #{key.inspect}" unless MEMBERS.include?(key)
+        end
+
+        self.class.new(
+          where_clause: changes.fetch(:where_clause, @where_clause),
+          select_values: changes.fetch(:select_values, @select_values),
+          joins_values: changes.fetch(:joins_values, @joins_values),
+          includes_values: changes.fetch(:includes_values, @includes_values),
+          preload_values: changes.fetch(:preload_values, @preload_values),
+          group_values: changes.fetch(:group_values, @group_values),
+          having_clause: changes.fetch(:having_clause, @having_clause),
+          order_values: changes.fetch(:order_values, @order_values),
+          limit_value: changes.fetch(:limit_value, @limit_value),
+          offset_value: changes.fetch(:offset_value, @offset_value),
+          distinct_value: changes.fetch(:distinct_value, @distinct_value),
+          null_relation: changes.fetch(:null_relation, @null_relation)
         )
       end
 
+      def replace_where_clause(clause)
+        copy_with_fields(clause, @select_values, @joins_values, @includes_values, @preload_values,
+          @group_values, @having_clause, @order_values, @limit_value, @offset_value, @distinct_value, @null_relation)
+      end
+
+      def replace_having_clause(clause)
+        copy_with_fields(@where_clause, @select_values, @joins_values, @includes_values, @preload_values,
+          @group_values, clause, @order_values, @limit_value, @offset_value, @distinct_value, @null_relation)
+      end
+
+      def replace_order_values(orders)
+        copy_with_fields(@where_clause, @select_values, @joins_values, @includes_values, @preload_values,
+          @group_values, @having_clause, orders, @limit_value, @offset_value, @distinct_value, @null_relation)
+      end
+
+      def replace_limit_value(value)
+        validate_page_bound(:limit, value)
+        copy_with_fields(@where_clause, @select_values, @joins_values, @includes_values, @preload_values,
+          @group_values, @having_clause, @order_values, value, @offset_value, @distinct_value, @null_relation)
+      end
+
+      def replace_offset_value(value)
+        validate_page_bound(:offset, value)
+        copy_with_fields(@where_clause, @select_values, @joins_values, @includes_values, @preload_values,
+          @group_values, @having_clause, @order_values, @limit_value, value, @distinct_value, @null_relation)
+      end
+
       def distinct?
-        distinct_value == true
+        @distinct_value == true
+      end
+
+      def members
+        MEMBERS
+      end
+
+      def to_h
+        {
+          where_clause: @where_clause,
+          select_values: @select_values,
+          joins_values: @joins_values,
+          includes_values: @includes_values,
+          preload_values: @preload_values,
+          group_values: @group_values,
+          having_clause: @having_clause,
+          order_values: @order_values,
+          limit_value: @limit_value,
+          offset_value: @offset_value,
+          distinct_value: @distinct_value,
+          null_relation: @null_relation
+        }
+      end
+
+      def deconstruct
+        [
+          @where_clause, @select_values, @joins_values, @includes_values,
+          @preload_values, @group_values, @having_clause, @order_values,
+          @limit_value, @offset_value, @distinct_value, @null_relation
+        ]
+      end
+
+      def deconstruct_keys(keys)
+        return to_h if keys.nil?
+
+        to_h.slice(*keys)
+      end
+
+      def ==(other)
+        other.instance_of?(self.class) &&
+          @where_clause == other.where_clause &&
+          @select_values == other.select_values &&
+          @joins_values == other.joins_values &&
+          @includes_values == other.includes_values &&
+          @preload_values == other.preload_values &&
+          @group_values == other.group_values &&
+          @having_clause == other.having_clause &&
+          @order_values == other.order_values &&
+          @limit_value == other.limit_value &&
+          @offset_value == other.offset_value &&
+          @distinct_value == other.distinct_value &&
+          @null_relation == other.null_relation
+      end
+
+      def eql?(other)
+        other.instance_of?(self.class) &&
+          @where_clause.eql?(other.where_clause) &&
+          @select_values.eql?(other.select_values) &&
+          @joins_values.eql?(other.joins_values) &&
+          @includes_values.eql?(other.includes_values) &&
+          @preload_values.eql?(other.preload_values) &&
+          @group_values.eql?(other.group_values) &&
+          @having_clause.eql?(other.having_clause) &&
+          @order_values.eql?(other.order_values) &&
+          @limit_value.eql?(other.limit_value) &&
+          @offset_value.eql?(other.offset_value) &&
+          @distinct_value.eql?(other.distinct_value) &&
+          @null_relation.eql?(other.null_relation)
+      end
+
+      def hash
+        [
+          self.class, @where_clause, @select_values, @joins_values,
+          @includes_values, @preload_values, @group_values, @having_clause,
+          @order_values, @limit_value, @offset_value, @distinct_value, @null_relation
+        ].hash
       end
 
       private
+
+      def copy_with_fields(
+        where_clause, select_values, joins_values, includes_values,
+        preload_values, group_values, having_clause, order_values,
+        limit_value, offset_value, distinct_value, null_relation
+      )
+        instance = self.class.allocate
+        instance.send(
+          :initialize_trusted,
+          where_clause,
+          select_values,
+          joins_values,
+          includes_values,
+          preload_values,
+          group_values,
+          having_clause,
+          order_values,
+          limit_value,
+          offset_value,
+          distinct_value,
+          null_relation
+        )
+        instance
+      end
+
+      def initialize_trusted(
+        where_clause, select_values, joins_values, includes_values,
+        preload_values, group_values, having_clause, order_values,
+        limit_value, offset_value, distinct_value, null_relation
+      )
+        @where_clause = where_clause
+        @select_values = select_values
+        @joins_values = joins_values
+        @includes_values = includes_values
+        @preload_values = preload_values
+        @group_values = group_values
+        @having_clause = having_clause
+        @order_values = order_values
+        @limit_value = limit_value
+        @offset_value = offset_value
+        @distinct_value = distinct_value
+        @null_relation = null_relation
+        freeze
+      end
+
+      def freeze_node_array(values)
+        return EMPTY_ARRAY if values.empty?
+        return values if values.frozen? && values.all? { |node| NodeFreezer.deeply_frozen?(node) }
+
+        values.map { |node| NodeFreezer.freeze_node(node) }.freeze
+      end
 
       def validate_page_bound(name, value)
         return if value.nil? || (value.is_a?(Integer) && value >= 0)
@@ -520,8 +756,9 @@ module ValueRecord
       predicates = build_where_predicates(args, kwargs)
       return self if predicates.empty?
 
-      next_clause = @state.where_clause + WhereClause.new(predicates)
-      with_state(@state.with(where_clause: next_clause))
+      existing = @state.where_clause.predicates
+      combined = existing.empty? ? predicates.freeze : (existing + predicates).freeze
+      with_state(@state.replace_where_clause(WhereClause.from_trusted(combined)))
     end
 
     def select(*columns, **aliases, &block)
@@ -563,8 +800,9 @@ module ValueRecord
       predicates = build_condition_predicates(args, kwargs, clause: "having")
       return self if predicates.empty?
 
-      next_clause = @state.having_clause + WhereClause.new(predicates)
-      with_state(@state.with(having_clause: next_clause))
+      existing = @state.having_clause.predicates
+      combined = existing.empty? ? predicates.freeze : (existing + predicates).freeze
+      with_state(@state.replace_having_clause(WhereClause.from_trusted(combined)))
     end
 
     def order(*args, **kwargs)
@@ -573,25 +811,27 @@ module ValueRecord
       nodes = build_order_nodes(args, kwargs)
       return self if nodes.empty?
 
-      with_state(@state.with(order_values: @state.order_values + nodes))
+      existing = @state.order_values
+      combined = existing.empty? ? nodes.freeze : (existing + nodes).freeze
+      with_state(@state.replace_order_values(combined))
     end
 
     def reorder(*args, **kwargs)
-      with_state(@state.with(order_values: build_order_nodes(args, kwargs)))
+      with_state(@state.replace_order_values(build_order_nodes(args, kwargs).freeze))
     end
 
     def reverse_order
       return order(resolve_primary_key! => :desc) if order_values.empty?
 
-      with_state(@state.with(order_values: order_values.map(&:reverse)))
+      with_state(@state.replace_order_values(order_values.map { |node| freeze_node(node.reverse) }.freeze))
     end
 
     def limit(value)
-      with_state(@state.with(limit_value: value))
+      with_state(@state.replace_limit_value(value))
     end
 
     def offset(value)
-      with_state(@state.with(offset_value: value))
+      with_state(@state.replace_offset_value(value))
     end
 
     def distinct(value = true)
@@ -715,20 +955,26 @@ module ValueRecord
       predicates = build_where_predicates(args, kwargs)
       return self if predicates.empty?
 
-      inverted = WhereClause.new(predicates).invert
-      frozen_inverted = WhereClause.new(inverted.predicates.map { |node| freeze_node(node) })
-      next_clause = @state.where_clause + frozen_inverted
-      with_state(@state.with(where_clause: next_clause))
+      inverted = WhereClause.from_trusted(predicates.freeze).invert.predicates
+      frozen_inverted = inverted.map { |node| freeze_node(node) }
+      existing = @state.where_clause.predicates
+      combined = existing.empty? ? frozen_inverted.freeze : (existing + frozen_inverted).freeze
+      with_state(@state.replace_where_clause(WhereClause.from_trusted(combined)))
     end
 
     def with_state(new_state)
-      self.class.new(
-        @model,
-        table: @table,
-        state: new_state,
-        executor: @executor,
-        predicate_builder: @predicate_builder
-      )
+      instance = self.class.allocate
+      instance.send(:initialize_spawned, @model, @table, new_state, @executor, @predicate_builder)
+      instance
+    end
+
+    def initialize_spawned(model, table, state, executor, predicate_builder)
+      @model = model
+      @table = table
+      @state = state
+      @executor = executor
+      @predicate_builder = predicate_builder
+      freeze
     end
 
     def build_where_predicates(args, kwargs)
@@ -736,6 +982,8 @@ module ValueRecord
     end
 
     def build_condition_predicates(args, kwargs, clause:)
+      return build_hash_predicates(kwargs) if args.empty? && !kwargs.empty?
+
       predicates = []
 
       args.each do |arg|
@@ -1044,6 +1292,8 @@ module ValueRecord
     end
 
     def build_order_nodes(args, kwargs)
+      return build_hash_order_nodes(kwargs) if args.empty? && !kwargs.empty?
+
       nodes = []
 
       args.each do |arg|
@@ -1106,6 +1356,8 @@ module ValueRecord
     end
 
     def validate_order_direction(direction)
+      return direction if direction == :asc || direction == :desc
+
       unless direction.is_a?(Symbol) || direction.instance_of?(String)
         raise ArgumentError, "invalid order direction: #{direction.inspect} (expected :asc or :desc)"
       end

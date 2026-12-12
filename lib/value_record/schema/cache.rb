@@ -13,14 +13,26 @@ module ValueRecord
       def initialize(introspector, default_schema: nil)
         @introspector = introspector
         @default_schema = -default_schema.to_s unless default_schema.nil?
-        @entries = {}
+        @entries = {}.freeze
+        @fast_entries = {}.freeze
         @in_flight = {}
         @generation = 0
         @mutex = Mutex.new
       end
 
       def fetch(table_name, schema: nil, primary_key: nil)
+        if schema.nil? && primary_key.nil?
+          fast_key = table_name.is_a?(Symbol) ? table_name.name : table_name
+          if fast_key.is_a?(String) && (hit = @fast_entries[fast_key])
+            return hit
+          end
+        end
+
         key = normalize_key(table_name, schema, primary_key)
+        if (hit = @entries[key])
+          return hit
+        end
+
         resolved_schema, name, normalized_pk = key
 
         loop do
@@ -49,7 +61,7 @@ module ValueRecord
 
       def cached?(table_name, schema: nil, primary_key: nil)
         key = normalize_key(table_name, schema, primary_key)
-        @mutex.synchronize { @entries.key?(key) }
+        @entries.key?(key)
       end
 
       def invalidate(table_name, schema: nil, primary_key: :all)
@@ -59,9 +71,10 @@ module ValueRecord
 
         @mutex.synchronize do
           @generation += 1
-          @entries.delete_if do |key, metadata|
+          next_entries = @entries.reject do |key, metadata|
             key_matches?(key, target_schema, target_name, all_primary_keys, target_pk, resolved_schema: metadata.schema)
           end
+          replace_entries!(next_entries)
           @in_flight.delete_if do |key, _|
             key_matches?(key, target_schema, target_name, all_primary_keys, target_pk)
           end
@@ -77,7 +90,8 @@ module ValueRecord
 
       def clear!
         @mutex.synchronize do
-          @entries.clear
+          @entries = {}.freeze
+          @fast_entries = {}.freeze
           @in_flight.clear
           @generation += 1
         end
@@ -86,10 +100,21 @@ module ValueRecord
       end
 
       def size
-        @mutex.synchronize { @entries.size }
+        @entries.size
       end
 
       private
+
+      def replace_entries!(next_entries)
+        @entries = next_entries.freeze
+        fast = {}
+        @entries.each do |(key_schema, key_name, key_pk), metadata|
+          next unless key_pk.nil? && key_schema == @default_schema
+
+          fast[key_name] = metadata
+        end
+        @fast_entries = fast.freeze
+      end
 
       def execute_flight(key, resolved_schema, name, normalized_pk, flight)
         metadata = nil
@@ -112,7 +137,11 @@ module ValueRecord
             flight.done = true
             @in_flight.delete(key) if @in_flight[key].equal?(flight)
             # Drop stale results if invalidate/clear! ran while this catalog read was in flight.
-            @entries[key] = metadata if completed && error.nil? && flight.generation == @generation
+            if completed && error.nil? && flight.generation == @generation
+              next_entries = @entries.dup
+              next_entries[key] = metadata
+              replace_entries!(next_entries)
+            end
             flight.condition.broadcast
           end
         end

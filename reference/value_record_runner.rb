@@ -46,7 +46,12 @@ module ReferenceComparison
         @serialized_binds ||= []
       end
 
-      def execute(sql, binds = [], category: nil, schema: false)
+      def execute(sql, binds = [], category: nil, schema: false, preparable: false)
+        serialized_binds << binds if category == :select && !schema
+        super
+      end
+
+      def execute_raw(sql, binds = [], category: nil, schema: false, preparable: false, &block)
         serialized_binds << binds if category == :select && !schema
         super
       end
@@ -55,15 +60,70 @@ module ReferenceComparison
     # Existence checks compile directly, bypassing the relation executor.
     # Observe the compiler once in this subprocess, before it serializes binds.
     module RecordingCompiler
-      def compile_with_bind_values(manager)
-        super.tap { |query| RecordingCompiler.queries << query }
+      def accept_ast(ast_or_manager)
+        sql, raw_binds = super
+        unless RecordingCompiler.suppress_point_template?
+          RecordingCompiler.queries << ValueRecord::Arel::CompiledQuery.new(sql: sql.dup.freeze, binds: raw_binds.dup.freeze)
+        end
+        [sql, raw_binds]
       end
 
       def self.queries
         @queries ||= []
       end
+
+      def self.suppress_point_template?
+        @suppress_point_template == true
+      end
+
+      def self.with_suppressed_template
+        previous = @suppress_point_template
+        @suppress_point_template = true
+        yield
+      ensure
+        @suppress_point_template = previous
+      end
     end
     ValueRecord::Arel::Compiler.prepend(RecordingCompiler)
+
+    module RecordingPointTemplates
+      def execute_find_by_pk(relation, id)
+        metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
+        resolved = RecordingCompiler.with_suppressed_template do
+          @point_templates.resolve_find(relation.model || @model, relation.table, metadata, @type_registry, @compiler)
+        end
+        if resolved
+          pk, pk_codec, find_sql, = resolved
+          cast = pk_codec.cast(id, field: pk)
+          unless cast.nil?
+            bind = ValueRecord::Arel::BindValue.new(name: pk, value: cast, type: pk_codec)
+            RecordingCompiler.queries << ValueRecord::Arel::CompiledQuery.new(sql: find_sql, binds: [bind].freeze)
+          end
+        end
+        super
+      end
+
+      def execute_first(relation)
+        metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
+        resolved = RecordingCompiler.with_suppressed_template do
+          @point_templates.resolve_first(relation.model || @model, relation.table, metadata, @type_registry, @compiler)
+        end
+        if resolved
+          RecordingCompiler.queries << ValueRecord::Arel::CompiledQuery.new(sql: resolved.first, binds: [].freeze)
+        end
+        super
+      end
+
+      def execute_take(relation)
+        metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
+        resolved = RecordingCompiler.with_suppressed_template do
+          @point_templates.resolve_take(relation.model || @model, relation.table, metadata, @type_registry, @compiler)
+        end
+        RecordingCompiler.queries << ValueRecord::Arel::CompiledQuery.new(sql: resolved.first, binds: [].freeze)
+        super
+      end
+    end
+    ValueRecord::Relation::Executor.prepend(RecordingPointTemplates)
 
     def initialize(connection)
       @adapter = RecordingAdapter.from_connection(connection)

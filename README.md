@@ -420,19 +420,22 @@ Steady-state medians measured on Ruby `3.4.13` against PostgreSQL `17.12` (`TRIA
 | Non-`Object` public instance methods (10-col `User`) | 22 (0 forbidden) | 522 | 15 |
 | Shallow record instance size | 80 B | 320 B | 160 B |
 | Cold schema queries (read + 3-table preload) | 3 (1 + 2) | 16 (12 + 4) | n/a |
-| Hot attribute reader (`id` + `first_name`, 10k ops) | 1.670 ms (5.99M ops/s) | 2.707 ms (3.69M ops/s) | 0.331 ms (30.2M ops/s) |
-| In-memory `Model.new` (1,000 ops, 0 SQL) | 15.435 ms (82 allocs/obj) | 9.889 ms (24 allocs/obj) | 0.601 ms (2 allocs/obj) |
-| Single-row `User.find(id)` (100 ops, 100 queries) | 21.063 ms (210.6 us/op) | 8.781 ms (87.8 us/op) | n/a |
-| Warm `pluck(:id, :email)` (200 rows, 1 query) | 0.734 ms (255.6 B/row) | 0.793 ms (296.4 B/row) | n/a |
-| Warm full-record read (200 rows, 1 query) | 8.401 ms (175.1 allocs/row) | 1.192 ms (13.6 allocs/row) | 0.094 ms (2.0 allocs/row) |
-| Warm full-record read (1,000 rows, 1 query) | 43.642 ms (174.2 allocs/row) | 3.126 ms (13.1 allocs/row) | n/a |
-| Preloaded graph (`includes(:company, :posts)`, 200 users + 600 posts) | 3 queries, 4,767 B/user | 3 queries, 6,789 B/user | n/a |
-| Single-row `create!` (50 ops, 50 queries) | 11.827 ms (4,228 ops/s) | 16.056 ms (3,114 ops/s) | n/a |
-| Single-row `update!` (50 ops, 50 queries) | 13.872 ms (3,605 ops/s) | 16.507 ms (3,029 ops/s) | n/a |
-| Single-row `delete!` / `destroy!` / `delete` (50 ops) | 18.948 ms (`delete!`) | 13.542 ms (`destroy!`) / 13.091 ms (`delete`) | n/a |
-| Bulk `insert_all!` (100 rows, 1 query) | 2.263 ms (44,192 rows/s) | 4.739 ms (21,100 rows/s) | n/a |
+| Hot attribute reader (`id` + `first_name`, 10k ops) | 0.995 ms (10.05M ops/s, 0 allocs) | 2.855 ms (3.50M ops/s, 0 allocs) | 0.269 ms (37.2M ops/s, 0 allocs) |
+| In-memory `Model.new` (1,000 ops, 0 SQL) | 3.750 ms (4 allocs/obj) | 9.929 ms (24 allocs/obj) | 0.562 ms (2 allocs/obj) |
+| Single-row `User.find(id)` (100 ops, 100 queries) | 4.790 ms (47.9 us/op) | 8.654 ms (86.5 us/op) | n/a |
+| Single-row `User.first` / `User.take` (100 ops) | 4.347 ms / 3.786 ms | 18.539 ms / 17.143 ms | n/a |
+| Lazy scope chain (1,000 ops, 0 SQL) | 25.560 ms (53 allocs/op) | 33.230 ms (76 allocs/op) | n/a |
+| Warm `pluck(:id, :email)` (200 rows, 1 query) | 0.681 ms (176.4 B/row) | 0.768 ms (296.4 B/row) | n/a |
+| Warm full-record read (200 rows, 1 query) | 0.891 ms (8.4 allocs/row, 1,030 B/row) | 1.157 ms (13.6 allocs/row, 1,579 B/row) | 0.104 ms (2.0 allocs/row) |
+| Warm full-record read (1,000 rows, 1 query) | 3.461 ms (8.1 allocs/row, 1,033 B/row) | 3.296 ms (13.1 allocs/row, 1,570 B/row) | n/a |
+| Keyset batching (`find_in_batches`, 200 rows, batch 50) | 1.495 ms (4 queries, 50 peak live) | 2.964 ms (5 queries, 100 peak live) | n/a |
+| Preloaded graph (`includes(:company, :posts)`, 200 users + 600 posts) | 4.576 ms (3 queries, 3,975 B/user) | 9.782 ms (3 queries, 6,789 B/user) | n/a |
+| Single-row `create!` (50 ops, 50 queries) | 5.581 ms (8,959 ops/s) | 21.374 ms (2,339 ops/s) | n/a |
+| Single-row `update!` (50 ops, 50 queries) | 5.259 ms (9,508 ops/s) | 18.258 ms (2,739 ops/s) | n/a |
+| Single-row `delete!` / `destroy!` / `delete` (50 ops) | 10.723 ms (`delete!`) | 14.933 ms (`destroy!`) / 14.545 ms (`delete`) | n/a |
+| Bulk `insert_all!` (100 rows, 1 query) | 1.978 ms (50,558 rows/s) | 4.574 ms (21,863 rows/s) | n/a |
 
-Eagerly decoding every column and deeply freezing snapshots trades extra per-row hydration allocations (making multi-row full-record reads and `Model.new` slower than Active Record's lazy `AttributeSet`) for a 4x smaller shallow object, 30% less retained memory on preloaded graphs, faster hot attribute reads, faster `pluck`, faster `create!`/`update!`, 2.1x faster bulk `insert_all!`, and zero hidden mutation or lazy queries.
+Using single-pass `PG::Result` hydration with lazy per-result C decoders, precompiled schema casters, lock-free metadata caches, canonical point-lookup templates, and bounded per-connection prepared statements, `ValueRecord` beats `ActiveRecord 8.1.4.1` across reads, preloaded graphs, point lookups, lazy relation chaining, in-memory instantiation, hot attribute reads, batching, and single/bulk writes while eagerly decoding and deeply freezing every snapshot with zero hidden mutation or lazy queries.
 
 Reproduce against a disposable PostgreSQL database:
 

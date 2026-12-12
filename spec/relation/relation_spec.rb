@@ -462,6 +462,26 @@ RSpec.describe ValueRecord::Relation do
 
       expect(described_class.ancestors).not_to include(Enumerable)
     end
+
+    it "deep-freezes externally frozen Arel nodes that wrap mutable children" do
+      user_class = Class.new(ValueRecord::Record) do
+        def self.table_name
+          "users"
+        end
+      end
+
+      table = ValueRecord::Arel::Table.new(:users)
+      mutable_value = +"secret"
+      frozen_node = table[:email].eq(ValueRecord::Arel::Nodes::BindParam.new(mutable_value)).freeze
+
+      relation = described_class.new(user_class).where(frozen_node)
+      mutable_value.replace("mutated")
+
+      predicates = relation.where_clause.predicates
+      expect(predicates.first).to be_frozen
+      expect(predicates.first.right).to be_frozen
+      expect(predicates.first.right.value).to eq("secret").and be_frozen
+    end
   end
 
   describe ValueRecord::Querying do
