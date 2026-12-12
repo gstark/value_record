@@ -3,6 +3,7 @@
 require "value_record/arel"
 require "value_record/errors"
 require "value_record/persistence/bulk_inserter"
+require "value_record/persistence/upserter"
 require "value_record/row_mapper"
 require "value_record/schema"
 require "value_record/types"
@@ -238,6 +239,16 @@ module ValueRecord
     # Like insert_all, but a conflict raises and rolls back all batches.
     def insert_all!(rows, returning: nil, batch_size: nil)
       BulkInserter.new(self).call(rows, returning:, batch_size:, skip_duplicates: false)
+    end
+
+    # Insert rows or update bounded writable columns on conflict with an explicit
+    # non-partial, non-expression unique constraint or unique index (unique_by:).
+    # Timestamp and version policy on conflict update:
+    # - created_at is always preserved (excluded by default and rejected in update_only:).
+    # - updated_at is updated from EXCLUDED when supplied in rows and permitted by update_only:, and left untouched otherwise.
+    # - lock_version (integer column, if present) always increments ("table"."lock_version" + 1) and is rejected in update_only:.
+    def upsert_all(rows, unique_by:, update_only: nil, returning: nil, batch_size: nil)
+      Upserter.new(self).call(rows, unique_by:, update_only:, returning:, batch_size:)
     end
   end
 end
