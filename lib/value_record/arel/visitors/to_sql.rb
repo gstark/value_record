@@ -522,11 +522,12 @@ module ValueRecord
         end
 
         def inject_join(list, collector, join_str)
-          # An OR inside a fragment must not bypass an adjacent AND predicate.
+          # AND binds tighter than OR, so an ungrouped OR (bare or inside a
+          # fragment) would let one branch bypass an adjacent AND predicate.
           group_predicates = join_str == " AND " && list.size > 1
           list.each_with_index do |x, i|
             collector << join_str unless i == 0
-            x = Nodes::Grouping.new(x) if group_predicates && x.is_a?(Nodes::BoundSqlLiteral)
+            x = Nodes::Grouping.new(x) if group_predicates && (x.is_a?(Nodes::BoundSqlLiteral) || x.is_a?(Nodes::Or))
             collector = visit(x, collector)
           end
           collector
