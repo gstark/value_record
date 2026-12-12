@@ -3,7 +3,10 @@
 module ValueRecord
   module Schema
     TableMetadata = Data.define(:schema, :name, :relation_kind, :columns, :primary_key) do
+      attr_reader :cache_token
+
       def initialize(schema:, name:, columns:, relation_kind:, primary_key:)
+        @cache_token = Object.new.freeze
         super(schema: -schema, name: -name, columns: columns.dup.freeze, relation_kind:, primary_key:)
       end
 

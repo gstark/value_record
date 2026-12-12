@@ -44,24 +44,23 @@ module ValueRecord
           ORDER BY i.relname, k.ordinality
         SQL
 
-        AdapterEntry = Struct.new(:by_table_identity, :strong_by_name)
-        private_constant :CATALOG_SQL, :AdapterEntry
+        private_constant :CATALOG_SQL
 
         @caches = ObjectSpace::WeakKeyMap.new
         @mutex = Mutex.new
 
         def self.fetch(adapter, table)
+          token = table.cache_token
           cached = @mutex.synchronize do
             entry = @caches[adapter]
-            entry&.by_table_identity&.[](table)
+            entry&.[](token)
           end
           return cached unless cached.nil?
 
           indexes = introspect(adapter, table)
           @mutex.synchronize do
-            entry = @caches[adapter] ||= AdapterEntry.new(ObjectSpace::WeakMap.new, {})
-            entry.strong_by_name[table.qualified_name] = indexes
-            entry.by_table_identity[table] = indexes
+            entry = @caches[adapter] ||= ObjectSpace::WeakKeyMap.new
+            entry[token] = indexes
           end
           indexes
         end
@@ -118,6 +117,7 @@ module ValueRecord
         @update_columns = resolve_update_columns(explicit_updates)
         @returning = returning_columns(returning)
         serialize_rows!(values, codecs)
+        validate_unique_conflict_keys!(values)
 
         limit = MAX_PARAMETERS / @columns.size
         size = batch_size ? [batch_size, limit].min : limit
@@ -279,7 +279,7 @@ module ValueRecord
         return true if column.generated? || column.identity? || column.primary_key?
         return true if @conflict_target.columns.include?(name)
         return true if name == :created_at
-        return true if name == :lock_version && increment_lock_version?
+        return true if name == version_column_name && increment_lock_version?
 
         false
       end
@@ -305,26 +305,48 @@ module ValueRecord
         if name == :created_at
           raise ArgumentError, "Cannot update protected timestamp column :created_at on table #{table_name}"
         end
-        if name == :lock_version && increment_lock_version?
-          raise ArgumentError, "Cannot update protected version column :lock_version on table #{table_name}"
+        if name == version_column_name && increment_lock_version?
+          raise ArgumentError, "Cannot update protected version column #{version_column_name.inspect} on table #{table_name}"
         end
+      end
+
+      def version_column_name
+        @target.locking_column || :lock_version
       end
 
       def increment_lock_version?
         return @increment_lock_version if defined?(@increment_lock_version)
 
-        column = @target.table.column(:lock_version)
+        version_col = version_column_name
+        column = @target.table.column(version_col)
         @increment_lock_version = !column.nil? &&
           !column.generated? &&
           !column.identity? &&
           !column.primary_key? &&
-          !@conflict_target.columns.include?(:lock_version) &&
+          !@conflict_target.columns.include?(version_col) &&
           INTEGER_TYPE_NAMES.include?(column.type_name)
       end
 
       def serialize_rows!(values, codecs)
         values.map! do |row|
           codecs.map { |name, codec| codec.serialize(row.fetch(name), field: name) }
+        end
+      end
+
+      def validate_unique_conflict_keys!(values)
+        key_indices = @conflict_target.columns.map { |col| @columns.index(col) }
+        return if key_indices.any?(&:nil?)
+
+        seen = {}
+        values.each do |row|
+          key = key_indices.map { |idx| row[idx] }
+          next if key.any?(&:nil?)
+          if seen.key?(key)
+            raise ArgumentError,
+              "Duplicate conflict key for #{@conflict_target.columns.inspect} in upsert_all rows"
+          end
+
+          seen[key] = true
         end
       end
 
@@ -392,7 +414,8 @@ module ValueRecord
         end
         if increment_lock_version?
           table_ref = quote_identifier(@target.table.name)
-          assignments << %("lock_version" = #{table_ref}."lock_version" + 1)
+          quoted_ver = quote_identifier(version_column_name)
+          assignments << "#{quoted_ver} = #{table_ref}.#{quoted_ver} + 1"
         end
         assignments.join(", ")
       end

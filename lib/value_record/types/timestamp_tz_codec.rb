@@ -22,13 +22,19 @@ module ValueRecord
       def convert(value)
         case value
         when Time
-          if value.instance_of?(Time) && value.utc? && (value.nsec % 1000 == 0)
-            return value.frozen? ? value : value.dup
+          utc = if value.instance_of?(Time) && value.utc? && (value.nsec % 1000 == 0)
+            value.frozen? ? value : value.dup
+          else
+            value.getutc.floor(6)
           end
+          return nil unless utc.year.between?(1, 9999)
 
-          value.getutc.floor(6)
+          utc
         when DateTime
-          value.to_time.getutc.floor(6)
+          utc = value.to_time.getutc.floor(6)
+          return nil unless utc.year.between?(1, 9999)
+
+          utc
         when String
           parse(value)
         end
