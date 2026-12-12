@@ -266,6 +266,14 @@ module ValueRecord
       all.find(*ids)
     end
 
+    def find_each(...)
+      all.find_each(...)
+    end
+
+    def find_in_batches(...)
+      all.find_in_batches(...)
+    end
+
     def find_by(*args, **kwargs)
       all.find_by(*args, **kwargs)
     end

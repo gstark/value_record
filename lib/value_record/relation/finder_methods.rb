@@ -1,10 +1,13 @@
 # frozen_string_literal: true
 
 require "value_record/errors"
+require "value_record/relation/batches"
 
 module ValueRecord
   class Relation
     module FinderMethods
+      include Batches
+
       def find(*ids)
         raise_missing_primary_key! if explicitly_keyless_model?
 
