@@ -39,9 +39,25 @@ module ValueRecord
           return EMPTY_RESULT if ids.empty?
         end
 
-        ids = ids.compact
         if ids.empty?
           pk = @model.respond_to?(:primary_key) ? @model.primary_key : nil
+          raise RecordNotFound.new(
+            "Couldn't find #{model_label} without an ID",
+            model: model_label,
+            primary_key: pk
+          )
+        end
+
+        if ids.any?(&:nil?)
+          pk = @model.respond_to?(:primary_key) ? @model.primary_key : nil
+          if many
+            raise RecordNotFound.new(
+              "Couldn't find all #{model_label} records with primary key #{pk.inspect}",
+              model: model_label,
+              primary_key: pk,
+              id: ids
+            )
+          end
           raise RecordNotFound.new(
             "Couldn't find #{model_label} without an ID",
             model: model_label,
@@ -141,8 +157,14 @@ module ValueRecord
           exists_in_scope?
         when Hash, Arel::Nodes::BoundSqlLiteral
           where(conditions).exists?
-        when String, Array, Range, Relation, Arel::Nodes::Node
+        when Array, Range, Relation, Arel::Nodes::Node, Arel::Nodes::SqlLiteral
           raise ArgumentError, "exists? expects a scalar key, a Hash or a bound SQL expression"
+        when String
+          if /[\s=<>()!;'"`]/.match?(conditions)
+            raise ArgumentError, "exists? expects a scalar key, a Hash or a bound SQL expression"
+          end
+
+          where(resolve_primary_key! => conditions).exists?
         else
           if defined?(ValueRecord::Record) && conditions.is_a?(ValueRecord::Record)
             raise ArgumentError, "Pass a primary key to exists? instead of a record"
@@ -205,12 +227,13 @@ module ValueRecord
 
       def find_many(pk, ids)
         binds = ids.map { |id| finder_bind(pk, id) }.uniq(&:value_before_type_cast)
-        window = binds.slice(offset_value || 0, limit_value || binds.size)
-        return EMPTY_RESULT if window.nil? || window.empty?
+        offset = offset_value || 0
+        remaining = [binds.size - offset, 0].max
+        expected_size = limit_value ? [limit_value, remaining].min : remaining
+        return EMPTY_RESULT if expected_size.zero?
 
-        # Without a database order, paginate the requested keys before querying.
         relation = if order_values.empty?
-          except(:limit, :offset).where(@table[pk].in(window))
+          except(:limit, :offset).where(@table[pk].in(binds))
         else
           where(@table[pk].in(binds))
         end
@@ -218,10 +241,15 @@ module ValueRecord
           relation = relation.select(pk)
         end
         by_id = relation.to_a.to_h { |record| [record.to_h.fetch(pk), record] }
-        records = order_values.empty? ? window.filter_map { |bind| by_id[bind.value_before_type_cast] } : by_id.values
-        if records.size != window.size
+        records = if order_values.empty?
+          ordered = binds.filter_map { |bind| by_id[bind.value_before_type_cast] }
+          ordered.slice(offset, expected_size) || EMPTY_RESULT
+        else
+          by_id.values
+        end
+        if records.size != expected_size
           raise RecordNotFound.new(
-            "Couldn't find all #{model_label} records with primary key #{pk.inspect} (found #{records.size}, expected #{window.size})",
+            "Couldn't find all #{model_label} records with primary key #{pk.inspect} (found #{records.size}, expected #{expected_size})",
             model: model_label,
             primary_key: pk,
             id: ids

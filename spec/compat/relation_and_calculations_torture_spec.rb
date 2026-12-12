@@ -85,12 +85,13 @@ RSpec.describe "Active Record relation and calculation compatibility" do
       expect(scope.ids).to eq([])
     end
 
-    # ValueRecord rejects preordered batch scans and unsupported bulk write
-    # clauses before execution, even when the relation is empty.
-    def check_batches(scope, ordered:)
-      if ordered
-        expect { scope.find_each.to_a }.to raise_error(ArgumentError, /existing order/)
-        expect { scope.find_in_batches.to_a }.to raise_error(ArgumentError, /existing order/)
+    # ValueRecord rejects unsupported batch clauses (order, group, non-distinct
+    # has_many joins) and unsupported bulk write clauses before execution, even
+    # when the relation is empty.
+    def check_batches(scope, unsupported:)
+      if unsupported
+        expect { scope.find_each.to_a }.to raise_error(ArgumentError, /batching cannot use/)
+        expect { scope.find_in_batches.to_a }.to raise_error(ArgumentError, /batching cannot use/)
       else
         expect { |block| scope.find_each(&block) }.not_to yield_control
         expect { |block| scope.find_in_batches(&block) }.not_to yield_control
@@ -124,7 +125,7 @@ RSpec.describe "Active Record relation and calculation compatibility" do
           scope = build.call(User.none)
           check_finders(scope)
           check_calculations(scope, grouped: %i[group combined].include?(chain))
-          check_batches(scope, ordered: %i[order combined].include?(chain))
+          check_batches(scope, unsupported: %i[order joins group combined].include?(chain))
           check_writes(scope, unsupported: !%i[plain where includes].include?(chain))
         end
       end

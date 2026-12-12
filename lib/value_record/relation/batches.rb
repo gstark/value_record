@@ -67,6 +67,11 @@ module ValueRecord
         # The cursor must control the full order. Never discard an explicit order or offset.
         raise ArgumentError, "batching cannot use an existing order" unless order_values.empty?
         raise ArgumentError, "batching cannot use an offset" if offset_value
+        raise ArgumentError, "batching cannot use group" unless group_values.empty?
+        raise ArgumentError, "batching cannot use having" unless having_clause.empty?
+        if !joins_values.empty? && !distinct_value && has_many_join?
+          raise ArgumentError, "batching cannot use a has_many join without distinct"
+        end
         {start:, finish:}.each do |name, value|
           next if value.nil? || value.is_a?(String) || value.is_a?(Numeric) || value.is_a?(Date) || value.is_a?(Time)
 
@@ -98,6 +103,22 @@ module ValueRecord
       def batch_schema_cached?
         @executor.is_a?(Executor) && @executor.schema_cache.respond_to?(:cached?) &&
           @executor.schema_cache.cached?(@table.name, primary_key: @executor.primary_key)
+      end
+
+      def has_many_join?
+        return false unless @model.respond_to?(:reflect_on_association)
+
+        joins_values.any? do |join|
+          current = @model
+          join.path.any? do |step|
+            reflection = current.respond_to?(:reflect_on_association) ? current.reflect_on_association(step) : nil
+            break false unless reflection
+            break true if reflection.macro == :has_many
+
+            current = reflection.target_class
+            false
+          end
+        end
       end
 
       def validate_batch_key!(pk)

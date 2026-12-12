@@ -236,9 +236,15 @@ module ValueRecord
         if mode == :distinct_rows_subquery || mode == :selected_rows_subquery
           inner_scope = (limit_value || offset_value) ? except(:having) : except(:order, :having)
           inner_manager = Executor.build_select_manager(inner_scope)
-          unless select_values.empty?
+          wildcard_only = select_values.empty? || (select_values.one? && star_attribute?(unwrap_alias_node(select_values.first)))
+          unless wildcard_only
             inner_manager.projections = select_values.each_with_index.map do |node, index|
-              alias_calculation_projection(unwrap_alias_node(node), "__vr_col_#{index}")
+              unwrapped = unwrap_alias_node(node)
+              if star_attribute?(unwrapped)
+                unwrapped
+              else
+                alias_calculation_projection(strip_sql_alias(unwrapped), "__vr_col_#{index}")
+              end
             end
           end
           wrap_count_subquery(inner_manager, Arel::Nodes::Count.new([STAR], false))
@@ -274,11 +280,22 @@ module ValueRecord
         distinct = distinct_value == true
 
         if limit_value || offset_value
-          inner_manager = Executor.build_select_manager(except(:select, :distinct, :having))
-          inner_manager.projections = [alias_calculation_projection(target, SUBQUERY_COLUMN_ALIAS)]
+          inner_manager = Executor.build_select_manager(distinct ? except(:select, :having) : except(:select, :distinct, :having))
+          inner_projections = [alias_calculation_projection(target, SUBQUERY_COLUMN_ALIAS)]
+          outer_distinct = false
+          if distinct && !order_values.empty?
+            extra_orders = order_values.map { |order| unwrap_order_expression(order) }.reject { |expr| expr == target }.uniq
+            unless extra_orders.empty?
+              extra_orders.each_with_index do |expr, index|
+                inner_projections << alias_calculation_projection(expr, "__vr_order_#{index}")
+              end
+              outer_distinct = true
+            end
+          end
+          inner_manager.projections = inner_projections
           subquery = inner_manager.as("subquery_for_#{operation}")
           outer = Arel::SelectManager.new(subquery)
-          aggregate = build_aggregate_node(operation, subquery[SUBQUERY_COLUMN_ALIAS], distinct)
+          aggregate = build_aggregate_node(operation, subquery[SUBQUERY_COLUMN_ALIAS], outer_distinct)
           outer.project(alias_calculation_projection(aggregate, CALCULATION_ALIAS))
           outer.having(having_clause.ast) unless having_clause.empty?
           outer
@@ -294,7 +311,7 @@ module ValueRecord
         distinct = distinct_value == true
 
         unless target.nil? || target == :all
-          return [:column, target, distinct]
+          return [:column, strip_sql_alias(target), distinct]
         end
 
         if target == :all
@@ -304,7 +321,7 @@ module ValueRecord
         if select_values.empty? || (select_values.one? && star_attribute?(unwrap_alias_node(select_values.first)))
           resolve_wildcard_count_mode(distinct: distinct, grouped: grouped, preserve_selected_distinct: false)
         elsif select_values.one?
-          [:column, unwrap_alias_node(select_values.first), distinct]
+          [:column, strip_sql_alias(unwrap_alias_node(select_values.first)), distinct]
         elsif !grouped
           [:selected_rows_subquery, nil, distinct]
         elsif !distinct
@@ -419,6 +436,82 @@ module ValueRecord
 
       def unwrap_alias_node(node)
         node.is_a?(Arel::Nodes::As) ? node.left : node
+      end
+
+      def unwrap_order_expression(node)
+        case node
+        when Arel::Nodes::Ordering
+          node.expr
+        when Arel::Nodes::NullsFirst, Arel::Nodes::NullsLast
+          unwrap_order_expression(node.expr)
+        else
+          node
+        end
+      end
+
+      def strip_sql_alias(node)
+        sql = case node
+        when Arel::Nodes::BoundSqlLiteral
+          node.sql_with_placeholders
+        when Arel::Nodes::SqlLiteral
+          node.to_s
+        else
+          return node
+        end
+
+        stripped = strip_top_level_sql_alias(sql)
+        return node if stripped.equal?(sql)
+
+        case node
+        when Arel::Nodes::BoundSqlLiteral
+          Arel::Nodes::BoundSqlLiteral.new(stripped, node.positional_binds, node.named_binds)
+        else
+          Arel.sql(stripped)
+        end
+      end
+
+      def strip_top_level_sql_alias(sql)
+        depth = 0
+        in_single = false
+        in_double = false
+        last_as_index = nil
+        i = 0
+        len = sql.length
+
+        while i < len
+          ch = sql[i]
+          if in_single
+            if ch == "'"
+              (sql[i + 1] == "'") ? (i += 1) : (in_single = false)
+            end
+          elsif in_double
+            if ch == '"'
+              (sql[i + 1] == '"') ? (i += 1) : (in_double = false)
+            end
+          else
+            case ch
+            when "'" then in_single = true
+            when '"' then in_double = true
+            when "(" then depth += 1
+            when ")" then depth -= 1 if depth > 0
+            else
+              if depth == 0 && (ch == "A" || ch == "a") &&
+                  (sql[i + 1] == "S" || sql[i + 1] == "s") &&
+                  i > 0 && /\s/.match?(sql[i - 1]) &&
+                  i + 2 < len && /\s/.match?(sql[i + 2])
+                last_as_index = i
+              end
+            end
+          end
+          i += 1
+        end
+
+        return sql unless last_as_index
+
+        tail = sql[(last_as_index + 2)..]
+        return sql unless /\A\s+(?:"(?:""|[^"])*"|[[:alpha:]_][[:alnum:]_$]*)\s*\z/.match?(tail)
+
+        sql[0...last_as_index].rstrip
       end
 
       def star_attribute?(node)
