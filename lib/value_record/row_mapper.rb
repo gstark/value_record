@@ -35,6 +35,7 @@ module ValueRecord
       :nfields,
       :result_field_names,
       :result_field_oids,
+      :model_primary_key,
       :model_attribute_types,
       :type_map,
       :in_order,
@@ -278,7 +279,7 @@ module ValueRecord
     end
 
     def pg_plan_stale?(plan)
-      plan.record && (!@model.schema_loaded? || @model.members != @names)
+      plan.record && (plan.model_primary_key != @model.primary_key || model_schema_stale?)
     end
 
     def pg_plan_matches?(plan, pg_result, nfields)
@@ -385,6 +386,7 @@ module ValueRecord
         nfields:,
         result_field_names: raw_names,
         result_field_oids: oids,
+        model_primary_key: record ? @model.primary_key : nil,
         model_attribute_types: @model&.attribute_types,
         type_map: type_map_entry.type_map,
         in_order: selected == names,
@@ -635,14 +637,23 @@ module ValueRecord
       raise IncompleteRecordError.new(missing_columns: @names - selected, extra_columns: selected - @names)
     end
 
+    def model_schema_stale?
+      !@model.schema_loaded? || @model.members != @names ||
+        (!primary_key_explicit? && @model.primary_key != @table_metadata.primary_key)
+    end
+
     def model_schema_needs_bind?(codecs_by_name)
-      return true if !@model.schema_loaded? || @model.members != @names
+      return true if model_schema_stale?
 
       current_types = @model.attribute_types
       explicit_types = @model.respond_to?(:explicit_attribute_types) ? @model.explicit_attribute_types : {}
       codecs_by_name.any? do |name, codec|
-        current_types.key?(name) && !explicit_types.key?(name) && !current_types[name].equal?(codec)
+        !explicit_types.key?(name) && !current_types[name].equal?(codec)
       end
+    end
+
+    def primary_key_explicit?
+      @model.respond_to?(:primary_key_explicit?) && @model.primary_key_explicit?
     end
 
     def bind_model_schema(types)
@@ -651,7 +662,7 @@ module ValueRecord
       else
         types
       end
-      if @model.respond_to?(:primary_key_explicit?) && @model.primary_key_explicit?
+      if primary_key_explicit?
         @model.bind_schema(@names, types: merged_types)
       else
         @model.bind_schema(@names, primary_key: @table_metadata.primary_key, types: merged_types)

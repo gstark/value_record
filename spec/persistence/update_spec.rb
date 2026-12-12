@@ -172,8 +172,9 @@ RSpec.describe ValueRecord::Persistence, ".update!" do
   end
 
   it "casts untyped edits against the target column before execution" do
-    User.fields(*User.table_metadata.column_names)
-    edited = user.with(company_id: "not-an-integer")
+    loaded = user
+    User.attribute_types = {}
+    edited = loaded.with(company_id: "not-an-integer")
     queries = capture do
       expect { User.update!(edited) }.to raise_error(ValueRecord::Types::CastError) { |error|
         expect(error.field).to eq(:company_id)

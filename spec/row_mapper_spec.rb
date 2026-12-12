@@ -146,7 +146,7 @@ RSpec.describe ValueRecord::RowMapper do
       expect(user.to_h).to eql(TestSupport::Fixtures.data.fetch(:users).first)
       expect(user.changes).to be_empty
       expect(model.primary_key).to eq(:email)
-      expect(model.attribute_types).to be_empty
+      expect(model.attribute_types.keys).to eq(table.column_names)
     end
 
     it "keeps selected NULLs and omits unselected fields in partial rows" do
