@@ -24,6 +24,7 @@ module ValueRecord
         table = relation.table
         manager = Arel::SelectManager.new(table)
         manager.project(table[Arel.star])
+        manager.distinct(true) if relation.distinct_value == true
         if relation.null_relation?
           manager.where(NULL_PREDICATE)
         elsif !relation.where_clause.empty?
@@ -31,6 +32,7 @@ module ValueRecord
         end
         manager.order(*relation.order_values) unless relation.order_values.empty?
         manager.take(relation.limit_value) unless relation.limit_value.nil?
+        manager.skip(relation.offset_value) unless relation.offset_value.nil?
         manager
       end
 

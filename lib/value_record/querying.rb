@@ -221,8 +221,24 @@ module ValueRecord
       all.order(*args, **kwargs)
     end
 
+    def reorder(*args, **kwargs)
+      all.reorder(*args, **kwargs)
+    end
+
+    def reverse_order
+      all.reverse_order
+    end
+
     def limit(value)
       all.limit(value)
+    end
+
+    def offset(value)
+      all.offset(value)
+    end
+
+    def distinct(value = true)
+      all.distinct(value)
     end
 
     def find(*ids)

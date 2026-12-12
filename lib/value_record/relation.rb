@@ -34,6 +34,7 @@ module ValueRecord
           copy.freeze
         when Arel::Attributes::Attribute
           copy = node.dup
+          copy.name = freeze_node(node.name)
           copy.relation = copy.relation.frozen? ? copy.relation : copy.relation.dup.freeze
           copy.freeze
         when Array
@@ -47,7 +48,7 @@ module ValueRecord
     end
     private_constant :NodeFreezer
 
-    QueryState = Data.define(:where_clause, :order_values, :limit_value, :null_relation) do
+    QueryState = Data.define(:where_clause, :order_values, :limit_value, :offset_value, :distinct_value, :null_relation) do
       def self.empty
         @empty ||= new(
           where_clause: WhereClause.empty,
@@ -57,16 +58,17 @@ module ValueRecord
         )
       end
 
-      def initialize(where_clause:, order_values:, limit_value:, null_relation: false)
+      def initialize(where_clause:, order_values:, limit_value:, offset_value: nil, distinct_value: nil, null_relation: false)
         unless where_clause.is_a?(WhereClause)
           raise ArgumentError, "where_clause must be a ValueRecord::Relation::WhereClause"
         end
         unless order_values.is_a?(Array)
           raise ArgumentError, "order_values must be an Array"
         end
-        valid_limit = limit_value.nil? || (limit_value.is_a?(Integer) && limit_value >= 0)
-        unless valid_limit
-          raise ArgumentError, "limit must be a non-negative Integer or nil"
+        validate_page_bound(:limit, limit_value)
+        validate_page_bound(:offset, offset_value)
+        unless distinct_value.nil? || distinct_value.equal?(true) || distinct_value.equal?(false)
+          raise ArgumentError, "distinct must be true or false"
         end
         unless null_relation == true || null_relation == false
           raise ArgumentError, "null_relation must be true or false"
@@ -77,8 +79,22 @@ module ValueRecord
           where_clause: where_clause,
           order_values: frozen_orders,
           limit_value: limit_value,
+          offset_value: offset_value,
+          distinct_value: distinct_value,
           null_relation: null_relation
         )
+      end
+
+      def distinct?
+        distinct_value == true
+      end
+
+      private
+
+      def validate_page_bound(name, value)
+        return if value.nil? || (value.is_a?(Integer) && value >= 0)
+
+        raise ArgumentError, "#{name} must be a non-negative Integer or nil"
       end
     end
 
@@ -140,6 +156,14 @@ module ValueRecord
       @state.limit_value
     end
 
+    def offset_value
+      @state.offset_value
+    end
+
+    def distinct_value
+      @state.distinct_value
+    end
+
     def null_relation?
       @state.null_relation
     end
@@ -167,8 +191,28 @@ module ValueRecord
       with_state(@state.with(order_values: @state.order_values + nodes))
     end
 
+    def reorder(*args, **kwargs)
+      with_state(@state.with(order_values: build_order_nodes(args, kwargs)))
+    end
+
+    def reverse_order
+      return order(resolve_primary_key! => :desc) if order_values.empty?
+
+      with_state(@state.with(order_values: order_values.map(&:reverse)))
+    end
+
     def limit(value)
       with_state(@state.with(limit_value: value))
+    end
+
+    def offset(value)
+      with_state(@state.with(offset_value: value))
+    end
+
+    def distinct(value = true)
+      raise ArgumentError, "distinct must be true or false" if value.nil?
+
+      with_state(@state.with(distinct_value: value))
     end
 
     def compiled_query
@@ -244,6 +288,8 @@ module ValueRecord
       parts << "where=#{@state.where_clause.predicates.size}" unless @state.where_clause.empty?
       parts << "order=#{@state.order_values.size}" unless @state.order_values.empty?
       parts << "limit=#{@state.limit_value.inspect}" unless @state.limit_value.nil?
+      parts << "offset=#{offset_value}" unless offset_value.nil?
+      parts << "distinct=#{distinct_value}" unless distinct_value.nil?
       parts << "none=true" if @state.null_relation
       "#<#{self.class} #{parts.join(" ")}>"
     end
@@ -346,6 +392,7 @@ module ValueRecord
         when Hash
           nodes.concat(build_hash_order_nodes(arg))
         when Arel::Nodes::Ordering
+          validate_ordering(arg)
           nodes << freeze_node(arg)
         else
           raise ArgumentError, "unsupported order argument: #{arg.inspect} (expected Symbol, Hash, or ValueRecord::Arel::Nodes::Ordering)"
@@ -360,10 +407,35 @@ module ValueRecord
       spec.map { |column, direction| build_order_node(column, direction) }
     end
 
+    def validate_ordering(node)
+      if node.is_a?(Arel::Nodes::NullsFirst) || node.is_a?(Arel::Nodes::NullsLast)
+        node = node.expr
+      end
+      unless node.is_a?(Arel::Nodes::Ascending) || node.is_a?(Arel::Nodes::Descending)
+        raise ArgumentError, "expected an ascending or descending order"
+      end
+
+      case node.expr
+      when Arel::Attributes::Attribute
+        validate_order_column(node.expr.name)
+      when String, Arel::Nodes::BoundSqlLiteral
+        raise ArgumentError, "raw SQL is not supported in order expressions"
+      end
+    end
+
+    def validate_order_column(column)
+      name = validate_column_name(column)
+      if column.is_a?(Arel::Nodes::SqlLiteral) || name == "*" || name.include?("\0") || name.strip.empty?
+        raise ArgumentError, "invalid order column: #{column.inspect}"
+      end
+
+      name
+    end
+
     def build_order_node(column, direction)
-      column_name = validate_column_name(column)
+      column_name = validate_order_column(column)
       normalized_direction = validate_order_direction(direction)
-      attribute = @table[column_name].freeze
+      attribute = @table[-column_name].freeze
 
       if normalized_direction == :asc
         attribute.asc.freeze
@@ -373,7 +445,7 @@ module ValueRecord
     end
 
     def validate_order_direction(direction)
-      unless direction.is_a?(Symbol) || direction.is_a?(String)
+      unless direction.is_a?(Symbol) || direction.instance_of?(String)
         raise ArgumentError, "invalid order direction: #{direction.inspect} (expected :asc or :desc)"
       end
 

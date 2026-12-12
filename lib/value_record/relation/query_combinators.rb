@@ -6,18 +6,23 @@ require "value_record/relation/where_clause"
 module ValueRecord
   class Relation
     module QueryCombinators
-      SUPPORTED_CLAUSES = %i[where order limit].freeze
+      SUPPORTED_CLAUSES = {
+        where: :where_clause,
+        order: :order_values,
+        limit: :limit_value,
+        offset: :offset_value,
+        distinct: :distinct_value
+      }.freeze
       STRUCTURAL_CLAUSES = {
         limit: :limit_value,
         order: :order_values,
         select: :select_values,
         offset: :offset_value,
-        distinct: :distinct_value,
+        distinct: :distinct?,
         joins: :joins_values,
         group: :group_values
       }.freeze
-      EMPTY_ARRAY = [].freeze
-      private_constant :SUPPORTED_CLAUSES, :STRUCTURAL_CLAUSES, :EMPTY_ARRAY
+      private_constant :SUPPORTED_CLAUSES, :STRUCTURAL_CLAUSES
 
       def none
         return self if null_relation?
@@ -58,15 +63,15 @@ module ValueRecord
 
         merged_where = freeze_where_clause(@state.where_clause.merge(other.where_clause))
         merged_orders = other.order_values.empty? ? @state.order_values : (@state.order_values + other.order_values)
-        merged_limit = other.limit_value.nil? ? @state.limit_value : other.limit_value
-        merged_null = null_relation? || other.null_relation?
 
         with_state(
           @state.with(
             where_clause: merged_where,
             order_values: merged_orders,
-            limit_value: merged_limit,
-            null_relation: merged_null
+            limit_value: other.limit_value || limit_value,
+            offset_value: other.offset_value || offset_value,
+            distinct_value: other.distinct_value.nil? ? distinct_value : other.distinct_value,
+            null_relation: null_relation? || other.null_relation?
           )
         )
       end
@@ -82,86 +87,48 @@ module ValueRecord
       end
 
       def unscope(*clauses)
-        if clauses.empty?
-          raise ArgumentError, "unscope requires at least one clause"
-        end
+        raise ArgumentError, "unscope requires at least one clause" if clauses.empty?
 
-        where_clause = @state.where_clause
-        order_values = @state.order_values
-        limit_value = @state.limit_value
-
-        clauses.each do |clause|
-          case clause
-          when Symbol
-            case clause
-            when :where
-              where_clause = WhereClause.empty
-            when :order
-              order_values = EMPTY_ARRAY
-            when :limit
-              limit_value = nil
-            else
-              raise ArgumentError, "unsupported unscope clause: #{clause.inspect} (expected :where, :order, or :limit)"
-            end
-          when Hash
-            if clause.empty?
-              raise ArgumentError, "unscope hash cannot be empty"
-            end
-
-            clause.each do |key, target|
-              unless key == :where
-                raise ArgumentError, "column-level unscope is only supported for :where, got #{key.inspect}"
-              end
-
-              columns = normalize_unscope_where_targets(target)
-              where_clause = where_clause.except(*columns)
-            end
-          else
-            raise ArgumentError, "unsupported unscope clause: #{clause.inspect} (expected :where, :order, :limit, or {where: ...})"
-          end
-        end
-
-        with_state(
-          @state.with(
-            where_clause: where_clause,
-            order_values: order_values,
-            limit_value: limit_value
-          )
-        )
+        without_clauses(clauses, :unscope)
       end
 
       def except(*clauses)
         return self if clauses.empty?
 
-        where_clause = @state.where_clause
-        order_values = @state.order_values
-        limit_value = @state.limit_value
-
-        clauses.each do |clause|
-          unless clause.is_a?(Symbol) && SUPPORTED_CLAUSES.include?(clause)
-            raise ArgumentError, "unsupported except clause: #{clause.inspect} (expected :where, :order, or :limit)"
-          end
-
-          case clause
-          when :where
-            where_clause = WhereClause.empty
-          when :order
-            order_values = EMPTY_ARRAY
-          when :limit
-            limit_value = nil
-          end
-        end
-
-        with_state(
-          @state.with(
-            where_clause: where_clause,
-            order_values: order_values,
-            limit_value: limit_value
-          )
-        )
+        without_clauses(clauses, :except)
       end
 
       private
+
+      def without_clauses(clauses, method_name)
+        changes = {}
+        clauses.each do |clause|
+          if method_name == :unscope && clause.is_a?(Hash)
+            where = changes.fetch(:where_clause, where_clause)
+            changes[:where_clause] = unscope_columns(where, clause)
+          else
+            reader = SUPPORTED_CLAUSES.fetch(clause) do
+              raise ArgumentError, "unsupported #{method_name} clause: #{clause.inspect} (expected one of #{SUPPORTED_CLAUSES.keys.inspect})"
+            end
+            changes[reader] = QueryState.empty.public_send(reader)
+          end
+        end
+
+        with_state(@state.with(**changes))
+      end
+
+      def unscope_columns(where, clause)
+        raise ArgumentError, "unscope hash cannot be empty" if clause.empty?
+
+        clause.each do |key, target|
+          unless key == :where
+            raise ArgumentError, "column-level unscope is only supported for :where, got #{key.inspect}"
+          end
+
+          where = where.except(*normalize_unscope_where_targets(target))
+        end
+        where
+      end
 
       def validate_combinable_relation!(other, method_name)
         unless other.is_a?(Relation)
