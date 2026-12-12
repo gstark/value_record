@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "value_record/associations/state"
 require "value_record/errors"
 require "value_record/value_freezer"
 
@@ -22,6 +23,9 @@ module ValueRecord
 
     EMPTY_CHANGES = {}.freeze
     private_constant :EMPTY_CHANGES
+
+    EMPTY_ASSOCIATIONS = {}.freeze
+    private_constant :EMPTY_ASSOCIATIONS
 
     EMPTY_TYPES = {}.freeze
     private_constant :EMPTY_TYPES
@@ -219,10 +223,19 @@ module ValueRecord
         members.each_with_object({}) { |key, hash| hash[key] = keyword.fetch(key, nil) }
       end
 
-      def allocate_record(attributes, baseline:, persisted:)
+      def allocate_record(attributes, baseline:, persisted:, loaded_associations: EMPTY_ASSOCIATIONS)
         instance = allocate
-        instance.send(:initialize_record, attributes, baseline, persisted)
+        instance.send(:initialize_record, attributes, baseline, persisted, loaded_associations)
         instance
+      end
+
+      def with_loaded_associations(record, loaded_map)
+        validate_record_instance!(record)
+        loaded = Associations::State.merge(self, record.instance_variable_get(:@loaded_associations), loaded_map)
+        allocate_record(record.instance_variable_get(:@attributes),
+          baseline: record.instance_variable_get(:@baseline),
+          persisted: record.instance_variable_get(:@persisted),
+          loaded_associations: loaded)
       end
 
       def from_read_row(attributes)
@@ -251,7 +264,7 @@ module ValueRecord
 
         attributes = record.instance_variable_get(:@attributes)
         baseline = record.instance_variable_get(:@baseline)
-        return record if attributes.equal?(baseline)
+        return record if attributes.equal?(baseline) && record.instance_variable_get(:@loaded_associations).empty?
 
         clean_attributes = baseline || attributes
         allocate_record(clean_attributes, baseline: clean_attributes, persisted: true)
@@ -323,6 +336,9 @@ module ValueRecord
         end
 
         (columns - existing).each do |added_key|
+          # These fields remain in the attribute hash without hiding association access.
+          next if added_key == :association || added_key == :loaded_associations
+
           mod.define_method(added_key) do
             return @attributes[added_key] if @attributes.key?(added_key)
 
@@ -332,7 +348,18 @@ module ValueRecord
       end
     end
 
-    attr_reader :changes, :members
+    attr_reader :changes, :loaded_associations, :members
+
+    def association_loaded?(name)
+      @loaded_associations.key?(Associations::State.reflection!(self.class, name).name)
+    end
+
+    def association(name)
+      reflection = Associations::State.reflection!(self.class, name)
+      @loaded_associations.fetch(reflection.name) do
+        raise Associations::AssociationNotLoadedError, "association #{reflection.name.inspect} is not loaded on #{self.class}"
+      end
+    end
 
     def persisted?
       @persisted
@@ -363,7 +390,9 @@ module ValueRecord
       end
 
       next_attributes = @attributes.merge(normalized).freeze
-      self.class.send(:allocate_record, next_attributes, baseline: @baseline, persisted: @persisted)
+      loaded = Associations::State.after_update(self.class, @loaded_associations, @attributes, normalized)
+      self.class.send(:allocate_record, next_attributes,
+        baseline: @baseline, persisted: @persisted, loaded_associations: loaded)
     end
 
     def changed?(attribute = nil)
@@ -392,8 +421,7 @@ module ValueRecord
     end
 
     def ==(other)
-      # History metadata (@baseline, @changes, @persisted) is intentionally excluded so
-      # value equality depends only on class identity and public attributes.
+      # History and loaded associations do not contribute to value equality.
       other.instance_of?(self.class) && @attributes == other.instance_variable_get(:@attributes)
     end
 
@@ -407,8 +435,9 @@ module ValueRecord
 
     def inspect
       label = self.class.name || self.class.inspect
-      pairs = @attributes.map { |key, value| "#{key}=#{value.inspect}" }.join(", ")
-      pairs.empty? ? "#<#{label}>" : "#<#{label} #{pairs}>"
+      pairs = @attributes.map { |key, value| "#{key}=#{value.inspect}" }
+      pairs << "loaded_associations=#{@loaded_associations.keys.inspect}" unless @loaded_associations.empty?
+      pairs.empty? ? "#<#{label}>" : "#<#{label} #{pairs.join(", ")}>"
     end
     alias_method :to_s, :inspect
 
@@ -442,7 +471,8 @@ module ValueRecord
       @attributes.key?(method_name) || super
     end
 
-    def initialize_record(attributes, baseline, persisted)
+    def initialize_record(attributes, baseline, persisted, loaded_associations)
+      @loaded_associations = loaded_associations
       @attributes = attributes
       @members = @attributes.keys.freeze
       @baseline = baseline

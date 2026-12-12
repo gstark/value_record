@@ -351,6 +351,7 @@ RSpec.describe ValueRecord::Record do
         :==, :eql?, :hash, :inspect, :to_s,
         :members, :to_h, :deconstruct, :deconstruct_keys,
         :persisted?, :new_record?, :respond_to?,
+        :association, :association_loaded?, :loaded_associations,
         :with, :changes, :changed?
       )
     end
