@@ -32,11 +32,15 @@ module ValueRecord
       return @pool.with_connection(&block) if owned?
       raise ArgumentError, "A block is required" unless block
 
-      acquire
-      begin
-        yield @connection
+      acquired = false
+      Thread.handle_interrupt(Object => :never) do
+        acquire
+        acquired = true
+        Thread.handle_interrupt(Object => :immediate) do
+          yield @connection
+        end
       ensure
-        release
+        release if acquired
       end
     end
 
@@ -55,7 +59,7 @@ module ValueRecord
     end
 
     def held_by_current_thread?
-      owned? ? @pool.held_by_current_thread? : @mutex.synchronize { @owner == Thread.current }
+      owned? ? @pool.held_by_current_thread? : @mutex.synchronize { @owner == Fiber.current }
     end
 
     def inspect
@@ -66,14 +70,19 @@ module ValueRecord
     private
 
     def acquire
+      owner = Fiber.current
       @mutex.synchronize do
-        @available.wait(@mutex) while @owner && @owner != Thread.current && !@closed && !disconnected?
+        while @owner && @owner != owner && !@closed && !disconnected?
+          Thread.handle_interrupt(Object => :immediate) do
+            @available.wait(@mutex)
+          end
+        end
         if @closed || disconnected?
           @available.broadcast
           raise ConnectionClosedError, "Borrowed connection is closed"
         end
 
-        @owner = Thread.current
+        @owner = owner
         @depth += 1
       end
     end

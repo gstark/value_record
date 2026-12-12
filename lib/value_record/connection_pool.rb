@@ -12,35 +12,44 @@ module ValueRecord
       @idle = []
       @owners = {}
       @closed = false
+      @pid = Process.pid
     end
 
     def with_connection
       raise ArgumentError, "A block is required" unless block_given?
 
+      owner = Fiber.current
       current = @mutex.synchronize do
+        reset_on_fork!
         ensure_open!
-        @owners[Thread.current]
+        @owners[owner]
       end
       # Only the outer call owns the matching checkin.
       return yield current if current
 
-      # Reserve capacity before doing driver I/O outside the lock.
-      connection = reserve
-      begin
-        if connection && !usable?(connection)
-          discard(connection)
-          connection = nil
-        end
-        connection ||= open_connection
-        raise ConnectionError, "Connector returned no connection" unless connection
+      connection = nil
+      reserved = false
+      Thread.handle_interrupt(Object => :never) do
+        # Reserve capacity before doing driver I/O outside the lock.
+        connection = reserve(owner)
+        reserved = true
+        Thread.handle_interrupt(Object => :immediate) do
+          if connection && !usable?(connection)
+            discard(connection)
+            connection = nil
+          end
+          connection ||= open_connection
+          raise ConnectionError, "Connector returned no connection" unless connection
 
-        @mutex.synchronize do
-          ensure_open!
-          @owners[Thread.current] = connection
+          @mutex.synchronize do
+            reset_on_fork!
+            ensure_open!
+            @owners[owner] = connection
+          end
+          yield connection
         end
-        yield connection
       ensure
-        checkin(connection)
+        checkin(connection, owner) if reserved
       end
     end
 
@@ -49,11 +58,15 @@ module ValueRecord
     end
 
     def held_by_current_thread?
-      @mutex.synchronize { !@owners[Thread.current].nil? }
+      @mutex.synchronize do
+        reset_on_fork!
+        !@owners[Fiber.current].nil?
+      end
     end
 
     def close
       idle = @mutex.synchronize do
+        reset_on_fork!
         @closed = true
         @available.broadcast
         @idle.shift(@idle.size)
@@ -68,6 +81,7 @@ module ValueRecord
 
     def stats
       @mutex.synchronize do
+        reset_on_fork!
         checked_out = @owners.count { |_, connection| connection }
         {size: @idle.size + checked_out, checked_out:,
          idle: @idle.size, pool_size: @config.pool_size}.freeze
@@ -81,8 +95,19 @@ module ValueRecord
 
     private
 
-    def reserve
+    def reset_on_fork!
+      return if @pid == Process.pid
+
+      # Never close inherited parent PG::Connection sockets in the child; drop references only.
+      @pid = Process.pid
+      @idle.clear
+      @owners.clear
+      @available = ConditionVariable.new
+    end
+
+    def reserve(owner)
       @mutex.synchronize do
+        reset_on_fork!
         deadline = monotonic_time + @config.checkout_timeout
         loop do
           ensure_open!
@@ -91,17 +116,31 @@ module ValueRecord
           remaining = deadline - monotonic_time
           raise ConnectionTimeoutError, "Connection checkout timed out" if remaining <= 0
 
-          @available.wait(@mutex, remaining)
+          Thread.handle_interrupt(Object => :immediate) do
+            @available.wait(@mutex, remaining)
+          end
+          reset_on_fork!
         end
-        @owners[Thread.current] = nil
+        @owners[owner] = nil
         @idle.pop
       end
     end
 
-    def checkin(connection)
-      reusable = connection && usable?(connection)
+    def checkin(connection, owner)
+      reusable = false
+      if connection
+        Thread.handle_interrupt(Object => :immediate) do
+          reusable = usable?(connection)
+        rescue Exception # standard:disable Lint/RescueException
+          reusable = false
+        end
+      end
       @mutex.synchronize do
-        @owners.delete(Thread.current)
+        if @pid != Process.pid
+          reset_on_fork!
+          return
+        end
+        @owners.delete(owner)
         reusable = false if @closed
         @idle << connection if reusable
         @available.signal

@@ -246,12 +246,15 @@ RSpec.describe ValueRecord::Adapter do
         expect(borrowed.execute("SELECT $1::int AS a", [3], preparable: true).rows).to eq([[3]])
 
         names = connection.exec("SELECT name FROM pg_prepared_statements ORDER BY name").column_values(0)
-        expect(names).to eq(%w[vr_1 vr_2])
+        expect(names.length).to eq(2)
+        expect(names).to all(match(/\Avr_\d+_[12]\z/))
+        prefix = names.first.sub(/_1\z/, "")
+        expect(names).to eq(["#{prefix}_1", "#{prefix}_2"])
 
-        # Third distinct statement evicts vr_2 (LRU) because vr_1 was just used.
+        # Third distinct statement evicts _2 (LRU) because _1 was just used.
         expect(borrowed.execute("SELECT $1::int AS c", [4], preparable: true).rows).to eq([[4]])
         names_after_eviction = connection.exec("SELECT name FROM pg_prepared_statements ORDER BY name").column_values(0)
-        expect(names_after_eviction).to eq(%w[vr_1 vr_3])
+        expect(names_after_eviction).to eq(["#{prefix}_1", "#{prefix}_3"])
 
         borrowed.close
         expect(connection.exec("SELECT name FROM pg_prepared_statements").ntuples).to eq(0)

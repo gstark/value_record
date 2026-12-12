@@ -18,82 +18,88 @@ module ValueRecord
       STAR = Arel.star.freeze
       NULL_PREDICATE = Arel::Nodes::In.new(Arel::Nodes::SqlLiteral.new("1").freeze, [].freeze).freeze
       class PointTemplateCache
+        CACHE_LIMIT = 32
+        Entry = Data.define(:pk, :pk_codec, :mapper, :find_sql, :first_sql, :take_sql)
+        private_constant :CACHE_LIMIT, :Entry
+
         def initialize
-          @model = nil
-          @table_name = nil
-          @metadata = nil
-          @registry = nil
-          @pk = nil
-          @pk_codec = nil
-          @mapper = nil
-          @find_sql = nil
-          @first_sql = nil
-          @take_sql = nil
+          @entries = {}.freeze
           @mutex = Mutex.new
         end
 
         def resolve_find(model, table, metadata, registry, compiler)
-          ensure_context(model, table, metadata, registry)
-          return nil unless @pk && @pk_codec
+          entry = fetch_entry(model, table, metadata, registry)
+          return nil unless entry.pk && entry.pk_codec
 
-          sql = @find_sql
+          sql = entry.find_sql
           unless sql
-            bind = Arel::Nodes::BindParam.new(Arel::BindValue.wrap(1, name: @pk))
-            sql = compiler.compile(table.from.project(table[STAR]).where(table[@pk].eq(bind)).take(1)).sql
-            @find_sql = sql
+            bind = Arel::Nodes::BindParam.new(Arel::BindValue.wrap(1, name: entry.pk))
+            sql = compiler.compile(table.from.project(table[STAR]).where(table[entry.pk].eq(bind)).take(1)).sql
+            entry = update_entry(model, table, metadata, registry) { |current| current.with(find_sql: sql) }
           end
-          [@pk, @pk_codec, sql, @mapper]
+          [entry.pk, entry.pk_codec, entry.find_sql, entry.mapper]
         end
 
         def resolve_first(model, table, metadata, registry, compiler)
-          ensure_context(model, table, metadata, registry)
-          return nil unless @pk
+          entry = fetch_entry(model, table, metadata, registry)
+          return nil unless entry.pk
 
-          sql = @first_sql
+          sql = entry.first_sql
           unless sql
-            sql = compiler.compile(table.from.project(table[STAR]).order(table[@pk].asc).take(1)).sql
-            @first_sql = sql
+            sql = compiler.compile(table.from.project(table[STAR]).order(table[entry.pk].asc).take(1)).sql
+            entry = update_entry(model, table, metadata, registry) { |current| current.with(first_sql: sql) }
           end
-          [sql, @mapper]
+          [entry.first_sql, entry.mapper]
         end
 
         def resolve_take(model, table, metadata, registry, compiler)
-          ensure_context(model, table, metadata, registry)
-          sql = @take_sql
+          entry = fetch_entry(model, table, metadata, registry)
+          sql = entry.take_sql
           unless sql
             sql = compiler.compile(table.from.project(table[STAR]).take(1)).sql
-            @take_sql = sql
+            entry = update_entry(model, table, metadata, registry) { |current| current.with(take_sql: sql) }
           end
-          [sql, @mapper]
+          [entry.take_sql, entry.mapper]
         end
 
         private
 
-        def ensure_context(model, table, metadata, registry)
-          if @model.equal?(model) && @table_name == table.name &&
-              @metadata.equal?(metadata) && @registry.equal?(registry)
-            return
+        def cache_key(model, table, metadata, registry)
+          [model.object_id, table.name, metadata.object_id, registry.object_id].freeze
+        end
+
+        def fetch_entry(model, table, metadata, registry)
+          key = cache_key(model, table, metadata, registry)
+          if (cached = @entries[key])
+            return cached
           end
 
           @mutex.synchronize do
-            if @model.equal?(model) && @table_name == table.name &&
-                @metadata.equal?(metadata) && @registry.equal?(registry)
-              return
-            end
-
-            pk = metadata.primary_key
-            pk_col = pk ? metadata.column(pk) : nil
-            @model = model
-            @table_name = table.name
-            @metadata = metadata
-            @registry = registry
-            @pk = pk
-            @pk_codec = pk_col ? registry.for_column(pk_col) : nil
-            @mapper = RowMapper.cached(model:, table_metadata: metadata, registry:, mode: :record)
-            @find_sql = nil
-            @first_sql = nil
-            @take_sql = nil
+            @entries[key] || store_entry(key, build_entry(model, metadata, registry))
           end
+        end
+
+        def update_entry(model, table, metadata, registry)
+          key = cache_key(model, table, metadata, registry)
+          @mutex.synchronize do
+            current = @entries[key] || build_entry(model, metadata, registry)
+            store_entry(key, yield(current))
+          end
+        end
+
+        def build_entry(model, metadata, registry)
+          pk = metadata.primary_key
+          pk_col = pk ? metadata.column(pk) : nil
+          pk_codec = pk_col ? registry.for_column(pk_col) : nil
+          mapper = RowMapper.cached(model:, table_metadata: metadata, registry:, mode: :record)
+          Entry.new(pk:, pk_codec:, mapper:, find_sql: nil, first_sql: nil, take_sql: nil)
+        end
+
+        def store_entry(key, entry)
+          next_entries = (@entries.size >= CACHE_LIMIT) ? {} : @entries.dup
+          next_entries[key] = entry
+          @entries = next_entries.freeze
+          entry
         end
       end
       private_constant :EMPTY_BINDS, :EMPTY_RESULT, :EMPTY_SQL, :NULL_PREDICATE, :PointTemplateCache, :STAR

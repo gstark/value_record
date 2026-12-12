@@ -40,28 +40,33 @@ module ValueRecord
           owner = false
           bypass_generation = nil
 
-          @mutex.synchronize do
-            return @entries[key] if @entries.key?(key)
+          Thread.handle_interrupt(Object => :never) do
+            @mutex.synchronize do
+              return @entries[key] if @entries.key?(key)
 
-            if (existing = @in_flight[key])
-              if @introspector.respond_to?(:connection_held?) && @introspector.connection_held?
-                # Current thread already owns a connection (e.g. borrowed connection or pool_size=1).
-                # Waiting on another thread's flight would AB-BA deadlock if that thread awaits our connection.
-                bypass_generation = @generation
+              if (existing = @in_flight[key])
+                if @introspector.respond_to?(:connection_held?) && @introspector.connection_held?
+                  # Current fiber already owns a connection (e.g. borrowed connection or pool_size=1).
+                  # Waiting on another flight would AB-BA deadlock if that flight awaits our connection.
+                  bypass_generation = @generation
+                else
+                  flight = existing
+                  # Wait on a per-key condition so lookups for other tables proceed concurrently.
+                  Thread.handle_interrupt(Object => :immediate) do
+                    flight.condition.wait(@mutex) until flight.done
+                  end
+                end
               else
-                flight = existing
-                # Wait on a per-key condition so lookups for other tables proceed concurrently.
-                flight.condition.wait(@mutex) until flight.done
+                flight = Flight.new(ConditionVariable.new, @generation, false, false, nil, nil)
+                @in_flight[key] = flight
+                owner = true
               end
-            else
-              flight = Flight.new(ConditionVariable.new, @generation, false, false, nil, nil)
-              @in_flight[key] = flight
-              owner = true
             end
+
+            return execute_flight(key, resolved_schema, name, normalized_pk, flight) if owner
           end
 
           return fetch_direct(key, resolved_schema, name, normalized_pk, bypass_generation) unless bypass_generation.nil?
-          return execute_flight(key, resolved_schema, name, normalized_pk, flight) if owner
           raise flight.error if flight.error
           return flight.value if flight.completed
         end
@@ -142,7 +147,9 @@ module ValueRecord
         error = nil
 
         begin
-          metadata = @introspector.inspect_table(name, schema: resolved_schema, primary_key: normalized_pk)
+          metadata = Thread.handle_interrupt(Object => :immediate) do
+            @introspector.inspect_table(name, schema: resolved_schema, primary_key: normalized_pk)
+          end
           completed = true
           metadata
         # Catch all exceptions so waiting threads are always woken and never deadlock.
