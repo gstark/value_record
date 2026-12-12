@@ -25,18 +25,6 @@ module ValueRecord
           @caches[adapter] ||= Schema::Cache.for_adapter(adapter)
         end
       end
-
-      def self.explicit_for(model)
-        current = model
-        while current
-          if current.instance_variable_defined?(:@schema_cache)
-            return current.instance_variable_get(:@schema_cache)
-          end
-
-          current = current.respond_to?(:superclass) ? current.superclass : nil
-        end
-        nil
-      end
     end
     private_constant :SchemaCacheStore
 
@@ -60,7 +48,7 @@ module ValueRecord
         end
 
         @registry = model.type_registry
-        cache = SchemaCacheStore.explicit_for(model) || SchemaCacheStore.for_adapter(@adapter)
+        cache = model.schema_cache || SchemaCacheStore.for_adapter(@adapter)
         @table = cache.fetch(@table_name)
         validate_locking_column! if locking_column
       end
@@ -256,13 +244,19 @@ module ValueRecord
     end
 
     def schema_cache
-      explicit = SchemaCacheStore.explicit_for(self)
-      return explicit unless explicit.nil?
+      return @schema_cache if defined?(@schema_cache) && !@schema_cache.nil?
 
-      resolved_adapter = adapter
-      return nil if resolved_adapter.nil?
+      if defined?(@adapter)
+        return nil if @adapter.nil?
 
-      SchemaCacheStore.for_adapter(resolved_adapter)
+        return SchemaCacheStore.for_adapter(@adapter)
+      end
+
+      if respond_to?(:superclass) && superclass.respond_to?(:schema_cache)
+        return superclass.schema_cache
+      end
+
+      nil
     end
 
     def schema_cache=(value)

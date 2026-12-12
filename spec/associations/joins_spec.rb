@@ -73,7 +73,7 @@ RSpec.describe "Direct association joins" do
       expect { User.joins(invalid) }.to raise_error(ArgumentError)
     end
     expect { User.left_joins(:missing) }.to raise_error(ValueRecord::Associations::UnknownAssociationError, /missing.*User/)
-    plain = Class.new(ValueRecord::Record).extend(ValueRecord::Querying)
+    plain = Class.new.extend(ValueRecord::Querying)
     plain.table_name = :users
     expect { plain.joins(:posts) }.to raise_error(ArgumentError, /association/)
   end
