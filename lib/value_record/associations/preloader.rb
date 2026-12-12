@@ -166,11 +166,12 @@ module ValueRecord
         return EMPTY_COLLECTION if keys.empty?
 
         target_class = queryable_target_class(reflection)
-        order_pk = target_primary_key(target_class)
+        base_relation = target_relation(reflection, target_class)
+        order_pk = target_primary_key(reflection, target_class)
 
         fetched = []
         keys.each_slice(@batch_size) do |batch|
-          relation = target_class.where(target_key => batch)
+          relation = base_relation.where(target_key => batch)
           relation = relation.order(order_pk => :asc) if order_pk
           fetched.concat(relation.to_a)
         end
@@ -181,9 +182,10 @@ module ValueRecord
         return [{}, equivalence] if keys.empty?
 
         target_class = queryable_target_class(reflection)
+        base_relation = target_relation(reflection, target_class)
         index = {}
         keys.each_slice(@batch_size) do |batch|
-          rows = target_class.where(target_key => batch).to_a
+          rows = base_relation.where(target_key => batch).to_a
           if equivalence.nil? && !rows.empty?
             equivalence = join_key_equivalence(reflection, owner_key, target_key)
           end
@@ -201,7 +203,7 @@ module ValueRecord
 
       def join_key_equivalence(reflection, owner_key, target_key)
         owner_type = safe_column_type(reflection.owner_class, owner_key)
-        target_type = safe_column_type(reflection.target_class, target_key)
+        target_type = safe_column_type(reflection.target_class, target_key, table_name: reflection.table_name)
         return :citext if owner_type == "citext" || target_type == "citext"
         return :bpchar if owner_type == "bpchar" || target_type == "bpchar"
 
@@ -223,9 +225,16 @@ module ValueRecord
         result
       end
 
-      def safe_column_type(model, column_name)
-        return nil unless model.respond_to?(:table_metadata)
+      def safe_column_type(model, column_name, table_name: nil)
         return nil if model.respond_to?(:adapter) && model.adapter.nil?
+
+        if table_name && model.respond_to?(:table_name) && table_name != model.table_name.to_s
+          return nil unless model.respond_to?(:schema_cache) && model.schema_cache
+
+          return model.schema_cache.fetch(table_name)&.column(column_name)&.type_name
+        end
+
+        return nil unless model.respond_to?(:table_metadata)
 
         model.table_metadata&.column(column_name)&.type_name
       rescue Schema::SchemaError, ConfigurationError
@@ -252,12 +261,36 @@ module ValueRecord
         target_class
       end
 
-      def target_primary_key(target_class)
+      def target_relation(reflection, target_class)
+        return target_class unless target_class.respond_to?(:table_name)
+        return target_class if reflection.table_name == target_class.table_name.to_s
+
+        table = Arel::Table.new(reflection.table_name).freeze
+        executor = target_class.respond_to?(:query_executor) ? target_class.query_executor : nil
+        predicate_builder = build_override_predicate_builder(target_class, table, reflection.table_name)
+        Relation.new(target_class, table:, executor:, predicate_builder:)
+      end
+
+      def build_override_predicate_builder(target_class, table, table_name)
+        return nil unless target_class.respond_to?(:schema_cache) && target_class.schema_cache
+
+        pk_override = target_class.respond_to?(:schema_primary_key_override, true) ? target_class.send(:schema_primary_key_override) : nil
+        metadata = target_class.schema_cache.fetch(table_name, primary_key: pk_override)
+        registry = target_class.respond_to?(:type_registry) ? target_class.type_registry : Types.default_registry
+        attribute_types = target_class.respond_to?(:explicit_attribute_types) ? target_class.explicit_attribute_types : nil
+        Relation::PredicateBuilder.new(table, metadata, type_registry: registry, attribute_types:)
+      end
+
+      def target_primary_key(reflection, target_class)
         pk = target_class.respond_to?(:primary_key) ? target_class.primary_key : nil
         return nil if pk.nil? || pk == false
 
-        if target_class.respond_to?(:schema_cache) && !target_class.schema_cache.nil? && target_class.respond_to?(:table_metadata)
-          return target_class.table_metadata.primary_key
+        if target_class.respond_to?(:schema_cache) && !target_class.schema_cache.nil?
+          if target_class.respond_to?(:table_name) && reflection.table_name != target_class.table_name.to_s
+            pk_override = target_class.respond_to?(:schema_primary_key_override, true) ? target_class.send(:schema_primary_key_override) : nil
+            return target_class.schema_cache.fetch(reflection.table_name, primary_key: pk_override).primary_key
+          end
+          return target_class.table_metadata.primary_key if target_class.respond_to?(:table_metadata)
         end
 
         pk

@@ -77,8 +77,8 @@ module ValueRecord
       def build(existing, associations, type)
         joins = existing.dup
         by_path = joins.each_with_object({}) { |join, map| map[join.path] = join }
-        used_names = {@table.name => true}
-        joins.each { |join| used_names[join.effective_name] = true }
+        used_names = {correlation_name(@table.name) => true}
+        joins.each { |join| used_names[correlation_name(join.effective_name)] = true }
 
         associations.each do |spec|
           walk_spec(spec, @model, EMPTY_PATH, @table, type, joins, by_path, used_names)
@@ -92,8 +92,8 @@ module ValueRecord
 
         joins = existing.dup
         by_path = joins.each_with_object({}) { |join, map| map[join.path] = join }
-        used_names = {@table.name => true}
-        joins.each { |join| used_names[join.effective_name] = true }
+        used_names = {correlation_name(@table.name) => true}
+        joins.each { |join| used_names[correlation_name(join.effective_name)] = true }
 
         additions.each do |join|
           if (current = by_path[join.path])
@@ -108,7 +108,7 @@ module ValueRecord
           resolved = (table == join.table && parent == join.parent) ? join : join.with(table:, parent:)
           joins << resolved
           by_path[resolved.path] = resolved
-          used_names[resolved.effective_name] = true
+          used_names[correlation_name(resolved.effective_name)] = true
         end
 
         joins.freeze
@@ -161,7 +161,7 @@ module ValueRecord
         join = Join.new(path:, type:, table: target, parent: parent_table, **reflection.join_keys)
         joins << join
         by_path[path] = join
-        used_names[join.effective_name] = true
+        used_names[correlation_name(join.effective_name)] = true
         [join, reflection]
       end
 
@@ -179,7 +179,7 @@ module ValueRecord
 
       def resolve_combined_table(join, parent, used_names)
         target_name = join.table_name
-        return Arel::Table.new(-target_name).freeze unless used_names.key?(target_name)
+        return Arel::Table.new(-target_name).freeze unless used_names.key?(correlation_name(target_name))
 
         reflection = reflection_for_path(join.path)
         allocate_table(target_name, reflection, parent, used_names)
@@ -187,10 +187,16 @@ module ValueRecord
 
       def allocate_table(target_name, reflection, parent_table, used_names)
         base_table = Arel::Table.new(-target_name).freeze
-        return base_table unless used_names.key?(target_name)
+        return base_table unless used_names.key?(correlation_name(target_name))
 
         alias_name = allocate_alias(reflection, parent_table, used_names)
         Arel::Nodes::TableAlias.new(base_table, -alias_name).freeze
+      end
+
+      def correlation_name(name)
+        str = name.to_s
+        dot = str.rindex(".")
+        dot ? str[(dot + 1)..] : str
       end
 
       def allocate_alias(reflection, parent_table, used_names)

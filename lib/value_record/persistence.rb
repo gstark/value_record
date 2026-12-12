@@ -76,9 +76,9 @@ module ValueRecord
 
       def primary_key_not_unique?
         pk = table.primary_key
-        return false unless pk && !table.view?
+        return false unless pk
 
-        table.column(pk)&.unique == false
+        table.view? || table.column(pk)&.unique == false
       end
 
       def with_single_row_guard(&block)
@@ -166,8 +166,8 @@ module ValueRecord
 
       def bind(name, value, assignment: true)
         codec = assignment ? insert_codec!(name) : Types.codec_for_model_column(@model, column!(name), registry)
-        coerced = cast_value(codec, value, name)
-        Arel::BindValue.new(name: name.is_a?(Symbol) ? name.name : name.to_s, value: coerced, type: codec)
+        coerced, bind_type = Types.prepare_bind(codec, value, field: name)
+        Arel::BindValue.new(name: name.is_a?(Symbol) ? name.name : name.to_s, value: coerced, type: bind_type)
       end
 
       private

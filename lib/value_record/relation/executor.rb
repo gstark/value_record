@@ -231,10 +231,9 @@ module ValueRecord
         return :missing_pk unless resolved
 
         pk, pk_codec, find_sql, mapper = resolved
-        cast = pk_codec.cast(id, field: pk)
-        return :fallback if cast.nil?
+        bound = Types.serialize_once(pk_codec, id, field: pk)
+        return :fallback if bound.nil?
 
-        bound = pk_codec.serialize(cast, field: pk)
         execute_mapped(find_sql, [bound], mapper, preparable: true, reload_table: relation.table.name, model: target_model).first
       end
 

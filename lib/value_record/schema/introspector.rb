@@ -15,7 +15,7 @@ module ValueRecord
         SELECT n.nspname, c.relname, c.relkind, a.attname, a.attnum,
                a.atttypid::bigint AS oid, a.atttypmod, a.attndims, t.typname,
                pg_catalog.format_type(a.atttypid, a.atttypmod) AS sql_type,
-               pg_catalog.format_type(a.atttypid, NULL) AS base_sql_type,
+               pg_catalog.format_type(a.atttypid, -1) AS base_sql_type,
                NOT a.attnotnull AS nullable, a.attidentity, a.attgenerated,
                pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS expression,
                pk.ordinality AS key_position,

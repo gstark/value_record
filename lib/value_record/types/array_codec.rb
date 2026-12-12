@@ -75,7 +75,7 @@ module ValueRecord
           map_leaves(value) { |item| cast_leaf(item, field:) }
         end
 
-        if json_element? && coerced.is_a?(Array)
+        if json_element? && coerced.is_a?(Array) && !coerced.empty?
           depth = effective_json_pg_depth(value)
           if depth > 1
             return DimensionalArray.new(ValueFreezer.freeze_copy(coerced), pg_dimensions: depth)
@@ -102,7 +102,7 @@ module ValueRecord
           parsed = parse_pg_array(value, field:)
           validate_rectangular!(parsed, field:)
           mapped = map_leaves(parsed) { |item| deserialize_leaf(item, field:) }
-          if json_element?
+          if json_element? && !mapped.empty?
             pg_depth = parsed_nesting_depth(parsed)
             if pg_depth > 1
               return DimensionalArray.new(ValueFreezer.freeze_copy(mapped), pg_dimensions: pg_depth)
@@ -113,7 +113,7 @@ module ValueRecord
           raise CastError.new(type_name:, field:)
         end
 
-        if json_element? && value.is_a?(DimensionalArray) && value.pg_dimensions > 1
+        if json_element? && value.is_a?(DimensionalArray) && value.pg_dimensions > 1 && !decoded.empty?
           return DimensionalArray.new(ValueFreezer.freeze_copy(decoded), pg_dimensions: value.pg_dimensions)
         end
 

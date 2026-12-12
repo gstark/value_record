@@ -460,6 +460,7 @@ module ValueRecord
         end
 
         def visit_Arel_Nodes_SqlLiteral(o, collector)
+          return collector << "*" if @bind_literals && o.to_s == "*"
           return visit_write_value(o, collector) if @bind_literals
 
           collector.preparable = false

@@ -458,8 +458,7 @@ module ValueRecord
 
         bd = BigDecimal(str)
         if type_modifier.is_a?(Integer) && type_modifier > 4
-          scale = (type_modifier - 4) & 0xFFFF
-          scale -= 0x10000 if scale >= 0x8000
+          scale = (((type_modifier - 4) & 0x7ff) ^ 1024) - 1024
           bd = bd.round(scale, BigDecimal::ROUND_HALF_UP)
         end
         bd.zero? ? BigDecimal(0) : bd

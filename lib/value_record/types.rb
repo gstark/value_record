@@ -79,6 +79,8 @@ module ValueRecord
     private_constant :BUILTIN_CODEC_CLASSES
 
     class CastOverrideCodec
+      attr_reader :base_codec
+
       def initialize(caster, base_codec)
         @caster = caster
         @base_codec = base_codec
@@ -100,7 +102,16 @@ module ValueRecord
         cast(@base_codec.deserialize(value, field:), field:)
       end
     end
-    private_constant :CastOverrideCodec
+    PreSerializedCodec = Data.define(:codec, :encoded_value) do
+      def serialize(_value, field: nil)
+        encoded_value
+      end
+
+      def unboundable?(value)
+        codec.respond_to?(:unboundable?) && codec.unboundable?(value)
+      end
+    end
+    private_constant :CastOverrideCodec, :PreSerializedCodec
 
     def self.default_registry
       DEFAULT_REGISTRY
@@ -123,6 +134,53 @@ module ValueRecord
       return override if override.respond_to?(:serialize)
 
       CastOverrideCodec.new(override, registry.for_column(column))
+    end
+
+    def self.bind_type_for_codec(codec)
+      codec.instance_of?(CastOverrideCodec) ? codec.base_codec : codec
+    end
+
+    def self.prepare_bind(codec, value, field:)
+      if trusted_builtin_codec?(codec)
+        return [codec.cast(value, field:), codec]
+      end
+      if codec.instance_of?(CastOverrideCodec)
+        return [codec.cast(value, field:), codec.base_codec]
+      end
+      if codec.respond_to?(:serialize)
+        encoded = call_codec_method(codec, :serialize, value, field:)
+        coerced = if encoded.nil?
+          nil
+        elsif codec.respond_to?(:deserialize)
+          call_codec_method(codec, :deserialize, encoded, field:)
+        else
+          encoded
+        end
+        return [coerced, PreSerializedCodec.new(codec:, encoded_value: encoded)]
+      end
+
+      [call_codec_method(codec, :cast, value, field:), codec]
+    end
+
+    def self.serialize_once(codec, value, field:)
+      return codec.serialize(value, field:) if trusted_builtin_codec?(codec)
+      return codec.serialize(value, field:) if codec.instance_of?(CastOverrideCodec)
+
+      call_codec_method(codec, :serialize, value, field:)
+    end
+
+    def self.call_codec_method(codec, method_name, value, field:)
+      if codec.is_a?(Codec) || codec_accepts_field_keyword?(codec, method_name)
+        codec.public_send(method_name, value, field:)
+      else
+        codec.public_send(method_name, value)
+      end
+    end
+
+    def self.codec_accepts_field_keyword?(codec, method_name)
+      codec.method(method_name).parameters.any? do |type, name|
+        type == :keyrest || ((type == :key || type == :keyreq) && name == :field)
+      end
     end
   end
 end

@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "value_record/value_freezer"
+
 module ValueRecord
   module Arel
     # Immutable local bind carrier replacing ActiveModel::Attribute in AST BindParam nodes.
@@ -18,6 +20,18 @@ module ValueRecord
 
       def initialize(value:, name: nil, type: nil)
         super
+      end
+
+      def eql?(other)
+        other.instance_of?(self.class) &&
+          name.eql?(other.name) &&
+          type.eql?(other.type) &&
+          ValueEquality.eql?(value, other.value)
+      end
+      alias_method :==, :eql?
+
+      def hash
+        [self.class, name, type, ValueEquality.hash_value(value)].hash
       end
 
       def value_for_database

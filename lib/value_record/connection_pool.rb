@@ -43,6 +43,7 @@ module ValueRecord
 
       owner_token = OwnerToken.new(Thread.current)
       owner_id = owner_token.object_id
+      checkout_pid = Process.pid
       connection = nil
       reserved = false
       previous_owners = Fiber[:value_record_owners]
@@ -68,7 +69,7 @@ module ValueRecord
         end
       ensure
         restore_owner_token(previous_owners) if reserved
-        checkin(connection, owner_id) if reserved
+        checkin(connection, owner_id, checkout_pid) if reserved
       end
     end
 
@@ -165,34 +166,41 @@ module ValueRecord
 
     def reserve(owner_id, owner_token = nil)
       abandoned = []
-      result = @mutex.synchronize do
-        reset_on_fork!
-        abandoned.concat(collect_abandoned_connections!)
-        deadline = monotonic_time + @config.checkout_timeout
-        loop do
-          ensure_open!
-          break if @owners.size < @config.pool_size
-
-          abandoned.concat(collect_abandoned_connections!)
-          break if @owners.size < @config.pool_size
-
-          remaining = deadline - monotonic_time
-          raise ConnectionTimeoutError, "Connection checkout timed out" if remaining <= 0
-
-          Thread.handle_interrupt(Object => :immediate) do
-            @available.wait(@mutex, [remaining, 0.05].min)
-          end
+      begin
+        @mutex.synchronize do
           reset_on_fork!
+          abandoned.concat(collect_abandoned_connections!)
+          deadline = monotonic_time + @config.checkout_timeout
+          loop do
+            ensure_open!
+            break if @owners.size < @config.pool_size
+
+            abandoned.concat(collect_abandoned_connections!)
+            break if @owners.size < @config.pool_size
+
+            remaining = deadline - monotonic_time
+            raise ConnectionTimeoutError, "Connection checkout timed out" if remaining <= 0
+
+            Thread.handle_interrupt(Object => :immediate) do
+              @available.wait(@mutex, [remaining, 0.05].min)
+            end
+            reset_on_fork!
+          end
+          @owners[owner_id] = nil
+          @owner_refs[owner_id] = WeakRef.new(owner_token) if owner_token
+          @idle.pop
         end
-        @owners[owner_id] = nil
-        @owner_refs[owner_id] = WeakRef.new(owner_token) if owner_token
-        @idle.pop
+      ensure
+        abandoned.each { |conn| discard(conn) }
       end
-      abandoned.each { |conn| discard(conn) }
-      result
     end
 
-    def checkin(connection, owner_id)
+    def checkin(connection, owner_id, checkout_pid = @pid)
+      if checkout_pid != Process.pid
+        @mutex.synchronize { reset_on_fork! }
+        return
+      end
+
       reusable = false
       if connection
         Thread.handle_interrupt(Object => :immediate) do
@@ -202,7 +210,7 @@ module ValueRecord
         end
       end
       @mutex.synchronize do
-        if @pid != Process.pid
+        if @pid != Process.pid || checkout_pid != Process.pid
           reset_on_fork!
           return
         end

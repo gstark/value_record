@@ -115,7 +115,10 @@ module ValueRecord
 
         offset = zone_offset(value, match)
         utc = Time.utc(year, month, day, hour, minute, second, usec)
-        offset.zero? ? utc : utc - offset
+        normalized = offset.zero? ? utc : utc - offset
+        return nil if !allow_extended_years && !normalized.year.between?(1, 9999)
+
+        normalized
       end
 
       def parse_digits(str, start, length)

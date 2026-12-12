@@ -145,19 +145,21 @@ module ValueRecord
 
     def rollback_abandoned_vr_transaction!
       return if disconnected? || @connection.nil? || @connection.frozen?
-      return unless @connection.instance_variable_defined?(:@vr_tx_frame_ref) &&
-        !@connection.instance_variable_get(:@vr_tx_frame_ref).nil?
+      return unless @connection.instance_variable_defined?(:@vr_tx_marker)
+
+      marker = @connection.instance_variable_get(:@vr_tx_marker)
+      return unless marker && marker.provider_id == object_id && !marker.frame_ref.weakref_alive?
 
       if defined?(::PG::PQTRANS_INTRANS) && @connection.respond_to?(:transaction_status)
         status = @connection.transaction_status
         if status == ::PG::PQTRANS_INTRANS || status == ::PG::PQTRANS_INERROR
-          @connection.exec("ROLLBACK")
+          @connection.exec("ROLLBACK")&.clear
         end
       end
+      @connection.instance_variable_set(:@vr_tx_marker, nil)
     rescue ::PG::Error
+      @connection.instance_variable_set(:@vr_tx_marker, nil) if @connection && !@connection.frozen?
       nil
-    ensure
-      @connection.instance_variable_set(:@vr_tx_frame_ref, nil) if @connection && !@connection.frozen?
     end
 
     def acquire(previous_owners)

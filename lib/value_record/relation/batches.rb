@@ -102,6 +102,10 @@ module ValueRecord
             raise ArgumentError,
               "batching requires primary key #{pk.inspect} to have a unique constraint or unique index on #{metadata.qualified_name}"
           end
+          if !metadata.view? && pk_column.nullable?
+            raise ArgumentError,
+              "batching requires primary key #{pk.inspect} to be NOT NULL on #{metadata.qualified_name}"
+          end
         end
         first = finder_bind(pk, start) unless start.nil?
         last = finder_bind(pk, finish) unless finish.nil?

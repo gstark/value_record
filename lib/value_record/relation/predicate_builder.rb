@@ -110,9 +110,9 @@ module ValueRecord
       end
 
       def build_bind_attribute_with_codec(column_name, value, codec)
-        cast = cast_with_codec(codec, value, column_name)
+        cast, bind_type = Types.prepare_bind(codec, value, field: column_name)
         frozen_cast = ValueFreezer.freeze_copy(cast)
-        bind = Arel::BindValue.new(name: column_name, value: frozen_cast, type: codec)
+        bind = Arel::BindValue.new(name: column_name, value: frozen_cast, type: bind_type)
         Arel::Nodes::BindParam.new(bind).freeze
       end
 

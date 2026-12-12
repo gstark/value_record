@@ -8,6 +8,8 @@ module ValueRecord
     EMPTY_BINDS = [].freeze
     SPECIAL_FLOATS = {"Infinity" => Float::INFINITY, "-Infinity" => -Float::INFINITY, "NaN" => Float::NAN}.freeze
     Transaction = Struct.new(:rollback_only, :savepoint_count, :connection, :pid, :thread)
+    TxMarker = Data.define(:frame_ref, :provider_id)
+    private_constant :TxMarker
     SAVEPOINT_MUTEX = Mutex.new
     @next_savepoint_id = 0
 
@@ -435,9 +437,9 @@ module ValueRecord
       return false if connection.respond_to?(:finished?) && connection.finished?
       return false unless connection.respond_to?(:transaction_status)
 
-      if !connection.frozen? && connection.instance_variable_defined?(:@vr_tx_frame_ref)
-        ref = connection.instance_variable_get(:@vr_tx_frame_ref)
-        if ref && !ref.weakref_alive?
+      if !connection.frozen? && connection.instance_variable_defined?(:@vr_tx_marker)
+        marker = connection.instance_variable_get(:@vr_tx_marker)
+        if marker && !marker.frame_ref.weakref_alive?
           rollback_leaked_vr_transaction!(connection)
           return false
         end
@@ -449,13 +451,14 @@ module ValueRecord
     def mark_vr_transaction_state(connection, frame)
       return if connection.nil? || connection.frozen?
 
-      connection.instance_variable_set(:@vr_tx_frame_ref, frame ? WeakRef.new(frame) : nil)
+      marker = frame ? TxMarker.new(frame_ref: WeakRef.new(frame), provider_id: @provider.object_id) : nil
+      connection.instance_variable_set(:@vr_tx_marker, marker)
     end
 
     def rollback_leaked_vr_transaction!(connection)
       status = connection.transaction_status
       if status == ::PG::PQTRANS_INTRANS || status == ::PG::PQTRANS_INERROR
-        connection.exec("ROLLBACK")
+        connection.exec("ROLLBACK")&.clear
       end
     rescue ::PG::Error
       nil
@@ -476,8 +479,9 @@ module ValueRecord
     end
 
     def run_transaction(stack, connection:, savepoint: nil, isolation: nil)
+      tx_pid = Process.pid
       execute_transaction_control(savepoint ? "SAVEPOINT #{savepoint}" : BEGIN_SQL.fetch(isolation))
-      frame = Transaction.new(false, 0, connection, Process.pid, Thread.current)
+      frame = Transaction.new(false, 0, connection, tx_pid, Thread.current)
       mark_vr_transaction_state(connection, frame) unless savepoint
       stack.push(frame)
       begin
@@ -490,11 +494,17 @@ module ValueRecord
         # Only normal completion can commit. Exceptions and nonlocal exits
         # must also unwind savepoints and borrowed connections.
         unless commit
-          rollback_transaction(stack, connection, savepoint, preserve_error: commit.nil? && $!)
-          flush_prepared_deallocations(connection) unless savepoint
+          if tx_pid == Process.pid
+            rollback_transaction(stack, connection, savepoint, preserve_error: commit.nil? && $!)
+            flush_prepared_deallocations(connection) unless savepoint
+          end
         end
       end
       return unless commit
+
+      if tx_pid != Process.pid
+        raise ConnectionClosedError, "Connection cannot be committed across fork"
+      end
 
       if closed?
         rollback_transaction(stack, connection, savepoint, preserve_error: true)
@@ -680,7 +690,7 @@ module ValueRecord
       when Rational
         encode_rational(value)
       when Time
-        value.utc? ? value.strftime("%Y-%m-%dT%H:%M:%S.%6NZ") : value.strftime("%Y-%m-%dT%H:%M:%S.%6N%:z")
+        value.getutc.strftime("%Y-%m-%dT%H:%M:%S.%6NZ")
       else value.to_s
       end
       return encoded unless wire_encoding && !encoded.ascii_only?

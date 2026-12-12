@@ -1,9 +1,11 @@
 # frozen_string_literal: true
 
+require "weakref"
+
 module ValueRecord
   module Schema
     class Cache
-      Flight = Struct.new(:condition, :generation, :done, :completed, :value, :error, :owner)
+      Flight = Struct.new(:condition, :generation, :done, :completed, :value, :error, :owner_id, :owner_ref)
       private_constant :Flight
 
       def self.for_adapter(adapter, default_schema: nil)
@@ -53,20 +55,35 @@ module ValueRecord
               return @entries[key] if @entries.key?(key)
 
               if (existing = @in_flight[key])
-                if existing.owner == Fiber.current ||
+                if !existing.owner_ref.weakref_alive?
+                  @in_flight.delete(key)
+                  existing.done = true
+                  existing.condition.broadcast
+                  flight = Flight.new(ConditionVariable.new, @generation, false, false, nil, nil, Fiber.current.object_id, WeakRef.new(Fiber.current))
+                  @in_flight[key] = flight
+                  owner = true
+                elsif existing.owner_id == Fiber.current.object_id ||
                     (@introspector.respond_to?(:connection_held?) && @introspector.connection_held?)
                   # Current fiber already owns this flight or a connection; waiting would deadlock.
                   bypass_generation = @generation
                 else
                   flight = existing
-                  # Wait on a per-key condition so lookups for other tables proceed concurrently.
+                  # Wait on a per-key condition with bounded slices so abandoned owners wake waiters.
                   Thread.handle_interrupt(Object => :immediate) do
-                    flight.condition.wait(@mutex) until flight.done
+                    until flight.done
+                      if !flight.owner_ref.weakref_alive?
+                        @in_flight.delete(key) if @in_flight[key].equal?(flight)
+                        flight.done = true
+                        flight.condition.broadcast
+                        break
+                      end
+                      flight.condition.wait(@mutex, 0.05)
+                    end
                   end
                   reset_on_fork!
                 end
               else
-                flight = Flight.new(ConditionVariable.new, @generation, false, false, nil, nil, Fiber.current)
+                flight = Flight.new(ConditionVariable.new, @generation, false, false, nil, nil, Fiber.current.object_id, WeakRef.new(Fiber.current))
                 @in_flight[key] = flight
                 owner = true
               end

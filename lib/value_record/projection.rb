@@ -59,15 +59,15 @@ module ValueRecord
     end
 
     def ==(other)
-      other.instance_of?(self.class) && @attributes == other.to_h
+      other.instance_of?(self.class) && ValueEquality.attributes_equal?(@attributes, other.to_h)
     end
 
     def eql?(other)
-      other.instance_of?(self.class) && @attributes.eql?(other.to_h)
+      other.instance_of?(self.class) && ValueEquality.attributes_eql?(@attributes, other.to_h)
     end
 
     def hash
-      [self.class, @attributes].hash
+      ValueEquality.attributes_hash(self.class, @attributes)
     end
 
     def inspect

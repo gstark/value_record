@@ -54,7 +54,7 @@ module ValueRecord
           returning: :*
         )
         rows = target.with_single_row_guard do
-          written = target.execute_write_and_map(compiled, category: :update, mode: :auto)
+          written = target.execute_write_and_map(compiled, category: :update, mode: :record)
           if written.size > 1
             raise Error, "Expected UPDATE ... RETURNING * to return 1 row, got #{written.size}"
           end

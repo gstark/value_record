@@ -173,4 +173,113 @@ module ValueRecord
     end
     private_constant :Copier
   end
+
+  module ValueEquality
+    NAN_HASH_TAG = :__vr_nan
+    private_constant :NAN_HASH_TAG
+
+    def self.nan?(value)
+      (value.is_a?(Float) && value.nan?) ||
+        (defined?(::BigDecimal) && value.is_a?(::BigDecimal) && value.nan?)
+    end
+
+    def self.eql?(left, right)
+      return true if left.equal?(right)
+      return false unless left.instance_of?(right.class)
+      return true if nan?(left) && nan?(right)
+
+      if left.is_a?(Array)
+        if defined?(Types::ArrayCodec) && Types::ArrayCodec.dimensional_array?(left) &&
+            Types::ArrayCodec.pg_dimensions(left) != Types::ArrayCodec.pg_dimensions(right)
+          return false
+        end
+        return false unless left.length == right.length
+
+        i = 0
+        len = left.length
+        while i < len
+          return false unless eql?(left[i], right[i])
+          i += 1
+        end
+        return true
+      end
+
+      if left.is_a?(Hash)
+        return false unless left.size == right.size
+
+        return left.all? { |k, v| right.key?(k) && eql?(v, right[k]) }
+      end
+
+      left.eql?(right)
+    end
+
+    def self.equal?(left, right)
+      return true if left.equal?(right)
+      return true if nan?(left) && nan?(right)
+
+      if left.is_a?(Array) && right.is_a?(Array)
+        return false unless left.length == right.length
+
+        i = 0
+        len = left.length
+        while i < len
+          return false unless equal?(left[i], right[i])
+          i += 1
+        end
+        return true
+      end
+
+      if left.is_a?(Hash) && right.is_a?(Hash)
+        return false unless left.size == right.size
+
+        return left.all? { |k, v| right.key?(k) && equal?(v, right[k]) }
+      end
+
+      left == right
+    end
+
+    def self.hash_value(value)
+      return [value.class, NAN_HASH_TAG].hash if nan?(value)
+
+      if value.is_a?(Array)
+        dims = (defined?(Types::ArrayCodec) && Types::ArrayCodec.dimensional_array?(value)) ? Types::ArrayCodec.pg_dimensions(value) : nil
+        acc = [value.class, dims, value.length].hash
+        i = 0
+        len = value.length
+        while i < len
+          acc = [acc, hash_value(value[i])].hash
+          i += 1
+        end
+        return acc
+      end
+
+      if value.is_a?(Hash)
+        acc = value.class.hash ^ value.size.hash
+        value.each do |k, v|
+          acc ^= [hash_value(k), hash_value(v)].hash
+        end
+        return acc
+      end
+
+      value.hash
+    end
+
+    def self.attributes_eql?(left, right)
+      return true if left.equal?(right)
+      return false unless left.size == right.size
+
+      left.all? { |key, val| right.key?(key) && eql?(val, right[key]) }
+    end
+
+    def self.attributes_equal?(left, right)
+      return true if left.equal?(right)
+      return false unless left.size == right.size
+
+      left.all? { |key, val| right.key?(key) && equal?(val, right[key]) }
+    end
+
+    def self.attributes_hash(klass, attributes)
+      [klass, hash_value(attributes)].hash
+    end
+  end
 end

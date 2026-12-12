@@ -51,8 +51,8 @@ module ValueRecord
           end
 
           codec = Types.codec_for_model_column(model, column, @executor.type_registry)
-          cast = codec.cast(value, field: name)
-          [name, Arel::BindValue.new(name: name.to_s, value: cast, type: codec)]
+          cast, bind_type = Types.prepare_bind(codec, value, field: name)
+          [name, Arel::BindValue.new(name: name.to_s, value: cast, type: bind_type)]
         end
       end
 
@@ -261,8 +261,7 @@ module ValueRecord
       end
 
       def normalize_sql_for_tautology(sql)
-        text = sql.to_s
-        text = text.gsub(%r{/\*.*?\*/}m, " ").gsub(/--[^\n]*/, " ").strip
+        text = strip_sql_comments_lexed(sql.to_s).strip
         loop do
           break unless text.start_with?("(") && text.end_with?(")") && balanced_outer_parens?(text)
 
@@ -271,34 +270,123 @@ module ValueRecord
         text
       end
 
+      def strip_sql_comments_lexed(sql)
+        out = +""
+        i = 0
+        len = sql.length
+        while i < len
+          ch = sql[i]
+          if (ch == "E" || ch == "e") && sql[i + 1] == "'" && (i == 0 || !/[[:alnum:]_$]/.match?(sql[i - 1]))
+            next_i = skip_escape_single_quoted_sql(sql, i + 2, len)
+            out << sql[i...next_i]
+            i = next_i
+          elsif ch == "'"
+            next_i = skip_single_quoted_sql(sql, i + 1, len)
+            out << sql[i...next_i]
+            i = next_i
+          elsif ch == '"'
+            next_i = skip_double_quoted_sql(sql, i + 1, len)
+            out << sql[i...next_i]
+            i = next_i
+          elsif ch == "$" && (tag = match_dollar_quote_tag(sql, i))
+            close_idx = sql.index(tag, i + tag.length)
+            next_i = close_idx ? close_idx + tag.length : len
+            out << sql[i...next_i]
+            i = next_i
+          elsif ch == "-" && sql[i + 1] == "-"
+            nl = sql.index("\n", i + 2)
+            out << " "
+            i = nl ? nl + 1 : len
+          elsif ch == "/" && sql[i + 1] == "*"
+            out << " "
+            i = skip_nested_block_comment(sql, i + 2, len)
+          else
+            out << ch
+            i += 1
+          end
+        end
+        out
+      end
+
+      def skip_escape_single_quoted_sql(sql, i, len)
+        while i < len
+          ch = sql[i]
+          if ch == "\\"
+            i += 2
+          elsif ch == "'"
+            return i + 1 unless sql[i + 1] == "'"
+            i += 2
+          else
+            i += 1
+          end
+        end
+        len
+      end
+
+      def skip_single_quoted_sql(sql, i, len)
+        while i < len
+          if sql[i] == "'"
+            return i + 1 unless sql[i + 1] == "'"
+            i += 2
+          else
+            i += 1
+          end
+        end
+        len
+      end
+
+      def skip_double_quoted_sql(sql, i, len)
+        while i < len
+          if sql[i] == '"'
+            return i + 1 unless sql[i + 1] == '"'
+            i += 2
+          else
+            i += 1
+          end
+        end
+        len
+      end
+
+      def match_dollar_quote_tag(sql, i)
+        m = /\G\$(?:[[:alpha:]_][[:alnum:]_]*)?\$/.match(sql, i)
+        m ? m[0] : nil
+      end
+
+      def skip_nested_block_comment(sql, i, len)
+        depth = 1
+        while i < len && depth > 0
+          if sql[i] == "/" && sql[i + 1] == "*"
+            depth += 1
+            i += 2
+          elsif sql[i] == "*" && sql[i + 1] == "/"
+            depth -= 1
+            i += 2
+          else
+            i += 1
+          end
+        end
+        i
+      end
+
       def balanced_outer_parens?(text)
         depth = 0
-        in_single = false
-        in_double = false
         i = 0
         len = text.length
         while i < len
           ch = text[i]
-          if in_single
-            if ch == "'"
-              if text[i + 1] == "'"
-                i += 2
-                next
-              end
-              in_single = false
-            end
-          elsif in_double
-            if ch == '"'
-              if text[i + 1] == '"'
-                i += 2
-                next
-              end
-              in_double = false
-            end
+          if (ch == "E" || ch == "e") && text[i + 1] == "'" && (i == 0 || !/[[:alnum:]_$]/.match?(text[i - 1]))
+            i = skip_escape_single_quoted_sql(text, i + 2, len)
+            next
           elsif ch == "'"
-            in_single = true
+            i = skip_single_quoted_sql(text, i + 1, len)
+            next
           elsif ch == '"'
-            in_double = true
+            i = skip_double_quoted_sql(text, i + 1, len)
+            next
+          elsif ch == "$" && (tag = match_dollar_quote_tag(text, i))
+            close_idx = text.index(tag, i + tag.length)
+            i = close_idx ? close_idx + tag.length : len
+            next
           elsif ch == "("
             depth += 1
           elsif ch == ")"
@@ -359,28 +447,29 @@ module ValueRecord
       def split_top_level_or(text)
         parts = []
         depth = 0
-        in_single = false
         start = 0
         i = 0
         len = text.length
         while i < len
           ch = text[i]
-          if in_single
-            if ch == "'"
-              if text[i + 1] == "'"
-                i += 2
-                next
-              end
-              in_single = false
-            end
+          if (ch == "E" || ch == "e") && text[i + 1] == "'" && (i == 0 || !/[[:alnum:]_$]/.match?(text[i - 1]))
+            i = skip_escape_single_quoted_sql(text, i + 2, len)
+            next
           elsif ch == "'"
-            in_single = true
+            i = skip_single_quoted_sql(text, i + 1, len)
+            next
+          elsif ch == '"'
+            i = skip_double_quoted_sql(text, i + 1, len)
+            next
+          elsif ch == "$" && (tag = match_dollar_quote_tag(text, i))
+            close_idx = text.index(tag, i + tag.length)
+            i = close_idx ? close_idx + tag.length : len
+            next
           elsif ch == "("
             depth += 1
           elsif ch == ")"
             depth -= 1
-          elsif depth == 0 && text[i..].match?(/\A\s+OR\s+/i)
-            m = /\A\s+OR\s+/i.match(text[i..])
+          elsif depth == 0 && (m = /\G\s+OR\s+/i.match(text, i))
             parts << text[start...i]
             i += m[0].length
             start = i

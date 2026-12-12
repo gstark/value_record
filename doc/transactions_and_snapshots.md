@@ -8,9 +8,12 @@ applies to `create!`, `update!`, `delete!`, `update_all`, `delete_all`,
 `insert_all`, `insert_all!`, and `upsert_all`.
 
 The block can read its own writes. Other connections cannot see those writes
-until the outer transaction commits. On success, the transaction returns the
-block value. If the block raises `ValueRecord::Rollback`, the adapter rolls
-back and returns `nil`. Other exceptions propagate after rollback.
+until the outer transaction commits. On normal completion, the transaction
+commits and returns the block value. If the block raises
+`ValueRecord::Rollback`, the adapter rolls back and returns `nil`. Other
+exceptions propagate after rollback. Nonlocal exits (`return`, `break`, and
+`throw`) also roll back the transaction or savepoint rather than committing
+implicitly; this is an intentional departure from Active Record 7.1+/8.1.
 
 ## Nested transactions
 

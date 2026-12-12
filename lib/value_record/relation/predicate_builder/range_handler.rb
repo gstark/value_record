@@ -17,11 +17,24 @@ module ValueRecord
         end
 
         def call(attribute, value)
-          return attribute.in([]) if value.begin == Float::INFINITY || value.end == -Float::INFINITY
+          if value.begin == Float::INFINITY
+            if !value.exclude_end? && (value.end == Float::INFINITY || value.end.nil?)
+              inf_bind = bind_infinity(attribute, Float::INFINITY)
+              return inf_bind ? attribute.eq(inf_bind) : attribute.in([])
+            end
+            return attribute.in([])
+          end
+          if value.end == -Float::INFINITY
+            if !value.exclude_end? && (value.begin == -Float::INFINITY || value.begin.nil?)
+              neg_inf_bind = bind_infinity(attribute, -Float::INFINITY)
+              return neg_inf_bind ? attribute.eq(neg_inf_bind) : attribute.in([])
+            end
+            return attribute.in([])
+          end
 
           lower = bound(attribute, value.begin)
           if value.exclude_end? && value.end == Float::INFINITY
-            upper = bind_exclusive_infinity(attribute, value.end)
+            upper = bind_infinity(attribute, value.end)
             if upper
               return lower.nil? ? attribute.lt(upper) : attribute.gteq(lower).and(attribute.lt(upper))
             end
@@ -33,7 +46,7 @@ module ValueRecord
 
         private
 
-        def bind_exclusive_infinity(attribute, value)
+        def bind_infinity(attribute, value)
           @predicate_builder.build_bind_attribute(attribute.name, value)
         rescue Types::CastError
           nil
