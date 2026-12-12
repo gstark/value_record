@@ -2,6 +2,8 @@
 
 require "value_record/arel"
 require "value_record/errors"
+require "value_record/relation/executor"
+require "value_record/relation/predicate_builder"
 require "value_record/relation/where_clause"
 require "value_record/value_freezer"
 
@@ -96,14 +98,17 @@ module ValueRecord
       end
     end
 
+    UNSPECIFIED = Object.new.freeze
+    private_constant :UNSPECIFIED
+
     attr_reader :model, :table, :state
 
-    def initialize(model, table: nil, state: nil, executor: nil, predicate_builder: nil)
+    def initialize(model, table: nil, state: nil, executor: UNSPECIFIED, predicate_builder: UNSPECIFIED)
       @model = model
       @table = resolve_table(model, table)
       @state = resolve_state(state)
-      @executor = validate_executor(executor)
-      @predicate_builder = validate_predicate_builder(predicate_builder)
+      @executor = resolve_executor(model, executor)
+      @predicate_builder = resolve_predicate_builder(model, predicate_builder)
       freeze
     end
 
@@ -144,6 +149,22 @@ module ValueRecord
 
     def limit(value)
       with_state(@state.with(limit_value: value))
+    end
+
+    def compiled_query
+      if @executor.respond_to?(:compile)
+        @executor.compile(self)
+      else
+        Executor.compile(self)
+      end
+    end
+
+    def to_sql
+      if @executor.respond_to?(:to_sql)
+        @executor.to_sql(self)
+      else
+        Executor.to_sql(self)
+      end
     end
 
     # Relation is a pure immutable query value with no hidden result cache:
@@ -362,6 +383,26 @@ module ValueRecord
       return state if state.is_a?(QueryState)
 
       raise ArgumentError, "state must be a ValueRecord::Relation::QueryState"
+    end
+
+    def resolve_executor(model, executor)
+      resolved = if executor.equal?(UNSPECIFIED)
+        model.respond_to?(:query_executor) ? model.query_executor : nil
+      else
+        executor
+      end
+
+      validate_executor(resolved)
+    end
+
+    def resolve_predicate_builder(model, predicate_builder)
+      resolved = if predicate_builder.equal?(UNSPECIFIED)
+        model.respond_to?(:predicate_builder) ? model.predicate_builder : nil
+      else
+        predicate_builder
+      end
+
+      validate_predicate_builder(resolved)
     end
 
     def validate_executor(executor)
