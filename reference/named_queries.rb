@@ -3,7 +3,95 @@
 module ReferenceComparison
   module NamedQueries
     def self.run(name, candidate: false)
+      value = case name
+      when "exists" then User.exists?
+      when "exists_id" then User.exists?(42)
+      when "exists_missing" then User.exists?(999)
+      when "exists_email" then User.exists?(email: "sam@example.com")
+      when "any_users" then User.all.any?
+      when "none_users" then User.all.none?
+      when "empty_users" then User.all.empty?
+      when "pluck_email" then User.order(:id).pluck(:email)
+      when "pluck_contacts" then User.order(:id).pluck(:id, :email)
+      when "pluck_replaces_select" then User.select(:first_name).order(:id).pluck(:id)
+      when "pluck_distinct" then User.distinct.order(:company_id).pluck(:company_id)
+      when "pick_email" then User.order(:id).pick(:email)
+      when "pick_contact" then User.order(:id).pick(:id, :email)
+      when "pick_missing" then User.where(id: 999).pick(:email)
+      when "ordered_ids" then User.order(:id).ids
+      when "user_batches" then User.find_in_batches(batch_size: 2).map { |batch| batch.map(&:id) }
+      when "bounded_each" then User.find_each(batch_size: 2, start: 43, finish: 45).map(&:id)
+      when "descending_each" then User.find_each(batch_size: 2, order: :desc).map(&:id)
+      when "ordered_each" then User.order(:email).find_each.map(&:id)
+      when "included_users"
+        users = User.includes(:company, :posts).order(:id)
+        users.to_a.map do |user|
+          company = loaded(user, :company, candidate)
+          [user.id, company&.id, company&.name, loaded(user, :posts, candidate).map(&:id)]
+        end
+      when "included_authors"
+        users = User.joins(:posts).where(posts: {published: true}).distinct.includes(:posts).order(:id)
+        users.to_a.map { |user| [user.id, loaded(user, :posts, candidate).map(&:id)] }
+      when "user_count" then User.count
+      when "email_count" then User.count(:email)
+      when "active_user_count" then User.where(active: true).count
+      when "distinct_company_count" then User.distinct.count(:company_id)
+      when "limited_user_count" then User.order(:id).limit(2).count
+      when "user_id_sum" then User.sum(:id)
+      when "empty_user_id_sum" then User.where(id: 999).sum(:id)
+      when "limited_user_id_sum" then User.order(:id).limit(2).sum(:id)
+      when "limited_user_id_minimum" then User.order(id: :desc).limit(2).minimum(:id)
+      when "limited_user_id_maximum" then User.order(:id).limit(2).maximum(:id)
+      when "limited_user_id_average" then User.order(:id).limit(2).average(:id)
+      when "minimum_user_id" then User.minimum(:id)
+      when "maximum_user_id" then User.maximum(:id)
+      when "average_user_id" then User.average(:id)
+      when "average_float_id"
+        sql = "id::float8"
+        User.average(candidate ? ValueRecord::SqlExpression.new(sql) : Arel.sql(sql))
+      when "empty_minimum_user_id" then User.where(id: 999).minimum(:id)
+      when "empty_average_user_id" then User.where(id: 999).average(:id)
+      when "minimum_first_name" then User.minimum(:first_name)
+      when "latest_user_creation" then User.maximum(:created_at)
+      when "users_per_company" then User.group(:company_id).count
+      when "users_per_company_and_status" then User.group(:company_id, :active).count
+      when "companies_with_multiple_users"
+        groups = User.group(:company_id)
+        sql = "COUNT(*) >= ?"
+        (candidate ? groups.having(ValueRecord::SqlExpression.new(sql, 2)) : groups.having(sql, 2)).count
+      when "posts_per_author" then User.joins(:posts).group(:id).count
+      when "users_per_existing_company" then Company.left_joins(:users).group(:id).count(User.arel_table[:id])
+      when "post_id_sum_per_company" then User.joins(:posts).group(:company_id).sum(Post.arel_table[:id])
+      when "minimum_user_id_per_company" then User.group(:company_id).minimum(:id)
+      when "average_user_id_per_company" then User.group(:company_id).average(:id)
+      else
+        return records(name, candidate:)
+      end
+      Normalizer::Values.new(value)
+    end
+
+    def self.loaded(user, name, candidate)
+      if candidate
+        user.association(name)
+      else
+        association = user.association(name)
+        raise "Expected a loaded association" unless association.loaded?
+        association.target
+      end
+    end
+
+    def self.records(name, candidate:)
       case name
+      when "find_two" then User.find(42, 43)
+      when "find_duplicate" then User.find([42, 42])
+      when "find_partly_missing" then User.find(42, 999)
+      when "first_two" then User.first(2)
+      when "last_user" then [User.last]
+      when "last_two" then User.last(2)
+      when "bounded_last" then [User.order(:id).limit(2).last]
+      when "take_user" then [User.take]
+      when "take_two" then User.take(2)
+      when "implicit_company_join" then User.includes(:company).where(companies: {name: "North Press"}).order(:id).to_a
       when "find_user_42" then [User.find(42)]
       when "find_user_42_string" then [User.find("42")]
       when "missing_user" then [User.find(999_999)]
@@ -68,6 +156,7 @@ module ReferenceComparison
       when "active_north_press_users"
         User.joins(:company).where(active: true, companies: {name: "North Press"}).order(:id).to_a
       when "users_joining_posts" then User.joins(:posts).order(:id).to_a
+      when "users_joining_posts_and_author" then User.joins(posts: :user).order(:id).to_a
       when "distinct_post_authors" then User.joins(:posts).distinct.order(:id).to_a
       when "users_left_joining_posts" then User.left_joins(:posts).order(:id).to_a
       when "users_with_null_post_id" then User.left_joins(:posts).where(posts: {id: nil}).order(:id).to_a
@@ -80,35 +169,6 @@ module ReferenceComparison
       when "published_post_authors" then User.joins(:posts).merge(Post.published).order(:id).to_a
       when "joined_contacts" then User.joins(:company).select(:id, email: :contact).order(:id).limit(2).to_a
       when "users_joining_company_and_posts" then User.joins(:company, :posts).order(:id).to_a
-      when "user_count" then User.count
-      when "email_count" then User.count(:email)
-      when "active_user_count" then User.where(active: true).count
-      when "distinct_company_count" then User.distinct.count(:company_id)
-      when "limited_user_count" then User.order(:id).limit(2).count
-      when "user_id_sum" then User.sum(:id)
-      when "empty_user_id_sum" then User.where(id: 999).sum(:id)
-      when "limited_user_id_sum" then User.order(:id).limit(2).sum(:id)
-      when "minimum_user_id" then User.minimum(:id)
-      when "maximum_user_id" then User.maximum(:id)
-      when "average_user_id" then User.average(:id)
-      when "average_float_id"
-        sql = "id::float8"
-        User.average(candidate ? ValueRecord::SqlExpression.new(sql) : Arel.sql(sql))
-      when "empty_minimum_user_id" then User.where(id: 999).minimum(:id)
-      when "empty_average_user_id" then User.where(id: 999).average(:id)
-      when "minimum_first_name" then User.minimum(:first_name)
-      when "latest_user_creation" then User.maximum(:created_at)
-      when "users_per_company" then User.group(:company_id).count
-      when "users_per_company_and_status" then User.group(:company_id, :active).count
-      when "companies_with_multiple_users"
-        groups = User.group(:company_id)
-        sql = "COUNT(*) >= ?"
-        (candidate ? groups.having(ValueRecord::SqlExpression.new(sql, 2)) : groups.having(sql, 2)).count
-      when "posts_per_author" then User.joins(:posts).group(:id).count
-      when "users_per_existing_company" then Company.left_joins(:users).group(:id).count(User.arel_table[:id])
-      when "post_id_sum_per_company" then User.joins(:posts).group(:company_id).sum(Post.arel_table[:id])
-      when "minimum_user_id_per_company" then User.group(:company_id).minimum(:id)
-      when "average_user_id_per_company" then User.group(:company_id).average(:id)
       when "incompatible_or" then User.limit(1).or(User.limit(2)).to_a
       when "incompatible_and" then User.limit(1).and(User.limit(2)).to_a
       when "raw_where" then User.where("active = TRUE").order(:id).limit(1).to_a

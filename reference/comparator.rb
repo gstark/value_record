@@ -9,6 +9,9 @@ require "time"
 
 module ReferenceComparison
   module Normalizer
+    # Scalar readers and batches can return arrays, just like record queries.
+    Values = Data.define(:value)
+
     def self.normalize_sql(sql)
       # Keep literals and quoted identifiers intact, including their whitespace.
       tokens = sql.strip.scan(/'(?:''|[^'])*'|"(?:""|[^"])*"|\w+|\s+|./)
@@ -62,7 +65,7 @@ module ReferenceComparison
     def self.read(not_found)
       shape = {}
       result = yield(shape)
-      return {rows: [], error: nil, calculation: typed(result)} unless result.is_a?(Array)
+      return {rows: [], error: nil, calculation: typed(result.value)} if result.is_a?(Values)
 
       rows = result.map { |row| row.transform_values { |value| typed(value) } }
       {rows: rows, error: nil, shape: shape}
@@ -151,8 +154,13 @@ module ReferenceComparison
 
     def self.cold_schema_count(name)
       case name
-      when "no_users", "incompatible_or", "incompatible_and", "raw_where", "raw_select", "raw_order",
+      when "included_users" then 3
+      when "included_authors" then 2
+      when "exists", "any_users", "none_users", "empty_users", "pluck_email", "pluck_contacts",
+           "pluck_replaces_select", "pluck_distinct", "pick_email", "pick_contact", "ordered_each", "implicit_company_join",
+           "no_users", "incompatible_or", "incompatible_and", "raw_where", "raw_select", "raw_order",
            "user_count", "email_count", "distinct_company_count", "limited_user_count", "minimum_user_id",
+           "limited_user_id_minimum", "limited_user_id_maximum", "limited_user_id_average",
            "maximum_user_id", "average_user_id", "average_float_id", "minimum_first_name", "latest_user_creation",
            "users_per_company", "users_per_company_and_status", "companies_with_multiple_users", "posts_per_author",
            "users_per_existing_company", "minimum_user_id_per_company", "average_user_id_per_company" then 0

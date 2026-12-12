@@ -94,11 +94,154 @@ RSpec.describe ReferenceComparison::Comparator do
       .to eq([nil, true].flat_map { |warm| fields.map { |field| [field, warm] } })
   end
 
+  def typed(value)
+    JSON.parse(JSON.generate(ReferenceComparison::Normalizer.typed(value)))
+  end
+
+  describe "ordered finders" do
+    {
+      find_two: [42, 43], first_two: [42, 43], last_user: [46],
+      last_two: [45, 46], bounded_last: [43]
+    }.each do |name, ids|
+      it "matches #{name} in result order" do
+        result = run_pair(name)
+        expect(result.differences).to be_empty
+        expect(result.candidate.fetch("rows").map { |row| row.fetch("id") }).to eq(ids.map { |id| typed(id) })
+      end
+    end
+
+    {take_user: 1, take_two: 2}.each do |name, count|
+      it "matches #{name} without adding an implicit order" do
+        result = run_pair(name)
+        expect(result.differences).to be_empty
+        expect(result.candidate.fetch("rows").size).to eq(count)
+        expect(result.candidate.dig("queries", 0, "executed_sql")).to eq(%(SELECT "users".* FROM "users" LIMIT #{count}))
+      end
+    end
+
+    it "deduplicates keys with IN while Rails uses a single-key lookup" do
+      result = run_pair(:find_duplicate)
+      expect_differences(result, :sql, :binds)
+      expect(result.candidate.fetch("rows")).to match([a_hash_including("id" => typed(42))])
+      expect(result.candidate.dig("queries", 0, "sql")).to end_with('WHERE "users"."id" IN ($1)')
+      expect(result.candidate.dig("queries", 0, "binds")).to eq([typed(42)])
+      expect(result.reference.dig("queries", 0, "sql")).to end_with('WHERE "users"."id" = $1 LIMIT $2')
+      expect(result.reference.dig("queries", 0, "binds")).to eq([typed(42), typed(1)])
+    end
+
+    it "raises RecordNotFound for a partially missing list" do
+      result = run_pair(:find_partly_missing)
+      expect(result.differences).to be_empty
+      expect(result.reference.dig("error", "class")).to eq("ActiveRecord::RecordNotFound")
+      expect(result.candidate.dig("error", "class")).to eq("ValueRecord::RecordNotFound")
+      expect(result.candidate.fetch("rows")).to be_empty
+      expect(result.candidate.dig("queries", 0, "binds")).to eq([typed(42), typed(999)])
+    end
+  end
+
+  describe "existence checks and scalar readers" do
+    emails = ["sam@example.com", "alex@example.com", "lee@example.com", nil, "jo@example.com"]
+    ids = [42, 43, 44, 45, 46]
+    {
+      exists: [true, 0], exists_id: [true, 1], exists_missing: [false, 1], exists_email: [true, 1],
+      any_users: [true, 0], none_users: [false, 0], empty_users: [false, 0],
+      pluck_email: [emails, 0], pluck_contacts: [ids.zip(emails), 0], pluck_replaces_select: [ids, 0],
+      pluck_distinct: [[1, 2, nil], 0], pick_email: [emails.first, 0], pick_contact: [[42, emails.first], 0],
+      pick_missing: [nil, 1], ordered_ids: [ids, 1]
+    }.each do |name, (expected, schema)|
+      it "matches the typed value of #{name}" do
+        result = run_pair(name, schema: schema)
+        expect(result.differences).to be_empty
+        expect(result.candidate.fetch("calculation")).to eql(typed(expected))
+      end
+    end
+  end
+
+  describe "keyset batches" do
+    {
+      user_batches: [[[42, 43], [44, 45], [46]], 3],
+      descending_each: [[46, 45, 44, 43, 42], 3]
+    }.each do |name, (expected, count)|
+      it "matches the keys and queries for #{name}" do
+        result = run_pair(name, queries: count)
+        expect(result.differences).to be_empty
+        expect(result.candidate.fetch("calculation")).to eql(typed(expected))
+      end
+    end
+
+    def batch_query(predicate, *bounds)
+      sql = %(SELECT "users".* FROM "users" WHERE #{predicate} ORDER BY "users"."id" ASC LIMIT $#{bounds.size + 1})
+      a_hash_including("sql" => sql, "binds" => [*bounds, 2].map { |value| typed(value) })
+    end
+
+    it "replaces the start bound with the cursor while Rails keeps both" do
+      result = run_pair(:bounded_each, queries: 2)
+      expect_differences(result, :sql, :binds)
+      expect(result.candidate.fetch("calculation")).to eql(typed([43, 44, 45]))
+      expect(result.reference.fetch("queries")).to match([
+        batch_query('"users"."id" >= $1 AND "users"."id" <= $2', 43, 45),
+        batch_query('"users"."id" >= $1 AND "users"."id" <= $2 AND "users"."id" > $3', 43, 45, 44)
+      ])
+      expect(result.candidate.fetch("queries")).to match([
+        batch_query('"users"."id" <= $1 AND "users"."id" >= $2', 45, 43),
+        batch_query('"users"."id" <= $1 AND "users"."id" > $2', 45, 44)
+      ])
+    end
+
+    it "rejects the existing order that Rails replaces with primary key order" do
+      result = run_pair(:ordered_each, schema: 0, queries: 0, reference_queries: 1)
+      expect_differences(result, :error, :query_count, :application_query_count, :calculation, :sql, :binds)
+      expect(result.candidate.fetch("error")).to include("class" => "ArgumentError", "message" => /existing order/)
+      expect(result.reference.fetch("calculation")).to eq(typed([42, 43, 44, 45, 46]))
+      expect(result.reference.dig("queries", 0, "binds")).to eq([typed(1000)])
+      expect(result.reference.dig("queries", 0, "sql")).to end_with('ORDER BY "users"."id" ASC LIMIT $1')
+    end
+  end
+
+  describe "explicit eager loading" do
+    it "loads companies and posts for five users in three queries" do
+      result = run_pair(:included_users, schema: 3, queries: 3)
+      expect_differences(result, :sql)
+      sql = result.reference.fetch("queries").map { |query| query.fetch("sql") }
+      sql[2] += ' ORDER BY "posts"."id" ASC'
+      expect(result.candidate.fetch("queries").map { |query| query.fetch("sql") }).to eq(sql)
+      expected = [
+        [42, 1, "North Press", [1, 2]], [43, 1, "North Press", [3]],
+        [44, 2, "Oak Studio", [4]], [45, 2, "Oak Studio", []], [46, nil, nil, []]
+      ]
+      expect(result.candidate.fetch("calculation")).to eql(typed(expected))
+    end
+
+    it "filters parents by published posts and preloads their drafts too" do
+      result = run_pair(:included_authors, schema: 2, queries: 2, reference_queries: 1)
+      expect_differences(result, :query_count, :application_query_count, :calculation, :sql, :binds)
+      join = 'INNER JOIN "posts" ON "posts"."user_id" = "users"."id" WHERE "posts"."published" = $1 ORDER BY "users"."id" ASC'
+      [result.reference, result.candidate].each do |output|
+        expect(output.dig("queries", 0, "sql")).to start_with("SELECT DISTINCT ").and end_with(join)
+        expect(output.dig("queries", 0, "binds")).to eq([typed(true)])
+      end
+      expect(result.candidate.dig("queries", 1, "sql")).to end_with('WHERE "posts"."user_id" IN ($1, $2) ORDER BY "posts"."id" ASC')
+      expect(result.candidate.dig("queries", 1, "binds")).to eq([typed(42), typed(43)])
+      expect(result.candidate.fetch("calculation")).to eql(typed([[42, [1, 2]], [43, [3]]]))
+      expect(result.reference.fetch("calculation")).to eql(typed([[42, [1]], [43, [3]]]))
+    end
+
+    it "rejects an included table filter that Rails turns into an implicit join" do
+      result = run_pair(:implicit_company_join, schema: 0, queries: 0, reference_queries: 1)
+      expect_differences(result, :error, :query_count, :application_query_count, :sql, :binds, :rows)
+      expect(result.candidate.fetch("error")).to include("class" => "ArgumentError", "message" => /explicit join/)
+      expect(result.reference.dig("queries", 0, "sql")).to include('LEFT OUTER JOIN "companies"')
+      expect(result.reference.dig("queries", 0, "binds")).to eq([typed("North Press")])
+      expect(result.reference.fetch("rows").map { |row| row.fetch("id") }).to eq([typed(42), typed(43)])
+    end
+  end
+
   describe "joined queries" do
     {
       north_press_users: [[42, 43], 2],
       active_north_press_users: [[42, 43], 2],
       users_joining_posts: [[42, 42, 43, 44], 1],
+      users_joining_posts_and_author: [[42, 42, 43, 44], 1],
       distinct_post_authors: [[42, 43, 44], 1],
       users_left_joining_posts: [[42, 42, 43, 44, 45, 46], 1],
       users_with_null_post_id: [[45, 46], 2],
@@ -192,8 +335,7 @@ RSpec.describe ReferenceComparison::Comparator do
       it "matches the typed result of #{name}" do
         result = run_pair(name, schema: schema)
         expect_differences(result, :sql)
-        calculation = JSON.parse(JSON.generate(ReferenceComparison::Normalizer.typed(expected)))
-        expect(result.candidate.fetch("calculation")).to eql(calculation)
+        expect(result.candidate.fetch("calculation")).to eql(typed(expected))
 
         # Rails selects the aggregate first. ValueRecord selects group keys first.
         projections, clauses = [result.reference, result.candidate].map do |output|
@@ -217,18 +359,25 @@ RSpec.describe ReferenceComparison::Comparator do
       expect(result.candidate.dig("queries", 0, "binds")).to be_empty
     end
 
-    it "limits rows before summing in ValueRecord while Rails limits the aggregate result" do
-      result = run_pair(:limited_user_id_sum)
-      expect_differences(result, :calculation, :sql, :binds)
-      expect(result.reference.fetch("calculation")).to eq("type" => "Integer", "value" => 220)
-      expect(result.candidate.fetch("calculation")).to eq("type" => "Integer", "value" => 85)
-      expect(result.reference.dig("queries", 0, "sql")).to eq('SELECT SUM("users"."id") FROM "users" LIMIT $1')
-      expect(result.candidate.dig("queries", 0, "sql")).to eq(
-        'SELECT SUM(subquery_for_sum."__vr_calc_col") AS "__vr_calc" FROM ' \
-        '(SELECT "users"."id" AS "__vr_calc_col" FROM "users" ORDER BY "users"."id" ASC LIMIT 2) subquery_for_sum'
-      )
-      expect(result.reference.dig("queries", 0, "binds")).to eq([{"type" => "Integer", "value" => 2}])
-      expect(result.candidate.dig("queries", 0, "binds")).to be_empty
+    {
+      sum: ["SUM", "ASC", 220, 85, 1],
+      minimum: ["MIN", "DESC", 42, 45, 0],
+      maximum: ["MAX", "ASC", 46, 43, 0],
+      average: ["AVG", "ASC", BigDecimal(44), BigDecimal("42.5"), 0]
+    }.each do |method, (function, direction, all, bounded, schema)|
+      it "limits rows before #{method} while Rails limits the aggregate result" do
+        result = run_pair(:"limited_user_id_#{method}", schema: schema)
+        expect_differences(result, :calculation, :sql, :binds)
+        expect(result.reference.fetch("calculation")).to eql(typed(all))
+        expect(result.candidate.fetch("calculation")).to eql(typed(bounded))
+        expect(result.reference.dig("queries", 0, "sql")).to eq(%(SELECT #{function}("users"."id") FROM "users" LIMIT $1))
+        expect(result.candidate.dig("queries", 0, "sql")).to eq(
+          %(SELECT #{function}(subquery_for_#{method}."__vr_calc_col") AS "__vr_calc" FROM ) +
+          %((SELECT "users"."id" AS "__vr_calc_col" FROM "users" ORDER BY "users"."id" #{direction} LIMIT 2) subquery_for_#{method})
+        )
+        expect(result.reference.dig("queries", 0, "binds")).to eq([typed(2)])
+        expect(result.candidate.dig("queries", 0, "binds")).to be_empty
+      end
     end
   end
 

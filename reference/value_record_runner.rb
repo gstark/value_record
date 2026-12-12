@@ -42,10 +42,6 @@ module ReferenceComparison
   class ValueRecordRunner
     # QueryEvent deliberately omits values. Keep the wire values local to this process.
     class RecordingAdapter < ValueRecord::Adapter
-      def compiled
-        @compiled ||= []
-      end
-
       def serialized_binds
         @serialized_binds ||= []
       end
@@ -56,29 +52,28 @@ module ReferenceComparison
       end
     end
 
-    # Row reads compile relations. Calculations compile aggregate managers directly.
-    class RecordingExecutor < ValueRecord::Relation::Executor
-      def compile(relation)
-        adapter.compiled << ValueRecord::Arel::Compiler.compile_with_bind_values(self.class.build_select_manager(relation))
-        super
+    # Existence checks compile directly, bypassing the relation executor.
+    # Observe the compiler once in this subprocess, before it serializes binds.
+    module RecordingCompiler
+      def compile_with_bind_values(manager)
+        super.tap { |query| RecordingCompiler.queries << query }
       end
 
-      def compile_manager(manager)
-        adapter.compiled << ValueRecord::Arel::Compiler.compile_with_bind_values(manager)
-        super
+      def self.queries
+        @queries ||= []
       end
     end
+    ValueRecord::Arel::Compiler.prepend(RecordingCompiler)
 
     def initialize(connection)
       @adapter = RecordingAdapter.from_connection(connection)
       [User, Company, Post].each do |model|
         model.adapter = @adapter
-        model.query_executor = RecordingExecutor.new(model: model, adapter: @adapter, schema_cache: model.schema_cache)
       end
     end
 
     def run(name)
-      @adapter.compiled.clear
+      RecordingCompiler.queries.clear
       @adapter.serialized_binds.clear
       capture = @adapter.capture_queries(include_schema: true) do
         Normalizer.read(ValueRecord::RecordNotFound) do |shape|
@@ -105,7 +100,7 @@ module ReferenceComparison
       end
 
       queries = capture.application_events.map.with_index do |event, index|
-        compiled = @adapter.compiled.fetch(index)
+        compiled = RecordingCompiler.queries.fetch(index)
         binds = @adapter.serialized_binds.fetch(index)
         unless event.sql == compiled.sql && event.bind_count == binds.size && binds.eql?(compiled.binds.map(&:value_for_database))
           raise "Executed query differs from the compiled query"
