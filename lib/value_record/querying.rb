@@ -221,6 +221,26 @@ module ValueRecord
       all.limit(value)
     end
 
+    def find(*ids)
+      all.find(*ids)
+    end
+
+    def find_by(*args, **kwargs)
+      all.find_by(*args, **kwargs)
+    end
+
+    def find_by!(*args, **kwargs)
+      all.find_by!(*args, **kwargs)
+    end
+
+    def first(limit = nil)
+      all.first(limit)
+    end
+
+    def first!
+      all.first!
+    end
+
     private
 
     def default_schema_cache_for(current_adapter)

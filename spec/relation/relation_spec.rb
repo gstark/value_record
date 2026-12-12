@@ -452,7 +452,6 @@ RSpec.describe ValueRecord::Relation do
         destroy_all
         default_scope
         before_save
-        first
         count
         any?
         nonexistent_method

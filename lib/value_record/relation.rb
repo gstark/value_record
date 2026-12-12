@@ -3,6 +3,7 @@
 require "value_record/arel"
 require "value_record/errors"
 require "value_record/relation/executor"
+require "value_record/relation/finder_methods"
 require "value_record/relation/predicate_builder"
 require "value_record/relation/where_clause"
 require "value_record/value_freezer"
@@ -100,6 +101,8 @@ module ValueRecord
 
     UNSPECIFIED = Object.new.freeze
     private_constant :UNSPECIFIED
+
+    include FinderMethods
 
     attr_reader :model, :table, :state
 
