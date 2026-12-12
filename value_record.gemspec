@@ -14,6 +14,6 @@ Gem::Specification.new do |spec|
   spec.files = (Dir.glob("lib/**/*.rb") + ["README.md", "LICENSE.txt", "THIRD_PARTY_NOTICES.md"]).sort
   spec.require_paths = ["lib"]
 
-  spec.add_dependency "bigdecimal"
+  spec.add_dependency "bigdecimal", ">= 3.1", "< 5.0"
   spec.add_dependency "pg", ">= 1.5", "< 2.0"
 end
