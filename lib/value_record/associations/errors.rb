@@ -7,6 +7,9 @@ module ValueRecord
     class AssociationError < Error
     end
 
+    class AmbiguousHasOneError < AssociationError
+    end
+
     class AssociationNotLoadedError < AssociationError
     end
 
