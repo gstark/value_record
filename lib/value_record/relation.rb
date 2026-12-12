@@ -18,24 +18,28 @@ module ValueRecord
       def freeze_node(node)
         return node if node.frozen?
 
+        copy_node(node) { |child| freeze_node(child) }
+      end
+
+      def copy_node(node)
         case node
         when Arel::Nodes::Unary
           copy = node.dup
-          copy.expr = freeze_node(copy.expr)
+          copy.expr = yield(copy.expr)
           copy.freeze
         when Arel::Nodes::Nary
           copy = node.dup
-          copy.children.map! { |child| freeze_node(child) }
+          copy.children.map! { |child| yield(child) }
           copy.children.freeze
           copy.freeze
         when Arel::Nodes::Binary
           copy = node.dup
-          copy.left = freeze_node(copy.left)
-          copy.right = freeze_node(copy.right)
+          copy.left = yield(copy.left)
+          copy.right = yield(copy.right)
           copy.freeze
         when Arel::Nodes::Function
           copy = node.dup
-          copy.expressions = freeze_node(copy.expressions)
+          copy.expressions = yield(copy.expressions)
           copy.name = freeze_node(copy.name) if copy.respond_to?(:name=)
           copy.freeze
         when Arel::Attributes::Attribute
@@ -44,7 +48,7 @@ module ValueRecord
           copy.relation = copy.relation.frozen? ? copy.relation : copy.relation.dup.freeze
           copy.freeze
         when Array
-          node.map { |item| freeze_node(item) }.freeze
+          node.map { |item| yield(item) }.freeze
         when Arel::Nodes::Node
           node.dup.freeze
         else
@@ -129,6 +133,19 @@ module ValueRecord
         freeze
       end
 
+      def missing(*associations)
+        names = association_names(associations)
+        relation = @relation.left_outer_joins(*names)
+        filter_associations(relation, names) { |key| key.eq(nil) }
+      end
+
+      def associated(*associations)
+        names = association_names(associations)
+        joined = @relation.joins_values.filter_map { |join| join.name if join.path.one? }
+        relation = @relation.joins(*(names - joined))
+        filter_associations(relation, names) { |key| key.not_eq(nil) }
+      end
+
       def not(*args, **kwargs)
         if args.empty? && kwargs.empty?
           raise ArgumentError, "where.not requires at least one condition"
@@ -147,6 +164,31 @@ module ValueRecord
 
       def hash
         [self.class, @relation].hash
+      end
+
+      private
+
+      def association_names(associations)
+        raise ArgumentError, "expected at least one association" if associations.empty?
+
+        associations.map do |name|
+          unless name.is_a?(Symbol) || name.instance_of?(String)
+            raise ArgumentError, "expected an association name, got #{name.inspect}"
+          end
+          name.to_sym
+        end.uniq
+      end
+
+      def filter_associations(relation, names)
+        predicates = names.map do |name|
+          join = relation.joins_values.find { |entry| entry.path.one? && entry.name == name }
+          reflection = relation.model.reflect_on_association(name)
+          key = reflection.belongs_to? ? join.target_key : reflection.target_class.primary_key
+          raise ArgumentError, "association #{name} requires a target primary key" unless key
+
+          yield(join.table[key].freeze)
+        end
+        relation.where(*predicates)
       end
     end
 
@@ -447,20 +489,22 @@ module ValueRecord
       name = validate_column_name(key)
       return [@table, @table.name] if name == @table.name
 
-      aliased = joins_values.find { |entry| entry.table_alias == name }
-      return [aliased.table, aliased.table_name] if aliased
-
-      matching = joins_values.select { |entry| entry.table_name == name }
-      if matching.size > 1
-        aliases = matching.map(&:effective_name).join(", ")
-        raise ArgumentError, "Ambiguous table reference #{name.inspect}: joined via multiple paths (#{aliases})"
-      end
-      return [matching.first.table, matching.first.table_name] if matching.one?
+      join = joins_values.find { |entry| entry.table_alias == name } || joined_table(name)
+      return [join.table, join.table_name] if join
 
       # Let the base builder validate Hash values for columns such as jsonb.
       return if @predicate_builder
 
       raise UnknownColumnError, "Unknown table #{name.inspect}"
+    end
+
+    def joined_table(name)
+      matching = joins_values.select { |entry| entry.table_name == name }
+      if matching.size > 1
+        aliases = matching.map(&:effective_name).join(", ")
+        raise ArgumentError, "Ambiguous table reference #{name.inspect}: joined via multiple paths (#{aliases})"
+      end
+      matching.first
     end
 
     def joined_predicate_builder(table, table_name)

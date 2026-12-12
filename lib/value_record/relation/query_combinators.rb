@@ -60,23 +60,26 @@ module ValueRecord
         )
       end
 
+      # A foreign scope must target one explicit join. Only the base relation
+      # can specify projections and join paths.
       def merge(other)
-        validate_combinable_relation!(other, :merge)
+        validate_relation!(other, :merge)
+        incoming = same_source?(other) ? other.state : foreign_scope_state(other)
 
-        merged_where = freeze_where_clause(@state.where_clause.merge(other.where_clause))
-        merged_selects = other.select_values.empty? ? @state.select_values : (@state.select_values + other.select_values).uniq
-        merged_orders = other.order_values.empty? ? @state.order_values : (@state.order_values + other.order_values)
+        merged_where = freeze_where_clause(@state.where_clause.merge(incoming.where_clause))
+        merged_selects = incoming.select_values.empty? ? select_values : (select_values + incoming.select_values).uniq
+        merged_orders = incoming.order_values.empty? ? order_values : (order_values + incoming.order_values)
 
         with_state(
           @state.with(
             where_clause: merged_where,
             select_values: merged_selects,
-            joins_values: join_builder.combine(joins_values, other.joins_values),
+            joins_values: join_builder.combine(joins_values, incoming.joins_values),
             order_values: merged_orders,
-            limit_value: other.limit_value || limit_value,
-            offset_value: other.offset_value || offset_value,
-            distinct_value: other.distinct_value.nil? ? distinct_value : other.distinct_value,
-            null_relation: null_relation? || other.null_relation?
+            limit_value: incoming.limit_value || limit_value,
+            offset_value: incoming.offset_value || offset_value,
+            distinct_value: incoming.distinct_value.nil? ? distinct_value : incoming.distinct_value,
+            null_relation: null_relation? || incoming.null_relation
           )
         )
       end
@@ -134,13 +137,49 @@ module ValueRecord
         where
       end
 
-      def validate_combinable_relation!(other, method_name)
+      def validate_relation!(other, method_name)
         unless other.is_a?(Relation)
           raise ArgumentError, "You have passed #{other.class} object to ##{method_name}. Pass a ValueRecord::Relation object instead."
         end
+      end
 
-        unless @model == other.model && @table == other.table
+      def same_source?(other)
+        @model == other.model && @table == other.table
+      end
+
+      def validate_combinable_relation!(other, method_name)
+        validate_relation!(other, method_name)
+        unless same_source?(other)
           raise ArgumentError, "Relation passed to ##{method_name} must be for the same model and table"
+        end
+      end
+
+      def foreign_scope_state(other)
+        join = joined_table(other.table.name)
+        unless join
+          raise ArgumentError, "For #merge, #{other.table.name.inspect} must be explicitly joined first unless both relations use the same model and table"
+        end
+        unless other.select_values.empty?
+          raise ArgumentError, "cannot merge a foreign scope with select values"
+        end
+        unless other.joins_values.empty?
+          raise ArgumentError, "cannot merge a foreign scope with joins"
+        end
+        return other.state if join.table == other.table
+
+        predicates = other.where_clause.predicates.map { |node| qualify_node(node, other.table, join.table) }
+        orders = other.order_values.map { |node| qualify_node(node, other.table, join.table) }
+        other.state.with(where_clause: WhereClause.new(predicates), order_values: orders)
+      end
+
+      def qualify_node(node, source, target)
+        case node
+        when Arel::Attributes::Attribute
+          (node.relation == source) ? target[node.name].freeze : node
+        when Arel::Nodes::BoundSqlLiteral, Arel::Nodes::SqlLiteral
+          raise ArgumentError, "cannot qualify literal SQL with a join alias"
+        else
+          NodeFreezer.copy_node(node) { |child| qualify_node(child, source, target) }
         end
       end
 
