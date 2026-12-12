@@ -26,7 +26,8 @@ module ValueRecord
         LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
         LEFT JOIN pg_catalog.pg_constraint k ON k.conrelid = c.oid AND k.contype = 'p'
         LEFT JOIN pg_catalog.unnest(k.conkey) WITH ORDINALITY AS pk(attnum, ordinality) ON pk.attnum = a.attnum
-        WHERE n.nspname = COALESCE($1::text, pg_catalog.current_schema()::text)
+        WHERE CASE WHEN $1::text IS NULL THEN pg_catalog.pg_table_is_visible(c.oid)
+                   ELSE n.nspname = $1::text END
           AND c.relname = $2::text AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
         ORDER BY a.attnum
       SQL

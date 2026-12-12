@@ -194,7 +194,8 @@ module ValueRecord
 
       def allocate_alias(reflection, parent_table, used_names)
         association_segment = reflection.has_many? ? reflection.name.to_s : Naming.pluralize(reflection.name.to_s)
-        parent_table_name = real_table_name(parent_table)
+        # An alias must be a single identifier even when its parent is schema-qualified.
+        parent_table_name = real_table_name(parent_table).tr(".", "_")
         base_alias = "#{association_segment}_#{parent_table_name}"
         return base_alias unless used_names.key?(base_alias)
 
