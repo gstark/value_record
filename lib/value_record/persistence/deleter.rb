@@ -66,12 +66,14 @@ module ValueRecord
           returning: :*
         )
         # Return a deeply frozen snapshot marked unpersisted because the row no longer exists in PostgreSQL.
-        rows = write_target.execute_write_and_map(compiled, category: :delete, mode: :record, persisted: false)
-        write_target.raise_write_miss!(:delete, where) if rows.empty?
-
-        unless rows.size == 1
-          raise Error, "Expected DELETE ... RETURNING * to return 1 row, got #{rows.size}"
+        rows = write_target.with_single_row_guard do
+          deleted = write_target.execute_write_and_map(compiled, category: :delete, mode: :record, persisted: false)
+          if deleted.size > 1
+            raise Error, "Expected DELETE ... RETURNING * to return 1 row, got #{deleted.size}"
+          end
+          deleted
         end
+        write_target.raise_write_miss!(:delete, where) if rows.empty?
 
         rows.fetch(0)
       end

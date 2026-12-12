@@ -17,7 +17,19 @@ module ValueRecord
                pg_catalog.format_type(a.atttypid, a.atttypmod) AS sql_type,
                NOT a.attnotnull AS nullable, a.attidentity, a.attgenerated,
                pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS expression,
-               pk.ordinality AS key_position
+               pk.ordinality AS key_position,
+               EXISTS (
+                 SELECT 1
+                 FROM pg_catalog.pg_index idx
+                 WHERE idx.indrelid = c.oid
+                   AND idx.indisunique
+                   AND idx.indisvalid
+                   AND idx.indisready
+                   AND idx.indpred IS NULL
+                   AND idx.indexprs IS NULL
+                   AND idx.indnkeyatts = 1
+                   AND idx.indkey[0] = a.attnum
+               ) AS is_unique
         FROM pg_catalog.pg_class c
         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
         LEFT JOIN pg_catalog.pg_attribute a
@@ -50,11 +62,12 @@ module ValueRecord
         end
 
         relation = rows.first
+        relation_kind = RELATION_KINDS.fetch(relation["relkind"])
         primary_key = resolve_primary_key(rows, primary_key)
-        columns = rows.filter_map { |row| build_column(row, primary_key) if row["attnum"] }
+        columns = rows.filter_map { |row| build_column(row, primary_key, relation_kind) if row["attnum"] }
         TableMetadata.new(
           schema: relation["nspname"], name: relation["relname"],
-          relation_kind: RELATION_KINDS.fetch(relation["relkind"]), columns:, primary_key:
+          relation_kind:, columns:, primary_key:
         )
       end
 
@@ -89,17 +102,18 @@ module ValueRecord
         raise InvalidPrimaryKeyError, "Invalid primary key #{override.inspect} for #{table.inspect}"
       end
 
-      def build_column(row, primary_key)
+      def build_column(row, primary_key, relation_kind)
         name = row["attname"].to_sym
         identity = IDENTITY_KINDS[row["attidentity"]]
         generated = :stored if row["attgenerated"] == "s"
         expression = row["expression"]
+        unique = (%i[view materialized_view].include?(relation_kind) ? nil : row["is_unique"] == true)
         ColumnMetadata.new(
           name:, position: row["attnum"], oid: row["oid"], sql_type: row["sql_type"],
           type_name: row["typname"], type_modifier: row["atttypmod"], nullable: row["nullable"],
           default_sql: (expression unless generated || identity), identity:, generated:,
           generated_sql: (expression if generated), primary_key: name == primary_key,
-          dimensions: row["attndims"].to_i
+          dimensions: row["attndims"].to_i, unique:
         )
       end
     end

@@ -186,8 +186,9 @@ module ValueRecord
 
     def map(result, persisted: true)
       record, plan = build_plan(result)
-      if record && (!@model.schema_loaded? || @model.members != @names)
-        bind_model_schema(plan.transform_values(&:last))
+      if record
+        plan_codecs = plan.transform_values(&:last)
+        bind_model_schema(plan_codecs) if model_schema_needs_bind?(plan_codecs)
       end
 
       return EMPTY_ROWS if result.rows.empty?
@@ -319,7 +320,7 @@ module ValueRecord
         codecs_by_name[name] = codec_for(name, oids[idx])
       end
 
-      if record && (!@model.schema_loaded? || @model.members != @names)
+      if record && model_schema_needs_bind?(codecs_by_name)
         bind_model_schema(codecs_by_name)
       end
 
@@ -632,6 +633,16 @@ module ValueRecord
       return false if @mode == :auto
 
       raise IncompleteRecordError.new(missing_columns: @names - selected, extra_columns: selected - @names)
+    end
+
+    def model_schema_needs_bind?(codecs_by_name)
+      return true if !@model.schema_loaded? || @model.members != @names
+
+      current_types = @model.attribute_types
+      explicit_types = @model.respond_to?(:explicit_attribute_types) ? @model.explicit_attribute_types : {}
+      codecs_by_name.any? do |name, codec|
+        current_types.key?(name) && !explicit_types.key?(name) && !current_types[name].equal?(codec)
+      end
     end
 
     def bind_model_schema(types)

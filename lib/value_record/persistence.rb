@@ -74,6 +74,21 @@ module ValueRecord
         table.primary_key || raise(MissingPrimaryKeyError, "Primary key is not defined for #{@model}")
       end
 
+      def primary_key_not_unique?
+        pk = table.primary_key
+        return false unless pk && !table.view?
+
+        table.column(pk)&.unique == false
+      end
+
+      def with_single_row_guard(&block)
+        if primary_key_not_unique? && adapter.respond_to?(:transaction)
+          adapter.transaction(&block)
+        else
+          yield
+        end
+      end
+
       def snapshot_conditions
         pk = primary_key!
         id = @baseline&.fetch(pk, nil)

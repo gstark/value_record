@@ -90,8 +90,13 @@ module ValueRecord
         metadata = resolve_table_metadata
         pk = validate_batch_key!(metadata ? metadata.primary_key : declared)
         if metadata
-          type = metadata.column!(pk).type_name
+          pk_column = metadata.column!(pk)
+          type = pk_column.type_name
           raise ArgumentError, "unsupported batch primary key type #{type}" unless KEY_TYPES.include?(type.to_s)
+          if !metadata.view? && pk_column.unique == false
+            raise ArgumentError,
+              "batching requires primary key #{pk.inspect} to have a unique constraint or unique index on #{metadata.qualified_name}"
+          end
         end
         first = finder_bind(pk, start) unless start.nil?
         last = finder_bind(pk, finish) unless finish.nil?

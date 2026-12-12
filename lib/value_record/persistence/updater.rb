@@ -53,7 +53,13 @@ module ValueRecord
           where:,
           returning: :*
         )
-        rows = target.execute_write_and_map(compiled, category: :update, mode: :auto)
+        rows = target.with_single_row_guard do
+          written = target.execute_write_and_map(compiled, category: :update, mode: :auto)
+          if written.size > 1
+            raise Error, "Expected UPDATE ... RETURNING * to return 1 row, got #{written.size}"
+          end
+          written
+        end
         target.raise_write_miss!(:update, where) if rows.empty?
 
         row = rows.fetch(0)
@@ -81,12 +87,14 @@ module ValueRecord
           [name, target.bind(name, value)]
         end
         compiled = compile_patch(target, assignments, pk, pk_bind)
-        rows = target.execute_write_and_map(compiled, category: :update, mode: :record)
-        raise target.record_not_found(pk) if rows.empty?
-
-        unless rows.size == 1
-          raise Error, "Expected UPDATE ... RETURNING * to return 1 row, got #{rows.size}"
+        rows = target.with_single_row_guard do
+          written = target.execute_write_and_map(compiled, category: :update, mode: :record)
+          if written.size > 1
+            raise Error, "Expected UPDATE ... RETURNING * to return 1 row, got #{written.size}"
+          end
+          written
         end
+        raise target.record_not_found(pk) if rows.empty?
 
         rows.fetch(0)
       end

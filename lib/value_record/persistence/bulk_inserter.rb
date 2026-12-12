@@ -90,7 +90,14 @@ module ValueRecord
       def returned_rows(result)
         mode = (@returning == :*) ? :record : :projection
         @mapper ||= @target.mapper(mode)
-        rows = @mapper.map(result)
+        rows = begin
+          @mapper.map(result)
+        rescue IncompleteRecordError
+          raise unless mode == :record
+
+          @mapper = @target.reload_table_mapper
+          @mapper.map(result)
+        end
         (mode == :record) ? rows : rows.map(&:to_h)
       end
 

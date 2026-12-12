@@ -5,24 +5,31 @@ module ValueRecord
     class Upserter
       MAX_PARAMETERS = BulkInserter::MAX_PARAMETERS
       INTEGER_TYPE_NAMES = %w[int2 int4 int8].freeze
+      STALE_INDEX_SENTINEL = "__vr_stale_index"
+      NAN_KEY_SENTINEL = Object.new.freeze
+
+      class StaleIndexError < StandardError
+      end
 
       IndexInfo = Data.define(
-        :index_name, :constraint_name, :unique, :primary, :valid,
-        :partial, :expression, :deferrable, :columns
+        :index_name, :index_oid, :constraint_name, :unique, :primary, :valid,
+        :partial, :expression, :deferrable, :nulls_not_distinct, :columns
       )
 
-      ConflictTarget = Data.define(:columns, :constraint_name)
+      ConflictTarget = Data.define(:columns, :constraint_name, :index_name, :index_oid, :nulls_not_distinct)
 
       module IndexCatalog
         CATALOG_SQL = <<~SQL
           SELECT
             i.relname AS index_name,
+            idx.indexrelid::bigint AS index_oid,
             idx.indisunique AS is_unique,
             idx.indisprimary AS is_primary,
             idx.indisvalid AS is_valid,
             idx.indisready AS is_ready,
             idx.indpred IS NOT NULL AS is_partial,
             idx.indexprs IS NOT NULL AS has_expressions,
+            idx.indnullsnotdistinct AS nulls_not_distinct,
             con.conname AS constraint_name,
             con.condeferrable AS is_deferrable,
             k.attnum AS key_attnum,
@@ -98,6 +105,7 @@ module ValueRecord
             expression = first["has_expressions"] || attnums.any? { |n| n.nil? || n.zero? }
             IndexInfo.new(
               index_name: -index_name,
+              index_oid: first["index_oid"].to_i,
               constraint_name: first["constraint_name"] ? -first["constraint_name"] : nil,
               unique: first["is_unique"] == true,
               primary: first["is_primary"] == true,
@@ -105,6 +113,7 @@ module ValueRecord
               partial: first["is_partial"] == true,
               expression:,
               deferrable: first["is_deferrable"] == true,
+              nulls_not_distinct: first["nulls_not_distinct"] == true,
               columns:
             )
           end.freeze
@@ -112,7 +121,8 @@ module ValueRecord
         private_class_method :introspect
       end
 
-      private_constant :MAX_PARAMETERS, :INTEGER_TYPE_NAMES, :IndexInfo, :ConflictTarget, :IndexCatalog
+      private_constant :MAX_PARAMETERS, :INTEGER_TYPE_NAMES, :STALE_INDEX_SENTINEL, :NAN_KEY_SENTINEL,
+        :StaleIndexError, :IndexInfo, :ConflictTarget, :IndexCatalog
 
       def initialize(model)
         @model = model
@@ -130,21 +140,47 @@ module ValueRecord
         values = normalize_rows(rows)
         @target = InsertTarget.new(@model)
         @quoter = Arel::Quoter.default
-        @conflict_target = resolve_conflict_target(unique_spec)
         codecs = @columns.to_h { |name| [name, @target.insert_codec!(name)] }
-        @update_columns = resolve_update_columns(explicit_updates)
+        prepare_upsert_plan!(unique_spec, explicit_updates)
         @returning = returning_columns(returning)
         serialize_rows!(values, codecs)
         validate_unique_conflict_keys!(values)
 
         limit = MAX_PARAMETERS / @columns.size
         size = batch_size ? [batch_size, limit].min : limit
-        return upsert_batches(values, size) if values.size <= size
-
-        @target.adapter.transaction { upsert_batches(values, size) }
+        run_upsert_with_stale_index_retry(values, size, unique_spec, explicit_updates)
       end
 
       private
+
+      def prepare_upsert_plan!(unique_spec, explicit_updates)
+        remove_instance_variable(:@increment_lock_version) if defined?(@increment_lock_version)
+        @conflict_target = resolve_conflict_target(unique_spec)
+        if @target.locking_column && @conflict_target.columns.include?(@target.locking_column)
+          raise ArgumentError,
+            "Cannot use optimistic locking column #{@target.locking_column.inspect} in upsert_all conflict target " \
+            "for table #{@target.table.qualified_name.inspect}"
+        end
+        @update_columns = resolve_update_columns(explicit_updates)
+      end
+
+      def run_upsert_with_stale_index_retry(values, size, unique_spec, explicit_updates)
+        retried = false
+        begin
+          return upsert_batches(values, size) if values.size <= size
+
+          @target.adapter.transaction { upsert_batches(values, size) }
+        rescue StaleIndexError
+          if retried || @target.adapter.in_transaction?
+            raise InvalidStatementError, "Unique index #{@conflict_target.index_name.inspect} changed during upsert_all"
+          end
+
+          retried = true
+          prepare_upsert_plan!(unique_spec, explicit_updates)
+          validate_unique_conflict_keys!(values)
+          retry
+        end
+      end
 
       def normalize_unique_by(unique_by)
         case unique_by
@@ -230,7 +266,13 @@ module ValueRecord
 
           validate_index!(matched)
           constraint_name = (matched.constraint_name == name_str) ? matched.constraint_name : nil
-          return ConflictTarget.new(columns: matched.columns, constraint_name:)
+          return ConflictTarget.new(
+            columns: matched.columns,
+            constraint_name:,
+            index_name: constraint_name ? nil : matched.index_name,
+            index_oid: constraint_name ? nil : matched.index_oid,
+            nulls_not_distinct: matched.nulls_not_distinct
+          )
         end
 
         return resolve_matched_column_indexes(column_matches, unique_by) unless column_matches.empty?
@@ -254,7 +296,15 @@ module ValueRecord
       def resolve_matched_column_indexes(matches, raw_target)
         unique_matches = matches.select(&:unique)
         usable = unique_matches.find { |idx| !idx.partial && !idx.expression && !idx.deferrable && idx.valid }
-        return ConflictTarget.new(columns: usable.columns, constraint_name: nil) if usable
+        if usable
+          return ConflictTarget.new(
+            columns: usable.columns,
+            constraint_name: nil,
+            index_name: nil,
+            index_oid: nil,
+            nulls_not_distinct: usable.nulls_not_distinct
+          )
+        end
 
         if (rejected = unique_matches.first)
           validate_index!(rejected)
@@ -363,13 +413,16 @@ module ValueRecord
       end
 
       def validate_unique_conflict_keys!(values)
-        key_indices = @conflict_target.columns.map { |col| @columns.index(col) }
-        return if key_indices.any?(&:nil?)
+        return unless @conflict_target.columns.all? { |col| @columns.include?(col) }
+
+        key_specs = @conflict_target.columns.map do |col|
+          [@columns.index(col), @target.table.column(col)&.type_name]
+        end
 
         seen = {}
         values.each do |row|
-          key = key_indices.map { |idx| row[idx] }
-          next if key.any?(&:nil?)
+          key = key_specs.map { |idx, type_name| normalize_conflict_key_value(row[idx], type_name) }
+          next if key.any?(&:nil?) && !@conflict_target.nulls_not_distinct
           if seen.key?(key)
             raise ArgumentError,
               "Duplicate conflict key for #{@conflict_target.columns.inspect} in upsert_all rows"
@@ -377,6 +430,46 @@ module ValueRecord
 
           seen[key] = true
         end
+      end
+
+      def normalize_conflict_key_value(value, type_name)
+        return nil if value.nil?
+
+        case type_name
+        when "citext"
+          value.is_a?(String) ? value.downcase : value
+        when "bpchar"
+          value.is_a?(String) ? value.rstrip : value
+        when "numeric", "decimal"
+          normalize_numeric_conflict_key(value)
+        when "float4", "float8"
+          normalize_float_conflict_key(value)
+        else
+          value
+        end
+      end
+
+      def normalize_numeric_conflict_key(value)
+        str = value.to_s.strip
+        return NAN_KEY_SENTINEL if str.casecmp?("nan")
+        return Float::INFINITY if str.casecmp?("infinity") || str.casecmp?("+infinity")
+        return -Float::INFINITY if str.casecmp?("-infinity")
+
+        BigDecimal(str)
+      rescue ArgumentError
+        value
+      end
+
+      def normalize_float_conflict_key(value)
+        str = value.to_s.strip
+        return NAN_KEY_SENTINEL if str.casecmp?("nan")
+        return Float::INFINITY if str.casecmp?("infinity") || str.casecmp?("+infinity")
+        return -Float::INFINITY if str.casecmp?("-infinity")
+
+        num = Float(str)
+        (num == 0.0) ? 0.0 : num
+      rescue ArgumentError
+        value
       end
 
       def returning_columns(returning)
@@ -396,31 +489,59 @@ module ValueRecord
       def upsert_batches(values, size)
         statements = {}
         rows = []
+        batch_index = 0
         count = values.each_slice(size).sum do |batch|
           sql = statements[batch.size] ||= upsert_sql(batch.size)
           result = @target.execute_write_sql(sql, batch.flatten(1), category: :insert)
           rows.concat(returned_rows(result)) unless result.empty?
+          batch_index += 1
           result.affected_rows
         end
         BulkInsertResult.new(count, rows.freeze)
-      rescue InvalidStatementError => error
-        IndexCatalog.invalidate(@target.adapter, @target.table) if error.sqlstate == "42P10"
+      rescue StatementError => error
+        if error.sqlstate == "42P10" || error.sqlstate == "42704"
+          IndexCatalog.invalidate(@target.adapter, @target.table)
+        elsif error.sqlstate == "22P02" && stale_index_error?(error)
+          IndexCatalog.invalidate(@target.adapter, @target.table)
+          raise StaleIndexError if batch_index == 0
+        end
         raise
+      end
+
+      def stale_index_error?(error)
+        error.message.include?(STALE_INDEX_SENTINEL) ||
+          error.cause&.message&.include?(STALE_INDEX_SENTINEL) == true
       end
 
       def returned_rows(result)
         mode = (@returning == :*) ? :record : :projection
         @mapper ||= @target.mapper(mode)
-        rows = @mapper.map(result)
+        rows = begin
+          @mapper.map(result)
+        rescue IncompleteRecordError
+          raise unless mode == :record
+
+          @mapper = @target.reload_table_mapper
+          @mapper.map(result)
+        end
         (mode == :record) ? rows : rows.map(&:to_h)
       end
 
       def upsert_sql(size)
         sql = "INSERT INTO #{@quoter.quote_table_name(@target.table_name)}"
         sql << " (#{quoted_columns(@columns)}) VALUES "
+        guard_expr = standalone_index_guard_expr
+        first_sql_type = @target.table.column!(@columns.first).sql_type if guard_expr
         index = 0
         sql << Array.new(size) do
-          "(" + @columns.map { "$#{index += 1}" }.join(", ") + ")"
+          "(" + @columns.map do
+            placeholder = "$#{index += 1}"
+            if index == 1 && guard_expr
+              "CASE WHEN (#{guard_expr}) THEN #{placeholder}::#{first_sql_type} END"
+            else
+              placeholder
+            end
+          end.join(", ") + ")"
         end.join(", ")
         sql << " ON CONFLICT #{conflict_clause} DO UPDATE SET #{update_assignments}"
         if @returning == :*
@@ -429,6 +550,14 @@ module ValueRecord
           sql << " RETURNING #{quoted_columns(@returning)}"
         end
         sql
+      end
+
+      def standalone_index_guard_expr
+        return nil unless @conflict_target.index_oid && @conflict_target.constraint_name.nil?
+
+        qualified = "#{quote_identifier(@target.table.schema)}.#{quote_identifier(@conflict_target.index_name)}"
+        "CASE WHEN pg_catalog.to_regclass(#{@quoter.quote(qualified)})::oid = #{@conflict_target.index_oid}::oid " \
+          "THEN TRUE ELSE ('#{STALE_INDEX_SENTINEL}_' || pg_catalog.clock_timestamp()::text)::boolean END"
       end
 
       def conflict_clause
