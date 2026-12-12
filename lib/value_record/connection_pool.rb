@@ -127,11 +127,28 @@ module ValueRecord
       if defined?(PG::PQTRANS_IDLE) && connection.respond_to?(:transaction_status)
         return false unless connection.transaction_status == PG::PQTRANS_IDLE
       end
-      return connection.status == PG::CONNECTION_OK if defined?(PG::CONNECTION_OK) && connection.respond_to?(:status)
+      if defined?(PG::CONNECTION_OK) && connection.respond_to?(:status)
+        return false unless connection.status == PG::CONNECTION_OK
+      end
+      if defined?(PG::Connection) && connection.is_a?(PG::Connection) && pending_input?(connection)
+        return verify_pg_connection(connection)
+      end
 
       true
     rescue
       false
+    end
+
+    def pending_input?(connection)
+      io = connection.socket_io
+      !(io.respond_to?(:wait_readable) ? io.wait_readable(0) : IO.select([io], nil, nil, 0)).nil?
+    end
+
+    def verify_pg_connection(connection)
+      result = connection.exec("")
+      connection.status == PG::CONNECTION_OK && connection.transaction_status == PG::PQTRANS_IDLE
+    ensure
+      result&.clear
     end
 
     def discard(connection)
