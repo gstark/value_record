@@ -1067,6 +1067,7 @@ module ValueRecord
         when Hash
           predicates.concat(build_hash_predicates(arg))
         when Arel::Nodes::Node
+          validate_predicate_node!(arg, clause: clause)
           predicates << freeze_node(arg)
         else
           raise ArgumentError, "unsupported #{clause} condition: #{arg.inspect} (expected Hash or ValueRecord::Arel::Nodes::Node)"
@@ -1272,13 +1273,7 @@ module ValueRecord
     end
 
     def validate_expression_attribute(attribute, clause:, allow_star:)
-      relation = attribute.relation
-      if relation.nil? ||
-          !relation.respond_to?(:name) ||
-          relation.name.is_a?(Arel::Nodes::SqlLiteral) ||
-          (relation.respond_to?(:table_alias) && relation.table_alias.is_a?(Arel::Nodes::SqlLiteral))
-        raise ArgumentError, "invalid #{clause} attribute relation: #{attribute.inspect}"
-      end
+      validate_attribute_relation(attribute.relation, clause: clause, context: attribute)
 
       name = attribute.name
       if name.is_a?(Arel::Nodes::SqlLiteral)
@@ -1290,6 +1285,105 @@ module ValueRecord
       validated = validate_column_name(name)
       if validated == "*" || validated.include?("\0") || !/\S/.match?(validated)
         raise ArgumentError, "invalid #{clause} column: #{name.inspect}"
+      end
+    end
+
+    def validate_attribute_relation(relation, clause:, context:)
+      if relation.nil? || !relation.respond_to?(:name)
+        raise ArgumentError, "invalid #{clause} attribute relation: #{context.inspect}"
+      end
+
+      case relation
+      when Arel::Nodes::TableAlias
+        validate_attribute_relation(relation.relation, clause: clause, context: context)
+        alias_name = relation.name
+        if alias_name.is_a?(Arel::Nodes::SqlLiteral)
+          raise ArgumentError, "raw Arel::Nodes::SqlLiteral is not supported in #{clause}; use ValueRecord::SqlExpression instead"
+        end
+        validate_relation_identifier!(alias_name, clause: clause, context: context)
+      when Arel::Table
+        if relation.name.is_a?(Arel::Nodes::SqlLiteral) || relation.table_alias.is_a?(Arel::Nodes::SqlLiteral)
+          raise ArgumentError, "raw Arel::Nodes::SqlLiteral is not supported in #{clause}; use ValueRecord::SqlExpression instead"
+        end
+        validate_relation_identifier!(relation.name, clause: clause, context: context)
+        validate_relation_identifier!(relation.table_alias, clause: clause, context: context) unless relation.table_alias.nil?
+      else
+        if relation.name.is_a?(Arel::Nodes::SqlLiteral) ||
+            (relation.respond_to?(:table_alias) && relation.table_alias.is_a?(Arel::Nodes::SqlLiteral))
+          raise ArgumentError, "invalid #{clause} attribute relation: #{context.inspect}"
+        end
+      end
+    end
+
+    def validate_relation_identifier!(identifier, clause:, context:)
+      name = identifier.is_a?(Symbol) ? identifier.name : identifier
+      unless name.is_a?(String) && !name.empty? && !name.include?("\0") && /\S/.match?(name)
+        raise ArgumentError, "invalid #{clause} attribute relation: #{context.inspect}"
+      end
+    end
+
+    def validate_predicate_node!(node, clause:, allow_star: false)
+      case node
+      when nil, true, false, Integer, Float, Symbol, Arel::Nodes::BoundSqlLiteral,
+           Arel::Nodes::BindParam, Arel::BindValue, Arel::Nodes::True, Arel::Nodes::False, Arel::Nodes::Distinct
+        nil
+      when Arel::Nodes::SqlLiteral
+        return if allow_star && node.to_s == "*"
+
+        raise ArgumentError, "raw Arel::Nodes::SqlLiteral is not supported in #{clause}; use ValueRecord::SqlExpression instead"
+      when Arel::Attributes::Attribute
+        validate_expression_attribute(node, clause: clause, allow_star: allow_star)
+      when Arel::Table, Arel::Nodes::TableAlias
+        validate_attribute_relation(node, clause: clause, context: node)
+      when Arel::Nodes::Casted
+        if node.value.is_a?(Arel::Nodes::SqlLiteral)
+          raise ArgumentError, "raw Arel::Nodes::SqlLiteral is not supported in #{clause}; use ValueRecord::SqlExpression instead"
+        end
+        validate_predicate_node!(node.attribute, clause: clause) unless node.attribute.nil?
+      when Arel::Nodes::Quoted
+        if node.expr.is_a?(Arel::Nodes::SqlLiteral)
+          raise ArgumentError, "raw Arel::Nodes::SqlLiteral is not supported in #{clause}; use ValueRecord::SqlExpression instead"
+        end
+      when Arel::Nodes::Function
+        validate_expression_function(node, clause: clause, allow_star: node.is_a?(Arel::Nodes::Count))
+      when Arel::Nodes::Matches
+        validate_predicate_node!(node.left, clause: clause)
+        validate_predicate_node!(node.right, clause: clause)
+        validate_predicate_node!(node.escape, clause: clause) unless node.escape.nil?
+      when Arel::Nodes::Binary
+        validate_predicate_node!(node.left, clause: clause)
+        validate_predicate_node!(node.right, clause: clause)
+      when Arel::Nodes::Unary
+        validate_predicate_node!(node.expr, clause: clause)
+      when Arel::Nodes::Nary
+        node.children.each { |child| validate_predicate_node!(child, clause: clause) }
+      when Arel::SelectManager
+        validate_predicate_node!(node.ast, clause: clause)
+      when Arel::Nodes::SelectStatement
+        node.cores.each { |core| validate_predicate_node!(core, clause: clause) }
+        node.orders.each { |order| validate_ordering(order) }
+        validate_predicate_node!(node.limit, clause: clause)
+        validate_predicate_node!(node.offset, clause: clause)
+        validate_predicate_node!(node.lock, clause: clause)
+        validate_predicate_node!(node.with, clause: clause)
+      when Arel::Nodes::SelectCore
+        validate_predicate_node!(node.source, clause: clause)
+        validate_predicate_node!(node.set_quantifier, clause: clause)
+        validate_predicate_node!(node.optimizer_hints, clause: clause)
+        node.projections.each { |proj| validate_predicate_node!(proj, clause: clause, allow_star: true) }
+        node.wheres.each { |pred| validate_predicate_node!(pred, clause: clause) }
+        node.groups.each { |grp| validate_predicate_node!(grp, clause: clause) }
+        node.havings.each { |hav| validate_predicate_node!(hav, clause: clause) }
+        node.windows.each { |win| validate_predicate_node!(win, clause: clause) }
+        validate_predicate_node!(node.comment, clause: clause)
+      when Array
+        node.each { |item| validate_predicate_node!(item, clause: clause, allow_star: allow_star) }
+      when String
+        raise ArgumentError, "raw SQL is not supported in #{clause}; use ValueRecord::SqlExpression instead"
+      when Arel::Nodes::Node
+        node.instance_variables.each do |ivar|
+          validate_predicate_node!(node.instance_variable_get(ivar), clause: clause)
+        end
       end
     end
 
@@ -1312,8 +1406,10 @@ module ValueRecord
           validate_expression_attribute(expr, clause: clause, allow_star: allow_star)
         when Arel::Nodes::Function
           validate_expression_function(expr, clause: clause, allow_star: allow_star)
-        when Arel::Nodes::BoundSqlLiteral, Arel::Nodes::BindParam, Arel::Nodes::Casted, Arel::Nodes::Quoted
+        when Arel::Nodes::BoundSqlLiteral, Arel::Nodes::BindParam
           next
+        when Arel::Nodes::Casted, Arel::Nodes::Quoted
+          validate_predicate_node!(expr, clause: clause)
         when Arel::Nodes::SqlLiteral
           next if allow_star && expr.to_s == "*"
 
@@ -1409,8 +1505,10 @@ module ValueRecord
 
       case node.expr
       when Arel::Attributes::Attribute
-        validate_order_column(node.expr.name)
-      when String, Arel::Nodes::BoundSqlLiteral
+        validate_expression_attribute(node.expr, clause: "order", allow_star: false)
+      when Arel::Nodes::Function
+        validate_expression_function(node.expr, clause: "order", allow_star: false)
+      else
         raise ArgumentError, "raw SQL is not supported in order expressions"
       end
     end

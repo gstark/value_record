@@ -65,7 +65,12 @@ module ValueRecord
         when Numeric
           value.to_s
         else
-          "'#{value.to_s.gsub("'", "''")}'"
+          str = value.to_s
+          if str.include?("\\")
+            "E'#{str.gsub("\\", "\\\\\\\\").gsub("'", "''")}'"
+          else
+            "'#{str.gsub("'", "''")}'"
+          end
         end
       end
 

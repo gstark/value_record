@@ -88,20 +88,28 @@ module ValueRecord
         @default ||= new(quoter: Quoter.default)
       end
 
-      def self.compile(ast_or_manager, quoter: Quoter.default)
-        return default.compile(ast_or_manager) if quoter.equal?(Quoter.default)
-
-        new(quoter: quoter).compile(ast_or_manager)
+      def self.relation_default
+        @relation_default ||= new(quoter: Quoter.default, bind_casted_literals: true)
       end
 
-      def self.compile_with_bind_values(ast_or_manager, quoter: Quoter.default)
-        return default.compile_with_bind_values(ast_or_manager) if quoter.equal?(Quoter.default)
+      def self.compile(ast_or_manager, quoter: Quoter.default, bind_casted_literals: false)
+        if quoter.equal?(Quoter.default)
+          return bind_casted_literals ? relation_default.compile(ast_or_manager) : default.compile(ast_or_manager)
+        end
 
-        new(quoter: quoter).compile_with_bind_values(ast_or_manager)
+        new(quoter: quoter, bind_casted_literals: bind_casted_literals).compile(ast_or_manager)
       end
 
-      def initialize(quoter: Quoter.default)
-        @visitor = Visitors::PostgreSQL.new(quoter)
+      def self.compile_with_bind_values(ast_or_manager, quoter: Quoter.default, bind_casted_literals: false)
+        if quoter.equal?(Quoter.default)
+          return bind_casted_literals ? relation_default.compile_with_bind_values(ast_or_manager) : default.compile_with_bind_values(ast_or_manager)
+        end
+
+        new(quoter: quoter, bind_casted_literals: bind_casted_literals).compile_with_bind_values(ast_or_manager)
+      end
+
+      def initialize(quoter: Quoter.default, bind_casted_literals: false)
+        @visitor = Visitors::PostgreSQL.new(quoter, bind_casted_literals: bind_casted_literals)
       end
 
       def compile(ast_or_manager)

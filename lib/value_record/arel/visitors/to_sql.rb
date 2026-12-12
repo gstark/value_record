@@ -17,12 +17,13 @@ module ValueRecord
   module Arel
     module Visitors
       class ToSql < Visitor
-        def initialize(quoter, bind_literals: false)
+        def initialize(quoter, bind_literals: false, bind_casted_literals: false)
           raise ArgumentError, "A quoter context is required" if quoter.nil?
 
           super()
           @quoter = quoter
           @bind_literals = bind_literals
+          @bind_casted_literals = bind_casted_literals
         end
 
         def compile(node, collector = Collectors::SQLString.new)
@@ -123,7 +124,7 @@ module ValueRecord
         end
 
         def visit_Arel_Nodes_Casted(o, collector)
-          return visit_write_value(o.value_for_database, collector) if @bind_literals
+          return visit_write_value(o.value_for_database, collector) if @bind_literals || @bind_casted_literals
 
           collector.preparable = false
           collector << quote(o.value_for_database).to_s

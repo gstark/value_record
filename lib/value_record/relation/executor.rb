@@ -125,7 +125,7 @@ module ValueRecord
       end
 
       def self.compile(relation, quoter: Arel::Quoter.default)
-        Arel::Compiler.compile(build_select_manager(relation), quoter: quoter)
+        Arel::Compiler.compile(build_select_manager(relation), quoter: quoter, bind_casted_literals: true)
       end
 
       def self.to_sql(relation, quoter: Arel::Quoter.default)
@@ -155,7 +155,7 @@ module ValueRecord
         @schema_cache = resolved_cache
         @type_registry = type_registry
         @primary_key = primary_key
-        @compiler = quoter.equal?(Arel::Quoter.default) ? Arel::Compiler.default : Arel::Compiler.new(quoter: quoter)
+        @compiler = quoter.equal?(Arel::Quoter.default) ? Arel::Compiler.relation_default : Arel::Compiler.new(quoter: quoter, bind_casted_literals: true)
         @point_templates = PointTemplateCache.new
         freeze
       end

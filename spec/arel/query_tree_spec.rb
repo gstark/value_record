@@ -347,7 +347,7 @@ RSpec.describe ValueRecord::Arel do
 
       expect(users[:id].in([]).to_sql(visitor)).to eq("1=0")
       expect(users[:id].not_in([]).to_sql(visitor)).to eq("1=1")
-      expect(users[:name].matches("O'Brien%", "\\").to_sql(visitor)).to eq(%("users"."name" LIKE 'O''Brien%' ESCAPE '\\'))
+      expect(users[:name].matches("O'Brien%", "\\").to_sql(visitor)).to eq(%("users"."name" LIKE 'O''Brien%' ESCAPE E'\\\\'))
       expect(users[:name].does_not_match("%spam%").to_sql(visitor)).to eq(%("users"."name" NOT LIKE '%spam%'))
       expect(users[:age].lt(10).to_sql(visitor)).to eq('"users"."age" < 10')
       expect(users[:age].lteq(10).to_sql(visitor)).to eq('"users"."age" <= 10')

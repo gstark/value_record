@@ -96,9 +96,9 @@ RSpec.describe ValueRecord::Relation::Calculations do
       expect(compiled.sql).to eq(
         'SELECT "users".* FROM "users" ' \
         'GROUP BY "users"."company_id", "users"."active", "companies"."id", LOWER("users"."first_name"), COALESCE(bio, $1) ' \
-        'HAVING (COUNT(*) >= $2) AND COUNT("users"."id") <= 10 AND "users"."company_id" = $3'
+        'HAVING (COUNT(*) >= $2) AND COUNT("users"."id") <= $3 AND "users"."company_id" = $4'
       )
-      expect(compiled.binds).to eq(["none", 2, 1])
+      expect(compiled.binds).to eq(["none", 2, 10, 1])
 
       expect { base.state.with(group_values: :company_id) }.to raise_error(ArgumentError, /group_values/)
       expect { base.state.with(having_clause: []) }.to raise_error(ArgumentError, /having_clause/)

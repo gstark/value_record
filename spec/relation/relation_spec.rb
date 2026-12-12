@@ -495,15 +495,16 @@ RSpec.describe ValueRecord::Relation do
       mutable_email = +"alice@example.com"
       casted_relation = described_class.new(user_class).where(table[:email].eq(mutable_email))
       mutable_email.replace("mallory@example.com")
-      expect(casted_relation.to_sql).to include("'alice@example.com'")
-      expect(casted_relation.to_sql).not_to include("mallory")
+      expect(casted_relation.compiled_query.sql).to eq('SELECT "users".* FROM "users" WHERE "users"."email" = $1')
+      expect(casted_relation.compiled_query.binds).to eq(["alice@example.com"])
 
       mutable_escape = +"\\"
       mutable_pattern = +"a%"
       matches_relation = described_class.new(user_class).where(table[:email].matches(mutable_pattern, mutable_escape, true))
       mutable_escape.replace("!")
       mutable_pattern.replace("z%")
-      expect(matches_relation.to_sql).to include("LIKE 'a%' ESCAPE '\\'")
+      expect(matches_relation.compiled_query.sql).to eq('SELECT "users".* FROM "users" WHERE "users"."email" LIKE $1 ESCAPE $2')
+      expect(matches_relation.compiled_query.binds).to eq(["a%", "\\"])
       expect(matches_relation.where_clause.predicates.first.escape).to be_frozen
       expect(matches_relation.where_clause.predicates.first.escape.value).to be_frozen
 
@@ -514,9 +515,10 @@ RSpec.describe ValueRecord::Relation do
       subquery_manager.where(subquery_table[:id].gt(999))
       subquery_table.name.replace("hacked")
 
-      expect(subquery_relation.to_sql).to eq(
-        'SELECT "users".* FROM "users" WHERE "users"."id" IN (SELECT "posts"."user_id" FROM "posts" WHERE "posts"."status" = \'published\')'
+      expect(subquery_relation.compiled_query.sql).to eq(
+        'SELECT "users".* FROM "users" WHERE "users"."id" IN (SELECT "posts"."user_id" FROM "posts" WHERE "posts"."status" = $1)'
       )
+      expect(subquery_relation.compiled_query.binds).to eq(["published"])
       frozen_in_subquery = subquery_relation.where_clause.predicates.first.right
       expect(frozen_in_subquery).to be_frozen
       expect(frozen_in_subquery.cores).to be_frozen
