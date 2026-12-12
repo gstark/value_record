@@ -16,6 +16,12 @@ module ValueRecord
   class ConnectionClosedError < ConnectionError
   end
 
+  class Rollback < Error
+  end
+
+  class TransactionError < Error
+  end
+
   class StatementError < Error
     attr_reader :sqlstate, :constraint_name
 

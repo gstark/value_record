@@ -124,6 +124,9 @@ module ValueRecord
       return false if connection.respond_to?(:finished?) && connection.finished?
       return false if connection.respond_to?(:closed?) && connection.closed?
       return false if connection.respond_to?(:alive?) && !connection.alive?
+      if defined?(PG::PQTRANS_IDLE) && connection.respond_to?(:transaction_status)
+        return false unless connection.transaction_status == PG::PQTRANS_IDLE
+      end
       return connection.status == PG::CONNECTION_OK if defined?(PG::CONNECTION_OK) && connection.respond_to?(:status)
 
       true

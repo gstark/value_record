@@ -3,7 +3,14 @@
 module ValueRecord
   class Adapter
     SPECIAL_FLOATS = {"Infinity" => Float::INFINITY, "-Infinity" => -Float::INFINITY, "NaN" => Float::NAN}.freeze
-    private_constant :SPECIAL_FLOATS
+    Transaction = Struct.new(:rollback_only, :savepoint_count)
+    BEGIN_SQL = {
+      nil => "BEGIN",
+      :read_committed => "BEGIN ISOLATION LEVEL READ COMMITTED",
+      :repeatable_read => "BEGIN ISOLATION LEVEL REPEATABLE READ",
+      :serializable => "BEGIN ISOLATION LEVEL SERIALIZABLE"
+    }.freeze
+    private_constant :SPECIAL_FLOATS, :Transaction, :BEGIN_SQL
 
     def self.from_config(config, connector: nil)
       new(ConnectionProvider.from_config(config, connector:))
@@ -19,6 +26,8 @@ module ValueRecord
       raise ConfigurationError, "Expected a ValueRecord::ConnectionProvider" unless provider.is_a?(ConnectionProvider)
 
       @provider = provider
+      @transactions = {}
+      @transaction_mutex = Mutex.new
     end
 
     def owned?
@@ -35,6 +44,41 @@ module ValueRecord
 
     def with_connection(&block)
       provider.with_connection(&block)
+    end
+
+    def in_transaction?
+      open_transactions.positive?
+    end
+
+    def open_transactions
+      transaction_stack&.size || 0
+    end
+
+    # Joined blocks share a rollback decision. A joined Rollback returns nil
+    # immediately, but the enclosing transaction rolls back when it exits.
+    def transaction(requires_new: false, isolation: nil, &block)
+      raise ArgumentError, "A block is required" unless block
+
+      raise TransactionError, "Unsupported transaction isolation level" unless BEGIN_SQL.key?(isolation)
+
+      if (stack = transaction_stack)
+        raise TransactionError, "Cannot change isolation in a nested transaction" if isolation
+
+        return join_transaction(stack, &block) unless requires_new
+
+        stack.first.savepoint_count += 1
+        return run_transaction(stack, savepoint: "value_record_sp_#{stack.first.savepoint_count}", &block)
+      end
+
+      with_connection do
+        stack = []
+        @transaction_mutex.synchronize { @transactions[Thread.current] = stack }
+        begin
+          run_transaction(stack, isolation:, &block)
+        ensure
+          @transaction_mutex.synchronize { @transactions.delete(Thread.current) }
+        end
+      end
     end
 
     def execute(sql, binds = [])
@@ -62,6 +106,55 @@ module ValueRecord
     alias_method :to_s, :inspect
 
     private
+
+    def transaction_stack
+      @transaction_mutex.synchronize { @transactions[Thread.current] }
+    end
+
+    def join_transaction(stack)
+      stack.push(stack.last)
+      value = yield
+      completed = true
+      value
+    rescue Rollback
+      nil
+    ensure
+      frame = stack.pop
+      frame.rollback_only = true unless completed
+    end
+
+    def run_transaction(stack, savepoint: nil, isolation: nil)
+      execute(savepoint ? "SAVEPOINT #{savepoint}" : BEGIN_SQL.fetch(isolation))
+      frame = Transaction.new(false, 0)
+      stack.push(frame)
+      begin
+        value = yield
+        commit = !frame.rollback_only
+      rescue Rollback
+        commit = false
+      ensure
+        stack.pop
+        # Only normal completion can commit. Exceptions and nonlocal exits
+        # must also unwind savepoints and borrowed connections.
+        rollback_transaction(stack, savepoint, preserve_error: commit.nil? && $!) unless commit
+      end
+      return unless commit
+
+      execute(savepoint ? "RELEASE SAVEPOINT #{savepoint}" : "COMMIT")
+      value
+    end
+
+    def rollback_transaction(stack, savepoint, preserve_error:)
+      if savepoint
+        execute("ROLLBACK TO SAVEPOINT #{savepoint}")
+        execute("RELEASE SAVEPOINT #{savepoint}")
+      else
+        execute("ROLLBACK")
+      end
+    rescue
+      stack.last.rollback_only = true if savepoint
+      raise unless preserve_error
+    end
 
     def extract_result(result)
       columns = Array.new(result.nfields) do |i|
