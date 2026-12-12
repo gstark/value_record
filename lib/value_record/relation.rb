@@ -1,0 +1,383 @@
+# frozen_string_literal: true
+
+require "value_record/arel"
+require "value_record/errors"
+require "value_record/relation/where_clause"
+require "value_record/value_freezer"
+
+module ValueRecord
+  class Relation
+    module NodeFreezer
+      module_function
+
+      def freeze_node(node)
+        return node if node.frozen?
+
+        case node
+        when Arel::Nodes::Unary
+          copy = node.dup
+          copy.expr = freeze_node(copy.expr)
+          copy.freeze
+        when Arel::Nodes::Nary
+          copy = node.dup
+          copy.children.map! { |child| freeze_node(child) }
+          copy.children.freeze
+          copy.freeze
+        when Arel::Nodes::Binary
+          copy = node.dup
+          copy.left = freeze_node(copy.left)
+          copy.right = freeze_node(copy.right)
+          copy.freeze
+        when Arel::Attributes::Attribute
+          copy = node.dup
+          copy.relation = copy.relation.frozen? ? copy.relation : copy.relation.dup.freeze
+          copy.freeze
+        when Array
+          node.map { |item| freeze_node(item) }.freeze
+        when Arel::Nodes::Node
+          node.dup.freeze
+        else
+          ValueFreezer.freeze_copy(node)
+        end
+      end
+    end
+    private_constant :NodeFreezer
+
+    QueryState = Data.define(:where_clause, :order_values, :limit_value) do
+      def self.empty
+        @empty ||= new(
+          where_clause: WhereClause.empty,
+          order_values: [].freeze,
+          limit_value: nil
+        )
+      end
+
+      def initialize(where_clause:, order_values:, limit_value:)
+        unless where_clause.is_a?(WhereClause)
+          raise ArgumentError, "where_clause must be a ValueRecord::Relation::WhereClause"
+        end
+        unless order_values.is_a?(Array)
+          raise ArgumentError, "order_values must be an Array"
+        end
+        valid_limit = limit_value.nil? || (limit_value.is_a?(Integer) && limit_value >= 0)
+        unless valid_limit
+          raise ArgumentError, "limit must be a non-negative Integer or nil"
+        end
+
+        frozen_orders = order_values.map { |node| NodeFreezer.freeze_node(node) }.freeze
+        super(where_clause: where_clause, order_values: frozen_orders, limit_value: limit_value)
+      end
+    end
+
+    class WhereChain
+      def initialize(relation)
+        @relation = relation
+        freeze
+      end
+
+      def not(*args, **kwargs)
+        if args.empty? && kwargs.empty?
+          raise ArgumentError, "where.not requires at least one condition"
+        end
+
+        @relation.__send__(:where_not, args, kwargs)
+      end
+
+      def ==(other)
+        other.instance_of?(self.class) && @relation == other.instance_variable_get(:@relation)
+      end
+
+      def eql?(other)
+        other.instance_of?(self.class) && @relation.eql?(other.instance_variable_get(:@relation))
+      end
+
+      def hash
+        [self.class, @relation].hash
+      end
+    end
+
+    attr_reader :model, :table, :state
+
+    def initialize(model, table: nil, state: nil, executor: nil, predicate_builder: nil)
+      @model = model
+      @table = resolve_table(model, table)
+      @state = resolve_state(state)
+      @executor = validate_executor(executor)
+      @predicate_builder = validate_predicate_builder(predicate_builder)
+      freeze
+    end
+
+    def where_clause
+      @state.where_clause
+    end
+
+    def order_values
+      @state.order_values
+    end
+
+    def limit_value
+      @state.limit_value
+    end
+
+    def all
+      self
+    end
+
+    def where(*args, **kwargs)
+      return WhereChain.new(self) if args.empty? && kwargs.empty?
+
+      predicates = build_where_predicates(args, kwargs)
+      return self if predicates.empty?
+
+      next_clause = @state.where_clause + WhereClause.new(predicates)
+      with_state(@state.with(where_clause: next_clause))
+    end
+
+    def order(*args, **kwargs)
+      return self if args.empty? && kwargs.empty?
+
+      nodes = build_order_nodes(args, kwargs)
+      return self if nodes.empty?
+
+      with_state(@state.with(order_values: @state.order_values + nodes))
+    end
+
+    def limit(value)
+      with_state(@state.with(limit_value: value))
+    end
+
+    # Relation is a pure immutable query value with no hidden result cache:
+    # every #to_a call executes the configured executor once and returns a fresh
+    # frozen Array so repeated enumeration sees current rows and never mutates self.
+    def to_a
+      if @executor.nil?
+        label = model_label
+        raise ConfigurationError, "no query executor configured for #{label}"
+      end
+
+      result = @executor.call(self)
+      unless result.is_a?(Array)
+        raise TypeError, "query executor must return an Array, got #{result.class}"
+      end
+
+      result.frozen? ? result : result.dup.freeze
+    end
+
+    # Without a block, returns a lazy Enumerator that runs zero SQL until iterated.
+    # Each iteration executes #to_a fresh under the same repeat-enumeration policy.
+    def each(&block)
+      unless block
+        return Enumerator.new do |yielder|
+          to_a.each { |record| yielder << record }
+        end
+      end
+
+      to_a.each(&block)
+      self
+    end
+
+    def ==(other)
+      other.instance_of?(self.class) &&
+        @model == other.model &&
+        @table == other.table &&
+        @state == other.state
+    end
+
+    def eql?(other)
+      other.instance_of?(self.class) &&
+        @model.eql?(other.model) &&
+        @table.eql?(other.table) &&
+        @state.eql?(other.state)
+    end
+
+    def hash
+      [self.class, @model, @table, @state].hash
+    end
+
+    def inspect
+      parts = ["model=#{model_label}", "table=#{@table.name.inspect}"]
+      parts << "where=#{@state.where_clause.predicates.size}" unless @state.where_clause.empty?
+      parts << "order=#{@state.order_values.size}" unless @state.order_values.empty?
+      parts << "limit=#{@state.limit_value.inspect}" unless @state.limit_value.nil?
+      "#<#{self.class} #{parts.join(" ")}>"
+    end
+    alias_method :to_s, :inspect
+
+    private
+
+    def model_label
+      @model.respond_to?(:name) ? (@model.name || @model.inspect) : @model.inspect
+    end
+
+    def where_not(args, kwargs)
+      predicates = build_where_predicates(args, kwargs)
+      return self if predicates.empty?
+
+      inverted = WhereClause.new(predicates).invert
+      frozen_inverted = WhereClause.new(inverted.predicates.map { |node| freeze_node(node) })
+      next_clause = @state.where_clause + frozen_inverted
+      with_state(@state.with(where_clause: next_clause))
+    end
+
+    def with_state(new_state)
+      self.class.new(
+        @model,
+        table: @table,
+        state: new_state,
+        executor: @executor,
+        predicate_builder: @predicate_builder
+      )
+    end
+
+    def build_where_predicates(args, kwargs)
+      predicates = []
+
+      args.each do |arg|
+        case arg
+        when Hash
+          predicates.concat(build_hash_predicates(arg))
+        when Arel::Nodes::Node
+          predicates << freeze_node(arg)
+        else
+          raise ArgumentError, "unsupported where condition: #{arg.inspect} (expected Hash or ValueRecord::Arel::Nodes::Node)"
+        end
+      end
+
+      predicates.concat(build_hash_predicates(kwargs)) unless kwargs.empty?
+      predicates
+    end
+
+    def build_hash_predicates(conditions)
+      return [] if conditions.empty?
+
+      if @predicate_builder.nil?
+        conditions.map do |column, value|
+          column_name = validate_column_name(column)
+          frozen_value = ValueFreezer.freeze_copy(value)
+          bind_value = Arel::BindValue.new(name: column_name, value: frozen_value)
+          bind_param = Arel::Nodes::BindParam.new(bind_value).freeze
+          attribute = @table[column_name].freeze
+          Arel::Nodes::Equality.new(attribute, bind_param).freeze
+        end
+      elsif @predicate_builder.respond_to?(:build_from_hash)
+        wrap_predicates(@predicate_builder.build_from_hash(conditions))
+      else
+        arity = @predicate_builder.respond_to?(:arity) ? @predicate_builder.arity : @predicate_builder.method(:call).arity
+        built = (arity == 2 || arity == -3) ? @predicate_builder.call(@table, conditions) : @predicate_builder.call(conditions)
+        wrap_predicates(built)
+      end
+    end
+
+    def wrap_predicates(built)
+      nodes = built.is_a?(Array) ? built : [built]
+      nodes.map { |node| freeze_node(node) }
+    end
+
+    def validate_column_name(column)
+      unless column.is_a?(Symbol) || column.is_a?(String)
+        raise ArgumentError, "invalid column name: #{column.inspect} (expected Symbol or String)"
+      end
+
+      column_name = column.to_s
+      if column_name.empty?
+        raise ArgumentError, "column name cannot be empty"
+      end
+
+      column_name
+    end
+
+    def freeze_node(node)
+      NodeFreezer.freeze_node(node)
+    end
+
+    def build_order_nodes(args, kwargs)
+      nodes = []
+
+      args.each do |arg|
+        case arg
+        when Symbol
+          nodes << build_order_node(arg, :asc)
+        when Hash
+          nodes.concat(build_hash_order_nodes(arg))
+        when Arel::Nodes::Ordering
+          nodes << freeze_node(arg)
+        else
+          raise ArgumentError, "unsupported order argument: #{arg.inspect} (expected Symbol, Hash, or ValueRecord::Arel::Nodes::Ordering)"
+        end
+      end
+
+      nodes.concat(build_hash_order_nodes(kwargs)) unless kwargs.empty?
+      nodes
+    end
+
+    def build_hash_order_nodes(spec)
+      spec.map { |column, direction| build_order_node(column, direction) }
+    end
+
+    def build_order_node(column, direction)
+      column_name = validate_column_name(column)
+      normalized_direction = validate_order_direction(direction)
+      attribute = @table[column_name].freeze
+
+      if normalized_direction == :asc
+        attribute.asc.freeze
+      else
+        attribute.desc.freeze
+      end
+    end
+
+    def validate_order_direction(direction)
+      unless direction.is_a?(Symbol) || direction.is_a?(String)
+        raise ArgumentError, "invalid order direction: #{direction.inspect} (expected :asc or :desc)"
+      end
+
+      case direction.to_s.downcase
+      when "asc"
+        :asc
+      when "desc"
+        :desc
+      else
+        raise ArgumentError, "invalid order direction: #{direction.inspect} (expected :asc or :desc)"
+      end
+    end
+
+    def resolve_table(model, table)
+      resolved = if table.nil?
+        unless model.respond_to?(:table_name)
+          raise ArgumentError, "table is required when model does not respond to #table_name"
+        end
+
+        Arel::Table.new(model.table_name)
+      elsif table.is_a?(Arel::Table)
+        table
+      else
+        raise ArgumentError, "table must be a ValueRecord::Arel::Table"
+      end
+
+      resolved.frozen? ? resolved : resolved.dup.freeze
+    end
+
+    def resolve_state(state)
+      return QueryState.empty if state.nil?
+      return state if state.is_a?(QueryState)
+
+      raise ArgumentError, "state must be a ValueRecord::Relation::QueryState"
+    end
+
+    def validate_executor(executor)
+      return nil if executor.nil?
+      return executor if executor.respond_to?(:call)
+
+      raise ArgumentError, "executor must respond to #call"
+    end
+
+    def validate_predicate_builder(predicate_builder)
+      return nil if predicate_builder.nil?
+      if predicate_builder.respond_to?(:build_from_hash) || predicate_builder.respond_to?(:call)
+        return predicate_builder
+      end
+
+      raise ArgumentError, "predicate_builder must respond to #call or #build_from_hash"
+    end
+  end
+end
