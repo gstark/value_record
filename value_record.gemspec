@@ -11,7 +11,7 @@ Gem::Specification.new do |spec|
   spec.metadata["source_code_uri"] = spec.homepage
   spec.license = "MIT"
   spec.required_ruby_version = ">= 3.2.0"
-  spec.files = (Dir.glob("lib/**/*.rb") + ["README.md", "LICENSE.txt"]).sort
+  spec.files = (Dir.glob("lib/**/*.rb") + ["README.md", "LICENSE.txt", "THIRD_PARTY_NOTICES.md"]).sort
   spec.require_paths = ["lib"]
 
   spec.add_dependency "pg", ">= 1.5", "< 2.0"

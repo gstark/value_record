@@ -58,14 +58,14 @@ RSpec.describe ValueRecord do
     end
   end
 
-  it "packages only the library, README and license" do
+  it "packages only the library, README, license, and third-party notices" do
     Tempfile.create(["value_record-", ".gem"], ".") do |file|
       spec = Gem::Specification.load("value_record.gemspec")
       Gem::DefaultUserInteraction.use_ui(Gem::SilentUI.new) do
         Gem::Package.build(spec, false, false, file.path)
       end
       contents = Gem::Package.new(file.path).contents
-      expect(contents).to match_array(Dir.glob("lib/**/*.rb") + %w[README.md LICENSE.txt])
+      expect(contents).to match_array(Dir.glob("lib/**/*.rb") + %w[README.md LICENSE.txt THIRD_PARTY_NOTICES.md])
     end
   end
 end
