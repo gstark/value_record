@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
+require "bigdecimal"
 require "bundler"
+require "json"
 require "rubygems/package"
 require "securerandom"
 require "spec_helper"
@@ -90,6 +92,144 @@ RSpec.describe ReferenceComparison::Comparator do
   def expect_differences(result, *fields)
     expect(result.differences.map { |diff| [diff[:field], diff[:warm]] }.uniq)
       .to eq([nil, true].flat_map { |warm| fields.map { |field| [field, warm] } })
+  end
+
+  describe "joined queries" do
+    {
+      north_press_users: [[42, 43], 2],
+      active_north_press_users: [[42, 43], 2],
+      users_joining_posts: [[42, 42, 43, 44], 1],
+      distinct_post_authors: [[42, 43, 44], 1],
+      users_left_joining_posts: [[42, 42, 43, 44, 45, 46], 1],
+      users_with_null_post_id: [[45, 46], 2],
+      north_press_posts: [[1, 2, 3], 2],
+      companies_with_published_posts: [[1], 2],
+      users_missing_posts: [[45, 46], 1],
+      users_missing_company: [[46], 1],
+      users_associated_with_posts: [[42, 43, 44], 1],
+      published_post_authors: [[42, 43], 2]
+    }.each do |name, (ids, schema)|
+      it "matches ordered rows and duplicates for #{name}" do
+        result = run_pair(name, schema: schema)
+        expect(result.differences).to be_empty
+        expect(result.candidate.fetch("rows").map { |row| row.dig("id", "value") }).to eq(ids)
+      end
+    end
+
+    it "limits the ordered contacts selected through a company join" do
+      result = run_pair(:joined_contacts)
+      expect(result.differences).to be_empty
+      expect(result.candidate.fetch("rows")).to eq([
+        {"id" => {"type" => "Integer", "value" => 42}, "contact" => {"type" => "String", "value" => "sam@example.com"}},
+        {"id" => {"type" => "Integer", "value" => 43}, "contact" => {"type" => "String", "value" => "alex@example.com"}}
+      ])
+    end
+
+    it "returns frozen user snapshots without loading either joined association" do
+      result = run_pair(:users_joining_company_and_posts)
+      expect(result.differences).to be_empty
+      rows = result.candidate.fetch("rows")
+      expect(rows.map { |row| row.dig("id", "value") }).to eq([42, 42, 43, 44])
+      expect(rows.map(&:keys)).to all(match_array(TestSupport::Fixtures.data.fetch(:users).first.keys.map(&:to_s)))
+      expect(result.candidate.fetch("shape")).to eq(
+        "class" => "User", "deeply_frozen" => true, "company_loaded" => false, "posts_loaded" => false
+      )
+    end
+  end
+
+  describe "calculations" do
+    it "preserves typed group keys and exact decimals regardless of group order" do
+      groups = {[nil, false] => BigDecimal("42.5000000000000001"), [1, true] => 44.0}
+      normalized = ReferenceComparison::Normalizer.typed(groups)
+      expect(normalized).to eql(ReferenceComparison::Normalizer.typed(groups.to_a.reverse.to_h))
+      expect(normalized.fetch(:type)).to eq("Hash")
+      expect(normalized.fetch(:value)).to contain_exactly(
+        {
+          key: {type: "Array", value: [{type: "NilClass", value: nil}, {type: "FalseClass", value: false}]},
+          value: {type: "BigDecimal", value: "42.5000000000000001"}
+        },
+        {
+          key: {type: "Array", value: [{type: "Integer", value: 1}, {type: "TrueClass", value: true}]},
+          value: {type: "Float", value: 44.0}
+        }
+      )
+    end
+
+    it "reports a change in calculation type on the warm read" do
+      result = run_pair(:average_user_id, schema: 0)
+      decimal = {"type" => "BigDecimal", "value" => "44.0"}
+      float = {"type" => "Float", "value" => 44.0}
+      expect(result.candidate.fetch("calculation")).to eql(decimal)
+      warm = result.candidate.fetch("warm").merge("calculation" => float)
+      comparison = described_class.compare(result.candidate, result.candidate.merge("warm" => warm))
+      expect(comparison.differences).to eq([{field: :calculation, reference: decimal, candidate: float, warm: true}])
+    end
+
+    {
+      user_count: [5, 0],
+      email_count: [4, 0],
+      active_user_count: [4, 1],
+      distinct_company_count: [2, 0],
+      user_id_sum: [220, 1],
+      empty_user_id_sum: [0, 1],
+      minimum_user_id: [42, 0],
+      maximum_user_id: [46, 0],
+      average_user_id: [BigDecimal(44), 0],
+      average_float_id: [44.0, 0],
+      empty_minimum_user_id: [nil, 1],
+      empty_average_user_id: [nil, 1],
+      minimum_first_name: ["Alex", 0],
+      latest_user_creation: [Time.utc(2025, 1, 5), 0],
+      users_per_company: [{1 => 2, 2 => 2, nil => 1}, 0],
+      users_per_company_and_status: [{[1, true] => 2, [2, false] => 1, [2, true] => 1, [nil, true] => 1}, 0],
+      companies_with_multiple_users: [{1 => 2, 2 => 2}, 0],
+      posts_per_author: [{42 => 2, 43 => 1, 44 => 1}, 0],
+      users_per_existing_company: [{1 => 2, 2 => 2, 3 => 0}, 0],
+      post_id_sum_per_company: [{1 => 6, 2 => 4}, 1],
+      minimum_user_id_per_company: [{1 => 42, 2 => 44, nil => 46}, 0],
+      average_user_id_per_company: [{1 => BigDecimal("42.5"), 2 => BigDecimal("44.5"), nil => BigDecimal(46)}, 0]
+    }.each do |name, (expected, schema)|
+      it "matches the typed result of #{name}" do
+        result = run_pair(name, schema: schema)
+        expect_differences(result, :sql)
+        calculation = JSON.parse(JSON.generate(ReferenceComparison::Normalizer.typed(expected)))
+        expect(result.candidate.fetch("calculation")).to eql(calculation)
+
+        # Rails selects the aggregate first. ValueRecord selects group keys first.
+        projections, clauses = [result.reference, result.candidate].map do |output|
+          select, from = output.dig("queries", 0, "sql").delete_prefix("SELECT ").split(" FROM ", 2)
+          [select.gsub(/ AS "\w+"/, "").split(", "), from]
+        end.transpose
+        expect(projections.last).to eq(projections.first.rotate)
+        expect(clauses.last).to eq(clauses.first.sub("HAVING (COUNT(*) >= $1)", "HAVING COUNT(*) >= $1"))
+      end
+    end
+
+    it "counts two rows with a bound limit in Rails and an ordered literal limit in ValueRecord" do
+      result = run_pair(:limited_user_count, schema: 0)
+      expect_differences(result, :sql, :binds)
+      expect(result.candidate.fetch("calculation")).to eq("type" => "Integer", "value" => 2)
+      expect(result.reference.dig("queries", 0, "sql")).to eq('SELECT COUNT(*) FROM (SELECT 1 AS one FROM "users" LIMIT $1) subquery_for_count')
+      expect(result.candidate.dig("queries", 0, "sql")).to eq(
+        'SELECT COUNT(*) AS "__vr_calc" FROM (SELECT 1 AS one FROM "users" ORDER BY "users"."id" ASC LIMIT 2) subquery_for_count'
+      )
+      expect(result.reference.dig("queries", 0, "binds")).to eq([{"type" => "Integer", "value" => 2}])
+      expect(result.candidate.dig("queries", 0, "binds")).to be_empty
+    end
+
+    it "limits rows before summing in ValueRecord while Rails limits the aggregate result" do
+      result = run_pair(:limited_user_id_sum)
+      expect_differences(result, :calculation, :sql, :binds)
+      expect(result.reference.fetch("calculation")).to eq("type" => "Integer", "value" => 220)
+      expect(result.candidate.fetch("calculation")).to eq("type" => "Integer", "value" => 85)
+      expect(result.reference.dig("queries", 0, "sql")).to eq('SELECT SUM("users"."id") FROM "users" LIMIT $1')
+      expect(result.candidate.dig("queries", 0, "sql")).to eq(
+        'SELECT SUM(subquery_for_sum."__vr_calc_col") AS "__vr_calc" FROM ' \
+        '(SELECT "users"."id" AS "__vr_calc_col" FROM "users" ORDER BY "users"."id" ASC LIMIT 2) subquery_for_sum'
+      )
+      expect(result.reference.dig("queries", 0, "binds")).to eq([{"type" => "Integer", "value" => 2}])
+      expect(result.candidate.dig("queries", 0, "binds")).to be_empty
+    end
   end
 
   it "executes a false predicate for an empty array while Rails skips the query" do

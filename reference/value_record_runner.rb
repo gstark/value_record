@@ -15,6 +15,9 @@ class User < ValueRecord::Record
   extend ValueRecord::Scoping
 
   self.table_name = "users"
+  belongs_to :company
+  has_many :posts
+
   scope :active, -> { where(active: true) }
   scope :for_company, ->(id) { where(company_id: id) }
 end
@@ -23,18 +26,26 @@ class Company < ValueRecord::Record
   extend ValueRecord::Querying
 
   self.table_name = "companies"
+  has_many :users
 end
 
 class Post < ValueRecord::Record
   extend ValueRecord::Querying
 
   self.table_name = "posts"
+  belongs_to :user
+
+  scope :published, -> { where(published: true) }
 end
 
 module ReferenceComparison
   class ValueRecordRunner
     # QueryEvent deliberately omits values. Keep the wire values local to this process.
     class RecordingAdapter < ValueRecord::Adapter
+      def compiled
+        @compiled ||= []
+      end
+
       def serialized_binds
         @serialized_binds ||= []
       end
@@ -45,33 +56,46 @@ module ReferenceComparison
       end
     end
 
+    # Row reads compile relations. Calculations compile aggregate managers directly.
+    class RecordingExecutor < ValueRecord::Relation::Executor
+      def compile(relation)
+        adapter.compiled << ValueRecord::Arel::Compiler.compile_with_bind_values(self.class.build_select_manager(relation))
+        super
+      end
+
+      def compile_manager(manager)
+        adapter.compiled << ValueRecord::Arel::Compiler.compile_with_bind_values(manager)
+        super
+      end
+    end
+
     def initialize(connection)
       @adapter = RecordingAdapter.from_connection(connection)
-      @compiled = []
       [User, Company, Post].each do |model|
         model.adapter = @adapter
-        executor = model.query_executor
-        model.query_executor = lambda do |relation|
-          # Observe the cast values before serialization, including find("42").
-          manager = ValueRecord::Relation::Executor.build_select_manager(relation)
-          @compiled << ValueRecord::Arel::Compiler.compile_with_bind_values(manager)
-          executor.call(relation)
-        end
+        model.query_executor = RecordingExecutor.new(model: model, adapter: @adapter, schema_cache: model.schema_cache)
       end
     end
 
     def run(name)
-      @compiled.clear
+      @adapter.compiled.clear
       @adapter.serialized_binds.clear
       capture = @adapter.capture_queries(include_schema: true) do
         Normalizer.read(ValueRecord::RecordNotFound) do |shape|
           records = NamedQueries.run(name, candidate: true)
+          next records unless records.is_a?(Array)
+
           shape[:class] = records.first.class.name unless records.empty?
-          if name == "partial_users"
-            user = records.fetch(0)
+          if name == "partial_users" || name == "users_joining_company_and_posts"
             shape[:deeply_frozen] = records.all? do |record|
               record.frozen? && record.to_h.frozen? && record.to_h.values.all?(&:frozen?)
             end
+          end
+          if name == "users_joining_company_and_posts"
+            shape[:company_loaded] = records.any? { |record| record.association_loaded?(:company) }
+            shape[:posts_loaded] = records.any? { |record| record.association_loaded?(:posts) }
+          elsif name == "partial_users"
+            user = records.fetch(0)
             shape[:reader_error] = Normalizer.error_class { user.first_name }
             shape[:fetch_error] = Normalizer.error_class { user.fetch(:first_name) }
             shape[:update_error] = Normalizer.error_class { User.update!(user) }
@@ -81,7 +105,7 @@ module ReferenceComparison
       end
 
       queries = capture.application_events.map.with_index do |event, index|
-        compiled = @compiled.fetch(index)
+        compiled = @adapter.compiled.fetch(index)
         binds = @adapter.serialized_binds.fetch(index)
         unless event.sql == compiled.sql && event.bind_count == binds.size && binds.eql?(compiled.binds.map(&:value_for_database))
           raise "Executed query differs from the compiled query"

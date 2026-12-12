@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "bigdecimal"
 require "bundler"
 require "json"
 require "open3"
@@ -29,9 +30,16 @@ module ReferenceComparison
     end
 
     def self.typed(value)
-      type = value.class.name
-      value = value.getutc.iso8601(value.nsec.zero? ? 0 : 9) if value.is_a?(Time)
-      {type: type, value: value}
+      encoded = case value
+      when Time then value.getutc.iso8601(value.nsec.zero? ? 0 : 9)
+      when BigDecimal then value.to_s("F")
+      when Array then value.map { |item| typed(item) }
+      when Hash
+        # JSON object keys lose nil and composite group keys. SQL groups are unordered.
+        value.map { |key, item| {key: typed(key), value: typed(item)} }.sort_by { |pair| JSON.generate(pair[:key]) }
+      else value
+      end
+      {type: value.class.name, value: encoded}
     end
 
     def self.query(sql, binds)
@@ -53,7 +61,10 @@ module ReferenceComparison
     # Rescue inside the capture so a finder miss retains its SQL and events.
     def self.read(not_found)
       shape = {}
-      rows = yield(shape).map { |row| row.transform_values { |value| typed(value) } }
+      result = yield(shape)
+      return {rows: [], error: nil, calculation: typed(result)} unless result.is_a?(Array)
+
+      rows = result.map { |row| row.transform_values { |value| typed(value) } }
       {rows: rows, error: nil, shape: shape}
     rescue not_found => exception
       {rows: [], error: {kind: "record_not_found", class: exception.class.name}}
@@ -118,6 +129,10 @@ module ReferenceComparison
         differences << {field: field.to_sym, reference: expected, candidate: actual} unless expected.eql?(actual)
       end
 
+      unless reference["calculation"].eql?(candidate["calculation"])
+        differences << {field: :calculation, reference: reference["calculation"], candidate: candidate["calculation"]}
+      end
+
       # Rails counts connection setup. ValueRecord reads each table once.
       expected_schema = warm ? 0 : cold_schema_count(candidate["query_name"])
       actual_schema = candidate.fetch("schema_query_count")
@@ -136,8 +151,13 @@ module ReferenceComparison
 
     def self.cold_schema_count(name)
       case name
-      when "no_users", "incompatible_or", "incompatible_and", "raw_where", "raw_select", "raw_order" then 0
-      when "active_posts", "inactive_posts", "no_author_posts" then 2
+      when "no_users", "incompatible_or", "incompatible_and", "raw_where", "raw_select", "raw_order",
+           "user_count", "email_count", "distinct_company_count", "limited_user_count", "minimum_user_id",
+           "maximum_user_id", "average_user_id", "average_float_id", "minimum_first_name", "latest_user_creation",
+           "users_per_company", "users_per_company_and_status", "companies_with_multiple_users", "posts_per_author",
+           "users_per_existing_company", "minimum_user_id_per_company", "average_user_id_per_company" then 0
+      when "active_posts", "inactive_posts", "no_author_posts", "north_press_users", "active_north_press_users",
+           "users_with_null_post_id", "north_press_posts", "companies_with_published_posts", "published_post_authors" then 2
       else 1
       end
     end

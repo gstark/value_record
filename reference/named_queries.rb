@@ -64,6 +64,51 @@ module ReferenceComparison
         User.active.select(:id, expression).order(:id).to_a
       when "distinct_companies" then User.select(:company_id).distinct.order(:company_id).to_a
       when "repeated_companies" then User.select(:company_id).distinct.distinct(false).order(:company_id).to_a
+      when "north_press_users" then User.joins(:company).where(companies: {name: "North Press"}).order(:id).to_a
+      when "active_north_press_users"
+        User.joins(:company).where(active: true, companies: {name: "North Press"}).order(:id).to_a
+      when "users_joining_posts" then User.joins(:posts).order(:id).to_a
+      when "distinct_post_authors" then User.joins(:posts).distinct.order(:id).to_a
+      when "users_left_joining_posts" then User.left_joins(:posts).order(:id).to_a
+      when "users_with_null_post_id" then User.left_joins(:posts).where(posts: {id: nil}).order(:id).to_a
+      when "north_press_posts" then Post.joins(user: :company).where(companies: {name: "North Press"}).order(:id).to_a
+      when "companies_with_published_posts"
+        Company.joins(users: :posts).where(posts: {published: true}).distinct.order(:id).to_a
+      when "users_missing_posts" then User.where.missing(:posts).order(:id).to_a
+      when "users_missing_company" then User.where.missing(:company).order(:id).to_a
+      when "users_associated_with_posts" then User.where.associated(:posts).distinct.order(:id).to_a
+      when "published_post_authors" then User.joins(:posts).merge(Post.published).order(:id).to_a
+      when "joined_contacts" then User.joins(:company).select(:id, email: :contact).order(:id).limit(2).to_a
+      when "users_joining_company_and_posts" then User.joins(:company, :posts).order(:id).to_a
+      when "user_count" then User.count
+      when "email_count" then User.count(:email)
+      when "active_user_count" then User.where(active: true).count
+      when "distinct_company_count" then User.distinct.count(:company_id)
+      when "limited_user_count" then User.order(:id).limit(2).count
+      when "user_id_sum" then User.sum(:id)
+      when "empty_user_id_sum" then User.where(id: 999).sum(:id)
+      when "limited_user_id_sum" then User.order(:id).limit(2).sum(:id)
+      when "minimum_user_id" then User.minimum(:id)
+      when "maximum_user_id" then User.maximum(:id)
+      when "average_user_id" then User.average(:id)
+      when "average_float_id"
+        sql = "id::float8"
+        User.average(candidate ? ValueRecord::SqlExpression.new(sql) : Arel.sql(sql))
+      when "empty_minimum_user_id" then User.where(id: 999).minimum(:id)
+      when "empty_average_user_id" then User.where(id: 999).average(:id)
+      when "minimum_first_name" then User.minimum(:first_name)
+      when "latest_user_creation" then User.maximum(:created_at)
+      when "users_per_company" then User.group(:company_id).count
+      when "users_per_company_and_status" then User.group(:company_id, :active).count
+      when "companies_with_multiple_users"
+        groups = User.group(:company_id)
+        sql = "COUNT(*) >= ?"
+        (candidate ? groups.having(ValueRecord::SqlExpression.new(sql, 2)) : groups.having(sql, 2)).count
+      when "posts_per_author" then User.joins(:posts).group(:id).count
+      when "users_per_existing_company" then Company.left_joins(:users).group(:id).count(User.arel_table[:id])
+      when "post_id_sum_per_company" then User.joins(:posts).group(:company_id).sum(Post.arel_table[:id])
+      when "minimum_user_id_per_company" then User.group(:company_id).minimum(:id)
+      when "average_user_id_per_company" then User.group(:company_id).average(:id)
       when "incompatible_or" then User.limit(1).or(User.limit(2)).to_a
       when "incompatible_and" then User.limit(1).and(User.limit(2)).to_a
       when "raw_where" then User.where("active = TRUE").order(:id).limit(1).to_a
