@@ -347,7 +347,7 @@ module ValueRecord
         rows = []
         count = values.each_slice(size).sum do |batch|
           sql = statements[batch.size] ||= upsert_sql(batch.size)
-          result = @target.adapter.execute(sql, batch.flatten(1), category: :insert)
+          result = @target.execute_write_sql(sql, batch.flatten(1), category: :insert)
           rows.concat(returned_rows(result)) unless result.empty?
           result.affected_rows
         end

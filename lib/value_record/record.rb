@@ -440,8 +440,8 @@ module ValueRecord
         end
 
         (columns - existing).each do |added_key|
-          # These fields remain in the attribute hash without hiding association access.
-          next if added_key == :association || added_key == :loaded_associations
+          # Keep Record and Object protocol methods intact; shadowed columns stay readable via to_h.
+          next if reserved_reader?(added_key)
 
           mod.define_method(added_key) do
             @attributes.fetch(added_key) do
@@ -449,6 +449,10 @@ module ValueRecord
             end
           end
         end
+      end
+
+      def reserved_reader?(name)
+        RESERVED_READERS.key?(name)
       end
     end
 
@@ -623,5 +627,12 @@ module ValueRecord
 
       diff.empty? ? EMPTY_CHANGES : diff.freeze
     end
+
+    RESERVED_READERS = (
+      Object.public_instance_methods(true) +
+      instance_methods(false) +
+      private_instance_methods(false)
+    ).each_with_object({}) { |name, hash| hash[name] = true }.freeze
+    private_constant :RESERVED_READERS
   end
 end

@@ -30,14 +30,18 @@ module ValueRecord
       private
 
       def update_snapshot(record)
-        raise RecordNotPersistedError, "cannot update an unsaved #{@model}" unless record.persisted?
-        return @model.send(:rebaseline_unchanged, record) unless record.changed?
-        reject_version_edit!(record.changes)
+        persisted = record.instance_variable_get(:@persisted)
+        raise RecordNotPersistedError, "cannot update an unsaved #{@model}" unless persisted
+
+        record_changes = record.instance_variable_get(:@changes)
+        return @model.send(:rebaseline_unchanged, record) if record_changes.empty?
+
+        reject_version_edit!(record_changes)
         raise MissingPrimaryKeyError, "Primary key is not defined for #{@model}" unless @model.primary_key
 
         target = InsertTarget.new(@model, snapshot: record)
         where = target.snapshot_conditions
-        assignments = record.changes.to_h do |name, (_, value)|
+        assignments = record_changes.to_h do |name, (_, value)|
           [name, target.bind(name, value)]
         end
         if (column = target.locking_column)

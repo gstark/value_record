@@ -95,7 +95,11 @@ module ValueRecord
       end
 
       def execute_write(compiled, category:)
-        adapter.execute(compiled.sql, compiled.binds, category:)
+        execute_write_sql(compiled.sql, compiled.binds, category:)
+      end
+
+      def execute_write_sql(sql, binds, category:)
+        adapter.execute(sql, binds, category:)
       rescue ConstraintViolation => error
         # PostgreSQL can include the failing row in the driver's exception.
         safe = error.class.new(error.message, sqlstate: error.sqlstate, constraint_name: error.constraint_name)
