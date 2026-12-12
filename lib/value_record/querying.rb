@@ -226,6 +226,22 @@ module ValueRecord
     end
     alias_method :left_outer_joins, :left_joins
 
+    def includes_values
+      all.includes_values
+    end
+
+    def includes(*associations)
+      all.includes(*associations)
+    end
+
+    def preload_values
+      all.preload_values
+    end
+
+    def preload(*associations)
+      all.preload(*associations)
+    end
+
     def where(*args, **kwargs)
       all.where(*args, **kwargs)
     end

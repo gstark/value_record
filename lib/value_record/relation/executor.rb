@@ -2,7 +2,9 @@
 
 require "value_record/arel"
 require "value_record/associations/join_builder"
+require "value_record/associations/preloader"
 require "value_record/errors"
+require "value_record/projection"
 require "value_record/row_mapper"
 require "value_record/schema"
 require "value_record/types"
@@ -99,16 +101,71 @@ module ValueRecord
         end
         return EMPTY_RESULT if relation.null_relation?
 
+        eager_loads = EagerLoadSpec.combine(relation.preload_values, relation.includes_values)
+        validate_static_eager_load_projection!(relation) unless eager_loads.empty?
+
         compiled = compile(relation)
         metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
+        validate_eager_load_columns!(relation, metadata) unless eager_loads.empty?
+
         result = @adapter.execute(compiled.sql, compiled.binds, category: :select)
         mode = relation.select_values.empty? ? :record : :auto
-        RowMapper.new(
+        records = RowMapper.new(
           model: relation.model || @model,
           table_metadata: metadata,
           registry: @type_registry,
           mode: mode
         ).map(result)
+
+        return records if eager_loads.empty? || records.empty?
+
+        if records.any?(Projection)
+          raise ArgumentError, "cannot use includes or preload with a partial select projection"
+        end
+
+        Associations::Preloader.preload(records, eager_loads)
+      end
+
+      private
+
+      def validate_static_eager_load_projection!(relation)
+        selects = relation.select_values
+        return if selects.empty? || full_table_wildcard?(relation, selects)
+
+        valid = selects.all? do |node|
+          node.is_a?(Arel::Attributes::Attribute) &&
+            node.relation == relation.table &&
+            node.name.to_s != "*"
+        end
+        return if valid
+
+        raise ArgumentError,
+          "cannot use includes or preload with a partial or custom select projection; " \
+          "select full #{relation.table.name} records instead"
+      end
+
+      def validate_eager_load_columns!(relation, metadata)
+        selects = relation.select_values
+        return if selects.empty? || full_table_wildcard?(relation, selects)
+
+        selected = selects.map { |node| node.name.to_sym }
+        expected = metadata.columns.map(&:name)
+        return if selected.uniq.size == selected.size &&
+          selected.size == expected.size &&
+          selected.all? { |name| metadata.column(name) }
+
+        raise ArgumentError,
+          "cannot use includes or preload with a partial select projection; " \
+          "select full #{relation.table.name} records instead"
+      end
+
+      def full_table_wildcard?(relation, selects)
+        return false unless selects.one?
+
+        node = selects.first
+        node.is_a?(Arel::Attributes::Attribute) &&
+          node.relation == relation.table &&
+          node.name.to_s == "*"
       end
     end
   end

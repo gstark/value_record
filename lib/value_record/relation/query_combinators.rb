@@ -10,6 +10,8 @@ module ValueRecord
         where: :where_clause,
         select: :select_values,
         joins: :joins_values,
+        includes: :includes_values,
+        preload: :preload_values,
         group: :group_values,
         having: :having_clause,
         order: :order_values,
@@ -24,6 +26,8 @@ module ValueRecord
         offset: :offset_value,
         distinct: :distinct?,
         joins: :joins_values,
+        includes: :includes_values,
+        preload: :preload_values,
         group: :group_values,
         having: :having_clause
       }.freeze
@@ -71,6 +75,8 @@ module ValueRecord
 
         merged_where = freeze_where_clause(@state.where_clause.merge(incoming.where_clause))
         merged_selects = incoming.select_values.empty? ? select_values : (select_values + incoming.select_values).uniq
+        merged_includes = EagerLoadSpec.combine(includes_values, incoming.includes_values)
+        merged_preloads = EagerLoadSpec.combine(preload_values, incoming.preload_values)
         merged_groups = incoming.group_values.empty? ? group_values : (group_values + incoming.group_values).uniq
         merged_having = freeze_where_clause(@state.having_clause.merge(incoming.having_clause))
         merged_orders = incoming.order_values.empty? ? order_values : (order_values + incoming.order_values)
@@ -80,6 +86,8 @@ module ValueRecord
             where_clause: merged_where,
             select_values: merged_selects,
             joins_values: join_builder.combine(joins_values, incoming.joins_values),
+            includes_values: merged_includes,
+            preload_values: merged_preloads,
             group_values: merged_groups,
             having_clause: merged_having,
             order_values: merged_orders,
@@ -171,6 +179,12 @@ module ValueRecord
         end
         unless other.joins_values.empty?
           raise ArgumentError, "cannot merge a foreign scope with joins"
+        end
+        unless other.includes_values.empty?
+          raise ArgumentError, "cannot merge a foreign scope with includes"
+        end
+        unless other.preload_values.empty?
+          raise ArgumentError, "cannot merge a foreign scope with preload"
         end
         return other.state if join.table == other.table
 

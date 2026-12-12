@@ -13,6 +13,217 @@ require "value_record/value_freezer"
 
 module ValueRecord
   class Relation
+    SAFE_IDENTIFIER = /\A[[:alpha:]_][[:alnum:]_]*\z/
+    private_constant :SAFE_IDENTIFIER
+
+    module EagerLoadSpec
+      EMPTY_SPECS = [].freeze
+      private_constant :EMPTY_SPECS
+
+      module_function
+
+      def build(existing, associations, model)
+        tree = {}
+        merge_canonical_specs!(tree, existing)
+        associations.each { |spec| walk_spec(spec, model, tree) }
+        serialize_tree(tree)
+      end
+
+      def combine(left, right)
+        return right if left.empty?
+        return left if right.empty?
+
+        tree = {}
+        merge_canonical_specs!(tree, left)
+        merge_canonical_specs!(tree, right)
+        serialize_tree(tree)
+      end
+
+      def normalize_state_values(values, label)
+        unless values.is_a?(Array)
+          raise ArgumentError, "#{label} must be an Array of association specifications"
+        end
+        return EMPTY_SPECS if values.empty?
+
+        values.map { |entry| normalize_state_entry(entry, label) }.freeze
+      end
+
+      def find_target(specs, model, target_name)
+        return nil if specs.empty? || !model.respond_to?(:reflect_on_association)
+
+        find_target_in_specs(specs, model, target_name, EMPTY_SPECS)
+      end
+
+      def format_path(path)
+        return path.first.inspect if path.one?
+
+        "#{path.first}: #{format_nested(path[1..])}"
+      end
+
+      def format_nested(path)
+        return path.first.inspect if path.one?
+
+        "{#{format_path(path)}}"
+      end
+
+      def walk_spec(spec, model, tree)
+        case spec
+        when Symbol, String
+          reflection = reflection_for(model, spec)
+          tree[reflection.name] ||= {}
+        when Array
+          raise ArgumentError, "association specification cannot be an empty Array" if spec.empty?
+
+          spec.each { |entry| walk_spec(entry, model, tree) }
+        when Hash
+          raise ArgumentError, "association specification cannot be an empty Hash" if spec.empty?
+
+          seen = {}
+          spec.each do |key, nested|
+            reflection = reflection_for(model, key)
+            if seen.key?(reflection.name)
+              raise Associations::InvalidAssociationError, "duplicate association: #{reflection.name.inspect}"
+            end
+
+            seen[reflection.name] = true
+            branch = (tree[reflection.name] ||= {})
+            walk_spec(nested, reflection.target_class, branch)
+          end
+        else
+          raise ArgumentError, "expected an association name, Array, or Hash, got #{spec.inspect}"
+        end
+      end
+
+      def reflection_for(model, name)
+        unless association_name?(name)
+          raise ArgumentError, "expected an association name, got #{name.inspect}"
+        end
+        unless model.respond_to?(:reflect_on_association)
+          raise ArgumentError, "#{model} does not declare associations"
+        end
+
+        model.reflect_on_association(name) ||
+          raise(Associations::UnknownAssociationError, "association #{name.inspect} is not declared on #{model}")
+      end
+
+      def association_name?(name)
+        (name.is_a?(Symbol) || name.instance_of?(String)) && SAFE_IDENTIFIER.match?(name)
+      end
+
+      def merge_canonical_specs!(tree, specs)
+        specs.each { |entry| merge_canonical_entry!(tree, entry) }
+      end
+
+      def merge_canonical_entry!(tree, entry)
+        case entry
+        when Symbol
+          tree[entry] ||= {}
+        when Array
+          entry.each { |item| merge_canonical_entry!(tree, item) }
+        when Hash
+          entry.each do |key, nested|
+            branch = (tree[key] ||= {})
+            merge_canonical_entry!(branch, nested)
+          end
+        end
+      end
+
+      def serialize_tree(tree)
+        tree.map do |name, children|
+          children.empty? ? name : {name => serialize_children(children)}.freeze
+        end.freeze
+      end
+
+      def serialize_children(children)
+        if children.one?
+          name, grandchildren = children.first
+          return grandchildren.empty? ? name : {name => serialize_children(grandchildren)}.freeze
+        end
+
+        serialize_tree(children)
+      end
+
+      def normalize_state_entry(entry, label)
+        case entry
+        when Symbol
+          return entry if SAFE_IDENTIFIER.match?(entry)
+        when Hash
+          unless entry.empty?
+            return entry.each_with_object({}) do |(key, nested), copy|
+              unless key.is_a?(Symbol) && SAFE_IDENTIFIER.match?(key)
+                raise ArgumentError, "#{label} must be an Array of association specifications"
+              end
+              copy[key] = normalize_state_nested(nested, label)
+            end.freeze
+          end
+        end
+
+        raise ArgumentError, "#{label} must be an Array of association specifications"
+      end
+
+      def normalize_state_nested(value, label)
+        case value
+        when Array
+          if value.empty?
+            raise ArgumentError, "#{label} must be an Array of association specifications"
+          end
+
+          value.map { |entry| normalize_state_entry(entry, label) }.freeze
+        else
+          normalize_state_entry(value, label)
+        end
+      end
+
+      def find_target_in_specs(specs, model, target_name, prefix)
+        specs.each do |entry|
+          case entry
+          when Symbol
+            match = match_reflection_target(model, entry, target_name, prefix)
+            return match if match
+          when Hash
+            entry.each do |name, nested|
+              match = match_reflection_target(model, name, target_name, prefix)
+              return match if match
+
+              reflection = model.reflect_on_association(name)
+              next unless reflection
+
+              target_class = resolve_target_class(reflection)
+              next unless target_class
+
+              nested_specs = nested.is_a?(Array) ? nested : [nested]
+              nested_match = find_target_in_specs(nested_specs, target_class, target_name, prefix + [reflection.name])
+              return nested_match if nested_match
+            end
+          end
+        end
+        nil
+      end
+
+      def match_reflection_target(model, name, target_name, prefix)
+        reflection = model.reflect_on_association(name)
+        return nil unless reflection
+
+        table_name = reflection_table_name(reflection)
+        return nil unless reflection.name.to_s == target_name || table_name == target_name
+
+        [prefix + [reflection.name], table_name || target_name]
+      end
+
+      def reflection_table_name(reflection)
+        reflection.table_name.to_s
+      rescue Associations::TargetClassNotFoundError
+        nil
+      end
+
+      def resolve_target_class(reflection)
+        reflection.target_class
+      rescue Associations::TargetClassNotFoundError
+        nil
+      end
+    end
+    private_constant :EagerLoadSpec
+
     module NodeFreezer
       module_function
 
@@ -59,11 +270,13 @@ module ValueRecord
     end
     private_constant :NodeFreezer
 
-    QueryState = Data.define(:where_clause, :select_values, :joins_values, :group_values, :having_clause, :order_values, :limit_value, :offset_value, :distinct_value, :null_relation) do
+    QueryState = Data.define(:where_clause, :select_values, :joins_values, :includes_values, :preload_values, :group_values, :having_clause, :order_values, :limit_value, :offset_value, :distinct_value, :null_relation) do
       def self.empty
         @empty ||= new(
           where_clause: WhereClause.empty,
           select_values: [].freeze,
+          includes_values: [].freeze,
+          preload_values: [].freeze,
           group_values: [].freeze,
           having_clause: WhereClause.empty,
           order_values: [].freeze,
@@ -78,6 +291,8 @@ module ValueRecord
         limit_value:,
         select_values: [].freeze,
         joins_values: [].freeze,
+        includes_values: [].freeze,
+        preload_values: [].freeze,
         group_values: [].freeze,
         having_clause: WhereClause.empty,
         offset_value: nil,
@@ -93,6 +308,8 @@ module ValueRecord
         unless joins_values.is_a?(Array) && joins_values.all?(Associations::JoinBuilder::Join)
           raise ArgumentError, "joins_values must be an Array of association joins"
         end
+        frozen_includes = EagerLoadSpec.normalize_state_values(includes_values, :includes_values)
+        frozen_preloads = EagerLoadSpec.normalize_state_values(preload_values, :preload_values)
         unless group_values.is_a?(Array)
           raise ArgumentError, "group_values must be an Array"
         end
@@ -118,6 +335,8 @@ module ValueRecord
           where_clause: where_clause,
           select_values: frozen_selects,
           joins_values: joins_values.dup.freeze,
+          includes_values: frozen_includes,
+          preload_values: frozen_preloads,
           group_values: frozen_groups,
           having_clause: having_clause,
           order_values: frozen_orders,
@@ -209,8 +428,7 @@ module ValueRecord
     UNSPECIFIED = Object.new.freeze
     EMPTY_RESULT = [].freeze
     EMPTY_SQL = ""
-    SAFE_IDENTIFIER = /\A[[:alpha:]_][[:alnum:]_]*\z/
-    private_constant :UNSPECIFIED, :EMPTY_RESULT, :EMPTY_SQL, :SAFE_IDENTIFIER
+    private_constant :UNSPECIFIED, :EMPTY_RESULT, :EMPTY_SQL
 
     include Calculations
     include FinderMethods
@@ -237,6 +455,14 @@ module ValueRecord
 
     def joins_values
       @state.joins_values
+    end
+
+    def includes_values
+      @state.includes_values
+    end
+
+    def preload_values
+      @state.preload_values
     end
 
     def group_values
@@ -279,6 +505,14 @@ module ValueRecord
       add_joins(associations, :left)
     end
     alias_method :left_outer_joins, :left_joins
+
+    def includes(*associations)
+      add_eager_loads(:includes_values, associations)
+    end
+
+    def preload(*associations)
+      add_eager_loads(:preload_values, associations)
+    end
 
     def where(*args, **kwargs)
       return WhereChain.new(self) if args.empty? && kwargs.empty?
@@ -438,6 +672,8 @@ module ValueRecord
       parts = ["model=#{model_label}", "table=#{@table.name.inspect}"]
       parts << "select=#{@state.select_values.size}" unless @state.select_values.empty?
       parts << "joins=#{joins_values.size}" unless joins_values.empty?
+      parts << "includes=#{includes_values.size}" unless includes_values.empty?
+      parts << "preload=#{preload_values.size}" unless preload_values.empty?
       parts << "where=#{@state.where_clause.predicates.size}" unless @state.where_clause.empty?
       parts << "group=#{@state.group_values.size}" unless @state.group_values.empty?
       parts << "having=#{@state.having_clause.predicates.size}" unless @state.having_clause.empty?
@@ -465,6 +701,14 @@ module ValueRecord
 
       joins = join_builder.build(joins_values, associations, type)
       with_state(@state.with(joins_values: joins))
+    end
+
+    def add_eager_loads(field, associations)
+      return self if associations.empty?
+
+      existing = @state.public_send(field)
+      specs = EagerLoadSpec.build(existing, associations, @model)
+      with_state(@state.with(field => specs))
     end
 
     def where_not(args, kwargs)
@@ -538,10 +782,25 @@ module ValueRecord
       join = joins_values.find { |entry| entry.table_alias == name } || joined_table(name)
       return [join.table, join.table_name] if join
 
+      check_unjoined_eager_load!(name)
+
       # Let the base builder validate Hash values for columns such as jsonb.
       return if @predicate_builder
 
       raise UnknownColumnError, "Unknown table #{name.inspect}"
+    end
+
+    def check_unjoined_eager_load!(name)
+      [[:includes, includes_values], [:preload, preload_values]].each do |clause, specs|
+        match = EagerLoadSpec.find_target(specs, @model, name)
+        next unless match
+
+        path, table_name = match
+        join_arg = EagerLoadSpec.format_path(path)
+        raise ArgumentError,
+          "cannot filter on #{clause} table #{table_name.inspect} without an explicit join; " \
+          "#{clause} does not implicitly join associations — add .joins(#{join_arg}) or .left_joins(#{join_arg})"
+      end
     end
 
     def joined_table(name)
