@@ -39,7 +39,7 @@ module ValueRecord
 
       def inspect_table(table_name, schema: nil, primary_key: nil)
         schema, name = resolve_name(table_name, schema)
-        rows = @adapter.execute(CATALOG_SQL, [schema, name]).hashes
+        rows = @adapter.execute(CATALOG_SQL, [schema, name], category: :schema, schema: true).hashes
         if rows.empty?
           raise TableNotFoundError, "Table #{[schema, name].compact.join(".").inspect} not found"
         end

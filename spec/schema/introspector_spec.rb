@@ -180,8 +180,8 @@ RSpec.describe ValueRecord::Schema::Introspector do
   it "binds schema and table names as data, including SQL punctuation" do
     table = "users'; DROP TABLE users; --"
     schema = "public'; DROP TABLE users; --"
-    expect(adapter).to receive(:execute).with(include("$1", "$2"), ["public", table]).and_call_original
-    expect(adapter).to receive(:execute).with(include("$1", "$2"), [schema, "users"]).and_call_original
+    expect(adapter).to receive(:execute).with(include("$1", "$2"), ["public", table], category: :schema, schema: true).and_call_original
+    expect(adapter).to receive(:execute).with(include("$1", "$2"), [schema, "users"], category: :schema, schema: true).and_call_original
 
     expect { introspector.inspect_table(table, schema: "public") }
       .to raise_error(ValueRecord::Schema::TableNotFoundError)

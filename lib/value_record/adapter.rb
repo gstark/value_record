@@ -12,20 +12,22 @@ module ValueRecord
     }.freeze
     private_constant :SPECIAL_FLOATS, :Transaction, :BEGIN_SQL
 
-    def self.from_config(config, connector: nil)
-      new(ConnectionProvider.from_config(config, connector:))
+    def self.from_config(config, connector: nil, subscriber: nil)
+      new(ConnectionProvider.from_config(config, connector:), subscriber:)
     end
 
-    def self.from_connection(connection)
-      new(ConnectionProvider.from_connection(connection))
+    def self.from_connection(connection, subscriber: nil)
+      new(ConnectionProvider.from_connection(connection), subscriber:)
     end
 
     attr_reader :provider
 
-    def initialize(provider)
+    def initialize(provider, subscriber: nil)
       raise ConfigurationError, "Expected a ValueRecord::ConnectionProvider" unless provider.is_a?(ConnectionProvider)
 
       @provider = provider
+      @instrumentation = Instrumentation::Bus.new
+      @instrumentation.subscribe(subscriber) if subscriber
       @transactions = {}
       @transaction_mutex = Mutex.new
     end
@@ -81,7 +83,58 @@ module ValueRecord
       end
     end
 
-    def execute(sql, binds = [])
+    def subscribe(subscriber = nil, &block)
+      @instrumentation.subscribe(subscriber, &block)
+    end
+
+    def unsubscribe(token)
+      @instrumentation.unsubscribe(token)
+    end
+
+    def with_subscriber(subscriber)
+      token = subscribe(subscriber)
+      yield
+    ensure
+      unsubscribe(token) if token
+    end
+
+    def capture_queries(include_schema: false, include_transactions: false, &block)
+      events = []
+      thread = Thread.current
+      subscriber = lambda do |event|
+        next unless Thread.current == thread
+        next if event.schema? && !include_schema
+        next if event.category == :transaction && !include_transactions
+
+        events << event
+      end
+      result = with_subscriber(subscriber, &block)
+      Instrumentation::Capture.new(result, events.freeze)
+    end
+
+    def count_queries(...)
+      capture_queries(...).count
+    end
+
+    def execute(sql, binds = [], category: nil, schema: false)
+      return execute_statement(sql, binds) unless @instrumentation.has_subscribers?
+
+      category = :schema if schema
+      @instrumentation.instrument(sql, binds.length, category) { execute_statement(sql, binds) }
+    end
+
+    def quote_ident(name)
+      %("#{name.to_s.gsub('"', '""')}")
+    end
+
+    def inspect
+      "#<#{self.class} owned=#{owned?} closed=#{closed?}>"
+    end
+    alias_method :to_s, :inspect
+
+    private
+
+    def execute_statement(sql, binds)
       with_connection do |connection|
         result = connection.exec_params(sql, binds.map { |value| encode(value) })
         extract_result(result)
@@ -95,17 +148,6 @@ module ValueRecord
         diagnostics&.clear unless diagnostics.equal?(result)
       end
     end
-
-    def quote_ident(name)
-      %("#{name.to_s.gsub('"', '""')}")
-    end
-
-    def inspect
-      "#<#{self.class} owned=#{owned?} closed=#{closed?}>"
-    end
-    alias_method :to_s, :inspect
-
-    private
 
     def transaction_stack
       @transaction_mutex.synchronize { @transactions[Thread.current] }
@@ -124,7 +166,7 @@ module ValueRecord
     end
 
     def run_transaction(stack, savepoint: nil, isolation: nil)
-      execute(savepoint ? "SAVEPOINT #{savepoint}" : BEGIN_SQL.fetch(isolation))
+      execute(savepoint ? "SAVEPOINT #{savepoint}" : BEGIN_SQL.fetch(isolation), category: :transaction)
       frame = Transaction.new(false, 0)
       stack.push(frame)
       begin
@@ -140,16 +182,16 @@ module ValueRecord
       end
       return unless commit
 
-      execute(savepoint ? "RELEASE SAVEPOINT #{savepoint}" : "COMMIT")
+      execute(savepoint ? "RELEASE SAVEPOINT #{savepoint}" : "COMMIT", category: :transaction)
       value
     end
 
     def rollback_transaction(stack, savepoint, preserve_error:)
       if savepoint
-        execute("ROLLBACK TO SAVEPOINT #{savepoint}")
-        execute("RELEASE SAVEPOINT #{savepoint}")
+        execute("ROLLBACK TO SAVEPOINT #{savepoint}", category: :transaction)
+        execute("RELEASE SAVEPOINT #{savepoint}", category: :transaction)
       else
-        execute("ROLLBACK")
+        execute("ROLLBACK", category: :transaction)
       end
     rescue
       stack.last.rollback_only = true if savepoint
