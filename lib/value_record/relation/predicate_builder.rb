@@ -6,7 +6,10 @@
 # Local changes: Scoped to ValueRecord::Relation and replaced model and association lookups with explicit PostgreSQL metadata and codecs.
 
 require "value_record/arel"
+require "value_record/relation/predicate_builder/array_handler"
 require "value_record/relation/predicate_builder/basic_object_handler"
+require "value_record/relation/predicate_builder/range_handler"
+require "value_record/relation/predicate_builder/relation_handler"
 require "value_record/types"
 
 module ValueRecord
@@ -21,6 +24,9 @@ module ValueRecord
         @type_registry = type_registry
         @handlers = []
         register_handler(BasicObject, BasicObjectHandler.new(self))
+        register_handler(Array, ArrayHandler.new(self))
+        register_handler(Range, RangeHandler.new(self))
+        register_handler(Relation, RelationHandler.new)
       end
 
       def register_handler(klass, handler)
@@ -40,6 +46,10 @@ module ValueRecord
 
       def build(attribute, value)
         handler_for(value).call(attribute, value)
+      end
+
+      def column_codec(column_name)
+        @type_registry.for_column(column_for(column_name))
       end
 
       def build_bind_attribute(column_name, value)

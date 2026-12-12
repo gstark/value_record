@@ -133,7 +133,7 @@ RSpec.describe ValueRecord::Relation::PredicateBuilder do
     end
 
     it "rejects invalid scalars and unsupported values with the field name" do
-      ["42-abc", [42], 42..44, {id: 42}, users].each do |value|
+      ["42-abc", {id: 42}].each do |value|
         expect { users.where(id: value) }.to raise_error(ValueRecord::Types::CastError, /bigint.*id/)
       end
       expect { users.where(active: "false") }.to raise_error(ValueRecord::Types::CastError, /boolean.*active/)
