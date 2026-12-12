@@ -1,0 +1,124 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="626" viewBox="0 0 860 626" role="img" aria-label="ValueRecord vs ActiveRecord 8.1.4.1 latency benchmarks">
+<rect x="0.5" y="0.5" width="859" height="625" rx="8" fill="#FFFFFF" stroke="#E2E8F0"/>
+<text x="24" y="34" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="16" font-weight="600" fill="#0F172A">Median latency relative to ActiveRecord 8.1.4.1</text>
+<text x="24" y="54" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="12" fill="#475569">Shorter bar is faster. Each row is normalized to ActiveRecord = 100% with actual median times shown.</text>
+<rect x="596" y="21" width="12" height="12" rx="2" fill="#B81D38"/>
+<text x="614" y="31" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="12" font-weight="500" fill="#0F172A">ValueRecord 0.1.0</text>
+<rect x="734" y="21" width="12" height="12" rx="2" fill="#64748B"/>
+<text x="752" y="31" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="12" fill="#475569">ActiveRecord</text>
+<line x1="24" y1="74" x2="836" y2="74" stroke="#E2E8F0" stroke-width="1"/>
+<text x="802.0" y="68" text-anchor="middle" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11" font-weight="600" fill="#475569">Speedup</text>
+<line x1="246.0" y1="82" x2="246.0" y2="582" stroke="#E2E8F0" stroke-width="1"/>
+<text x="246.0" y="597" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10" fill="#64748B">0%</text>
+<line x1="353.5" y1="82" x2="353.5" y2="582" stroke="#E2E8F0" stroke-width="1"/>
+<text x="353.5" y="597" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10" fill="#64748B">25%</text>
+<line x1="461.0" y1="82" x2="461.0" y2="582" stroke="#E2E8F0" stroke-width="1"/>
+<text x="461.0" y="597" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10" fill="#64748B">50%</text>
+<line x1="568.5" y1="82" x2="568.5" y2="582" stroke="#E2E8F0" stroke-width="1"/>
+<text x="568.5" y="597" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10" fill="#64748B">75%</text>
+<line x1="676.0" y1="82" x2="676.0" y2="582" stroke="#64748B" stroke-width="1" stroke-dasharray="3,3" opacity="0.5"/>
+<text x="676.0" y="597" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10" fill="#64748B">100%</text>
+<text x="24" y="99" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#0F172A">Single-row create!</text>
+<text x="24" y="114" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11" fill="#64748B">50 ops, RETURNING *</text>
+<rect x="246" y="90" width="101.3" height="12" rx="2.5" fill="#B81D38"/>
+<text x="355.3" y="100" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11" font-weight="600" fill="#0F172A">4.15 ms</text>
+<rect x="246" y="106" width="430" height="9" rx="2" fill="#64748B" opacity="0.72"/>
+<text x="686" y="114" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10.5" fill="#64748B">17.62 ms</text>
+<rect x="768" y="92" width="68" height="22" rx="11" fill="#FEF2F2" stroke="#FECDD3" stroke-width="1"/>
+<text x="802.0" y="107" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="12" font-weight="700" fill="#9F1239">4.2x</text>
+<rect x="16" y="124" width="828" height="42" rx="4" fill="#F8FAFC" opacity="0.65"/>
+<text x="24" y="141" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#0F172A">Single-row update!</text>
+<text x="24" y="156" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11" fill="#64748B">50 ops, RETURNING *</text>
+<rect x="246" y="132" width="101.2" height="12" rx="2.5" fill="#B81D38"/>
+<text x="355.2" y="142" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11" font-weight="600" fill="#0F172A">4.10 ms</text>
+<rect x="246" y="148" width="430" height="9" rx="2" fill="#64748B" opacity="0.72"/>
+<text x="686" y="156" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10.5" fill="#64748B">17.40 ms</text>
+<rect x="768" y="134" width="68" height="22" rx="11" fill="#FEF2F2" stroke="#FECDD3" stroke-width="1"/>
+<text x="802.0" y="149" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="12" font-weight="700" fill="#9F1239">4.2x</text>
+<text x="24" y="183" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#0F172A">User.first</text>
+<text x="24" y="198" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11" fill="#64748B">100 point lookups</text>
+<rect x="246" y="174" width="109.4" height="12" rx="2.5" fill="#B81D38"/>
+<text x="363.4" y="184" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11" font-weight="600" fill="#0F172A">4.49 ms</text>
+<rect x="246" y="190" width="430" height="9" rx="2" fill="#64748B" opacity="0.72"/>
+<text x="686" y="198" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10.5" fill="#64748B">17.67 ms</text>
+<rect x="768" y="176" width="68" height="22" rx="11" fill="#FEF2F2" stroke="#FECDD3" stroke-width="1"/>
+<text x="802.0" y="191" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="12" font-weight="700" fill="#9F1239">3.9x</text>
+<rect x="16" y="208" width="828" height="42" rx="4" fill="#F8FAFC" opacity="0.65"/>
+<text x="24" y="225" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#0F172A">Hot attribute reader</text>
+<text x="24" y="240" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11" fill="#64748B">10,000 reads, 0 SQL</text>
+<rect x="246" y="216" width="151.1" height="12" rx="2.5" fill="#B81D38"/>
+<text x="405.1" y="226" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11" font-weight="600" fill="#0F172A">0.99 ms</text>
+<rect x="246" y="232" width="430" height="9" rx="2" fill="#64748B" opacity="0.72"/>
+<text x="686" y="240" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10.5" fill="#64748B">2.82 ms</text>
+<rect x="768" y="218" width="68" height="22" rx="11" fill="#FEF2F2" stroke="#FECDD3" stroke-width="1"/>
+<text x="802.0" y="233" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="12" font-weight="700" fill="#9F1239">2.8x</text>
+<text x="24" y="267" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#0F172A">In-memory Model.new</text>
+<text x="24" y="282" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11" fill="#64748B">1,000 objects, 0 SQL</text>
+<rect x="246" y="258" width="164.2" height="12" rx="2.5" fill="#B81D38"/>
+<text x="418.2" y="268" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11" font-weight="600" fill="#0F172A">3.70 ms</text>
+<rect x="246" y="274" width="430" height="9" rx="2" fill="#64748B" opacity="0.72"/>
+<text x="686" y="282" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10.5" fill="#64748B">9.70 ms</text>
+<rect x="768" y="260" width="68" height="22" rx="11" fill="#FEF2F2" stroke="#FECDD3" stroke-width="1"/>
+<text x="802.0" y="275" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="12" font-weight="700" fill="#9F1239">2.6x</text>
+<rect x="16" y="292" width="828" height="42" rx="4" fill="#F8FAFC" opacity="0.65"/>
+<text x="24" y="309" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#0F172A">User.find(id)</text>
+<text x="24" y="324" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11" fill="#64748B">100 point lookups</text>
+<rect x="246" y="300" width="168.8" height="12" rx="2.5" fill="#B81D38"/>
+<text x="422.8" y="310" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11" font-weight="600" fill="#0F172A">4.23 ms</text>
+<rect x="246" y="316" width="430" height="9" rx="2" fill="#64748B" opacity="0.72"/>
+<text x="686" y="324" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10.5" fill="#64748B">10.76 ms</text>
+<rect x="768" y="302" width="68" height="22" rx="11" fill="#FEF2F2" stroke="#FECDD3" stroke-width="1"/>
+<text x="802.0" y="317" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="12" font-weight="700" fill="#9F1239">2.5x</text>
+<text x="24" y="351" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#0F172A">Bulk insert_all!</text>
+<text x="24" y="366" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11" fill="#64748B">100 rows, 1 query</text>
+<rect x="246" y="342" width="180.9" height="12" rx="2.5" fill="#B81D38"/>
+<text x="434.9" y="352" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11" font-weight="600" fill="#0F172A">1.93 ms</text>
+<rect x="246" y="358" width="430" height="9" rx="2" fill="#64748B" opacity="0.72"/>
+<text x="686" y="366" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10.5" fill="#64748B">4.59 ms</text>
+<rect x="768" y="344" width="68" height="22" rx="11" fill="#FEF2F2" stroke="#FECDD3" stroke-width="1"/>
+<text x="802.0" y="359" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="12" font-weight="700" fill="#9F1239">2.4x</text>
+<rect x="16" y="376" width="828" height="42" rx="4" fill="#F8FAFC" opacity="0.65"/>
+<text x="24" y="393" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#0F172A">Keyset find_in_batches</text>
+<text x="24" y="408" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11" fill="#64748B">200 rows, batch 50</text>
+<rect x="246" y="384" width="189.9" height="12" rx="2.5" fill="#B81D38"/>
+<text x="443.9" y="394" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11" font-weight="600" fill="#0F172A">1.36 ms</text>
+<rect x="246" y="400" width="430" height="9" rx="2" fill="#64748B" opacity="0.72"/>
+<text x="686" y="408" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10.5" fill="#64748B">3.08 ms</text>
+<rect x="768" y="386" width="68" height="22" rx="11" fill="#FEF2F2" stroke="#FECDD3" stroke-width="1"/>
+<text x="802.0" y="401" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="12" font-weight="700" fill="#9F1239">2.3x</text>
+<text x="24" y="435" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#0F172A">Preload includes</text>
+<text x="24" y="450" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11" fill="#64748B">200 users + 600 posts</text>
+<rect x="246" y="426" width="200.4" height="12" rx="2.5" fill="#B81D38"/>
+<text x="454.4" y="436" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11" font-weight="600" fill="#0F172A">4.53 ms</text>
+<rect x="246" y="442" width="430" height="9" rx="2" fill="#64748B" opacity="0.72"/>
+<text x="686" y="450" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10.5" fill="#64748B">9.71 ms</text>
+<rect x="768" y="428" width="68" height="22" rx="11" fill="#FEF2F2" stroke="#FECDD3" stroke-width="1"/>
+<text x="802.0" y="443" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="12" font-weight="700" fill="#9F1239">2.1x</text>
+<rect x="16" y="460" width="828" height="42" rx="4" fill="#F8FAFC" opacity="0.65"/>
+<text x="24" y="477" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#0F172A">Warm full-record read</text>
+<text x="24" y="492" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11" fill="#64748B">200 rows, 1 query</text>
+<rect x="246" y="468" width="248.9" height="12" rx="2.5" fill="#B81D38"/>
+<text x="502.9" y="478" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11" font-weight="600" fill="#0F172A">0.80 ms</text>
+<rect x="246" y="484" width="430" height="9" rx="2" fill="#64748B" opacity="0.72"/>
+<text x="686" y="492" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10.5" fill="#64748B">1.39 ms</text>
+<rect x="768" y="470" width="68" height="22" rx="11" fill="#FEF2F2" stroke="#FECDD3" stroke-width="1"/>
+<text x="802.0" y="485" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="12" font-weight="700" fill="#9F1239">1.7x</text>
+<text x="24" y="519" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#0F172A">Lazy scope chain</text>
+<text x="24" y="534" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11" fill="#64748B">1,000 chains, 0 SQL</text>
+<rect x="246" y="510" width="320.7" height="12" rx="2.5" fill="#B81D38"/>
+<text x="574.7" y="520" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11" font-weight="600" fill="#0F172A">21.27 ms</text>
+<rect x="246" y="526" width="430" height="9" rx="2" fill="#64748B" opacity="0.72"/>
+<text x="686" y="534" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10.5" fill="#64748B">28.51 ms</text>
+<rect x="768" y="512" width="68" height="22" rx="11" fill="#FEF2F2" stroke="#FECDD3" stroke-width="1"/>
+<text x="802.0" y="527" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="12" font-weight="700" fill="#9F1239">1.3x</text>
+<rect x="16" y="544" width="828" height="42" rx="4" fill="#F8FAFC" opacity="0.65"/>
+<text x="24" y="561" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#0F172A">Warm full-record read</text>
+<text x="24" y="576" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11" fill="#64748B">1,000 rows, 1 query</text>
+<rect x="246" y="552" width="360.5" height="12" rx="2.5" fill="#B81D38"/>
+<text x="614.5" y="562" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11" font-weight="600" fill="#0F172A">3.06 ms</text>
+<rect x="246" y="568" width="430" height="9" rx="2" fill="#64748B" opacity="0.72"/>
+<text x="686" y="576" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10.5" fill="#64748B">3.65 ms</text>
+<rect x="768" y="554" width="68" height="22" rx="11" fill="#FEF2F2" stroke="#FECDD3" stroke-width="1"/>
+<text x="802.0" y="569" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="12" font-weight="700" fill="#9F1239">1.2x</text>
+<text x="24" y="616" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="10.5" fill="#64748B">Ruby 3.4.13, PostgreSQL 17.12, 5 steady-state trials (ActiveRecord 8.1.4.1 isolated subprocess)</text>
+</svg>

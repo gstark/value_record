@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="318" viewBox="0 0 860 318" role="img" aria-label="Lines of code comparison between ValueRecord and ActiveRecord">
+<rect x="0.5" y="0.5" width="859" height="317" rx="8" fill="#FFFFFF" stroke="#E2E8F0"/>
+<text x="24" y="34" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="16" font-weight="600" fill="#0F172A">Ruby source lines of code (SLOC in lib/)</text>
+<text x="24" y="54" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="12" fill="#475569">Non-blank, non-comment Ruby lines. Test-support files and test-harness runtime gems shown separately.</text>
+<rect x="24" y="65" width="11" height="11" rx="2" fill="#B81D38"/>
+<text x="41" y="74" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11.5" fill="#0F172A">ValueRecord</text>
+<rect x="130" y="65" width="11" height="11" rx="2" fill="#336791"/>
+<text x="147" y="74" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11.5" fill="#0F172A">pg + bigdecimal</text>
+<rect x="258" y="65" width="11" height="11" rx="2" fill="#64748B"/>
+<text x="275" y="74" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11.5" fill="#0F172A">ActiveRecord + non-test deps</text>
+<rect x="462" y="65" width="11" height="11" rx="2" fill="#D97706"/>
+<text x="479" y="74" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11.5" fill="#0F172A">Test-support &amp; harness code (prism, minitest, drb, fixtures)</text>
+<line x1="24" y1="90" x2="836" y2="90" stroke="#E2E8F0" stroke-width="1"/>
+<line x1="246.0" y1="98" x2="246.0" y2="276" stroke="#E2E8F0" stroke-width="1"/>
+<text x="246.0" y="292" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10" fill="#64748B">0</text>
+<line x1="341.0" y1="98" x2="341.0" y2="276" stroke="#E2E8F0" stroke-width="1"/>
+<text x="341.0" y="292" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10" fill="#64748B">25k</text>
+<line x1="436.0" y1="98" x2="436.0" y2="276" stroke="#E2E8F0" stroke-width="1"/>
+<text x="436.0" y="292" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10" fill="#64748B">50k</text>
+<line x1="531.0" y1="98" x2="531.0" y2="276" stroke="#E2E8F0" stroke-width="1"/>
+<text x="531.0" y="292" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10" fill="#64748B">75k</text>
+<line x1="626.0" y1="98" x2="626.0" y2="276" stroke="#E2E8F0" stroke-width="1"/>
+<text x="626.0" y="292" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10" fill="#64748B">100k</text>
+<line x1="721.0" y1="98" x2="721.0" y2="276" stroke="#E2E8F0" stroke-width="1"/>
+<text x="721.0" y="292" text-anchor="middle" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10" fill="#64748B">125k</text>
+<text x="24" y="112" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11.5" font-weight="600" fill="#475569">Library vs library</text>
+<text x="24" y="137" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#0F172A">ValueRecord 0.1.0</text>
+<rect x="246" y="125" width="43.1" height="16" rx="3" fill="#B81D38"/>
+<text x="297.1" y="137" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#0F172A">11,343 SLOC</text>
+<text x="836" y="137" text-anchor="end" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#64748B">1.0x</text>
+<text x="24" y="167" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="12.5" fill="#475569">ActiveRecord 8.1.4.1</text>
+<rect x="246" y="155" width="150.1" height="16" rx="3" fill="#64748B"/>
+<rect x="397.1" y="155" width="4.0" height="16" rx="2" fill="#D97706"/>
+<text x="409.1" y="167" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11.5" fill="#475569">39,504 + 954 test</text>
+<text x="836" y="167" text-anchor="end" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11.5" font-weight="700" fill="#0F172A">3.5x</text>
+<line x1="24" y1="186" x2="836" y2="186" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="2,3"/>
+<text x="24" y="205" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="11.5" font-weight="600" fill="#475569">PostgreSQL runtime tree</text>
+<text x="24" y="230" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="12.5" font-weight="600" fill="#0F172A">ValueRecord + 2 deps</text>
+<rect x="246" y="218" width="43.1" height="16" rx="3" fill="#B81D38"/>
+<rect x="290.1" y="218" width="10.2" height="16" rx="2" fill="#336791"/>
+<text x="308.3" y="230" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#0F172A">14,028 SLOC (3 gems)</text>
+<text x="836" y="230" text-anchor="end" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11.5" font-weight="600" fill="#64748B">1.0x</text>
+<text x="24" y="260" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="12.5" fill="#475569">ActiveRecord + 17 deps</text>
+<rect x="246" y="248" width="301.8" height="16" rx="3" fill="#64748B"/>
+<rect x="548.8" y="248" width="165.3" height="16" rx="3" fill="#D97706"/>
+<text x="254" y="260" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10.5" font-weight="600" fill="#FFFFFF">79,419 non-test</text>
+<text x="556.8" y="260" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="10.5" font-weight="600" fill="#FFFFFF">43,507 test/harness</text>
+<text x="836" y="260" text-anchor="end" font-family='ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' font-size="11.5" font-weight="700" fill="#B81D38">5.7x / 8.8x</text>
+<text x="24" y="308" font-family='system-ui, -apple-system, BlinkMacSystemFont, Helvetica, Arial, sans-serif' font-size="10.5" fill="#64748B">Right column shows non-test SLOC ratio (5.7x) and combined runtime ratio including test-harness gems (8.8x). C extensions excluded.</text>
+</svg>
