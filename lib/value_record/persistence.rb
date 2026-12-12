@@ -3,6 +3,7 @@
 require "value_record/arel"
 require "value_record/errors"
 require "value_record/persistence/bulk_inserter"
+require "value_record/persistence/updater"
 require "value_record/persistence/upserter"
 require "value_record/row_mapper"
 require "value_record/schema"
@@ -73,6 +74,30 @@ module ValueRecord
       def mapper(mode)
         RowMapper.new(model: @model, table_metadata: table, registry:, mode:)
       end
+
+      def bind(name, value, assignment: true)
+        codec = assignment ? insert_codec!(name) : registry.for_column(column!(name))
+        coerced = cast_value(codec, value, name)
+        Arel::BindValue.new(name: name.to_s, value: coerced, type: codec)
+      end
+
+      private
+
+      def cast_value(codec, value, field)
+        return value unless codec.respond_to?(:cast)
+
+        if accepts_field_keyword?(codec, :cast)
+          codec.cast(value, field:)
+        else
+          codec.cast(value)
+        end
+      end
+
+      def accepts_field_keyword?(codec, method_name)
+        codec.method(method_name).parameters.any? do |type, param_name|
+          type == :keyrest || ((type == :key || type == :keyreq) && param_name == :field)
+        end
+      end
     end
     private_constant :InsertTarget
 
@@ -116,25 +141,7 @@ module ValueRecord
 
       def prepare_values(attributes, target)
         attributes.to_h do |name, value|
-          codec = target.insert_codec!(name)
-          coerced = cast_value(codec, value, name)
-          [name, Arel::BindValue.new(name: name.to_s, value: coerced, type: codec)]
-        end
-      end
-
-      def cast_value(codec, value, field)
-        return value unless codec.respond_to?(:cast)
-
-        if accepts_field_keyword?(codec, :cast)
-          codec.cast(value, field:)
-        else
-          codec.cast(value)
-        end
-      end
-
-      def accepts_field_keyword?(codec, method_name)
-        codec.method(method_name).parameters.any? do |type, param_name|
-          type == :keyrest || ((type == :key || type == :keyreq) && param_name == :field)
+          [name, target.bind(name, value)]
         end
       end
     end
@@ -221,6 +228,10 @@ module ValueRecord
 
     def create!(attributes = UNSPECIFIED, **kwargs)
       Inserter.new(self).call(attributes, kwargs)
+    end
+
+    def update!(record)
+      Updater.new(self).call(record)
     end
 
     # Skip rows that conflict with a unique constraint. All rows must have the
