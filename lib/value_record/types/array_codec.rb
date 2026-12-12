@@ -42,7 +42,8 @@ module ValueRecord
         raise CastError.new(type_name:, field:) unless value.is_a?(Array)
 
         coerced = if json_element?
-          cast_json_array(value, depth: json_pg_dimensions, field:)
+          depth = effective_json_pg_depth(value)
+          cast_json_array(value, depth:, field:)
         else
           validate_rectangular!(value, field:)
           map_leaves(value) { |item| cast_leaf(item, field:) }
@@ -79,7 +80,8 @@ module ValueRecord
 
       def deserialize_array(value, field:)
         if json_element?
-          deserialize_json_array(value, depth: json_pg_dimensions, field:)
+          depth = effective_json_pg_depth(value)
+          deserialize_json_array(value, depth:, field:)
         else
           validate_rectangular!(value, field:)
           map_leaves(value) { |item| deserialize_leaf(item, field:) }
@@ -88,6 +90,33 @@ module ValueRecord
 
       def json_pg_dimensions
         (@dimensions && @dimensions > 1) ? @dimensions : 1
+      end
+
+      def effective_json_pg_depth(array)
+        return json_pg_dimensions if @dimensions && @dimensions > 1
+        return 1 if array.empty?
+
+        detect_rectangular_depth(array, visiting: {}.compare_by_identity, depth: 1)
+      end
+
+      def detect_rectangular_depth(array, visiting:, depth:)
+        if visiting.key?(array)
+          raise CyclicValueError, "cyclic record value involving Array"
+        end
+        return 1 if depth >= MAX_DEPTH || array.empty?
+
+        visiting[array] = true
+        begin
+          return 1 unless array.all? { |item| item.is_a?(Array) && !item.empty? }
+
+          first_len = array.first.length
+          return 1 unless array.all? { |item| item.length == first_len }
+
+          sub_depths = array.map { |item| detect_rectangular_depth(item, visiting:, depth: depth + 1) }
+          1 + sub_depths.min
+        ensure
+          visiting.delete(array)
+        end
       end
 
       def cast_json_array(array, depth:, field:)
@@ -163,7 +192,7 @@ module ValueRecord
         array.map { |item| item.is_a?(Array) ? map_leaves(item, &block) : yield(item) }
       end
 
-      def encode_array(array, field:, pg_depth: json_element? ? json_pg_dimensions : nil)
+      def encode_array(array, field:, pg_depth: json_element? ? effective_json_pg_depth(array) : nil)
         elements = array.map do |item|
           if item.is_a?(Array) && (pg_depth.nil? || pg_depth > 1)
             encode_array(item, field:, pg_depth: pg_depth ? pg_depth - 1 : nil)
@@ -251,23 +280,27 @@ module ValueRecord
             skip_whitespace
           end
           fail_parse! unless @scanner.peek(1) == "{"
-          result = parse_array(top_level: true, depth: 1)
+          result = parse_array(depth: 1)
           skip_whitespace
           fail_parse! unless @scanner.eos?
-          result
+          all_empty_arrays?(result) ? [] : result
         end
 
         private
 
-        def parse_array(top_level:, depth:)
+        def all_empty_arrays?(value)
+          return false unless value.is_a?(Array)
+          return true if value.empty?
+
+          value.all? { |item| all_empty_arrays?(item) }
+        end
+
+        def parse_array(depth:)
           fail_parse! if depth > MAX_DEPTH
           fail_parse! unless @scanner.skip("{")
           skip_whitespace
 
-          if @scanner.skip("}")
-            fail_parse! unless top_level
-            return []
-          end
+          return [] if @scanner.skip("}")
 
           elements = []
           loop do
@@ -276,7 +309,7 @@ module ValueRecord
             fail_parse! if next_char.nil? || next_char == "," || next_char == "}"
 
             elements << case next_char
-            when "{" then parse_array(top_level: false, depth: depth + 1)
+            when "{" then parse_array(depth: depth + 1)
             when '"' then parse_quoted
             else parse_unquoted
             end

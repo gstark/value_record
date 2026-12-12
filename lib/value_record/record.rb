@@ -15,7 +15,7 @@ module ValueRecord
   end
 
   class Record
-    FIELD_NAME_PATTERN = /\A[[:alpha:]_][[:alnum:]_]*\z/
+    FIELD_NAME_PATTERN = /\A[[:alpha:]_][[:alnum:]_$]*\z/
     private_constant :FIELD_NAME_PATTERN
 
     UNSPECIFIED = Object.new.freeze

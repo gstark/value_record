@@ -36,12 +36,7 @@ module ValueRecord
       private
 
       def parse_integer_string(value, field:)
-        if value.bytesize > MAX_STRING_BYTES
-          if /\A[+-]?\d+\z/.match?(value)
-            raise RangeError.new(type_name:, field:)
-          end
-          raise CastError.new(type_name:, field:)
-        end
+        raise CastError.new(type_name:, field:) if value.bytesize > MAX_STRING_BYTES
         raise CastError.new(type_name:, field:) unless /\A[+-]?\d+\z/.match?(value)
 
         Integer(value, 10)

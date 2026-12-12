@@ -13,7 +13,7 @@ require "value_record/value_freezer"
 
 module ValueRecord
   class Relation
-    SAFE_IDENTIFIER = /\A[[:alpha:]_][[:alnum:]_]*\z/
+    SAFE_IDENTIFIER = /\A[[:alpha:]_][[:alnum:]_$]*\z/
     private_constant :SAFE_IDENTIFIER
 
     module EagerLoadSpec

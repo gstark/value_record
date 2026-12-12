@@ -379,7 +379,7 @@ RSpec.describe "JSON and Array codecs" do
         '{"a"b}',
         "{1,2}extra",
         "{{1},{2,3}}",
-        "{{}}",
+        "{{1},{}}",
         "{{1},NULL}",
         '{"bad\\',
         "{a\"b}",

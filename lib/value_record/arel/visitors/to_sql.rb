@@ -124,12 +124,28 @@ module ValueRecord
         end
 
         def visit_Arel_Nodes_Casted(o, collector)
-          return visit_write_value(o.value_for_database, collector) if @bind_literals || @bind_casted_literals
+          val = o.value_for_database
+          if @bind_literals || @bind_casted_literals
+            raise TypeError, "cannot bind Complex value" if val.is_a?(Complex)
+            return visit_rational_bind(val, collector) if val.is_a?(Rational)
+
+            return visit_write_value(val, collector)
+          end
 
           collector.preparable = false
-          collector << quote(o.value_for_database).to_s
+          collector << quote(val).to_s
         end
         alias_method :visit_Arel_Nodes_Quoted, :visit_Arel_Nodes_Casted
+
+        def visit_rational_bind(value, collector)
+          return visit_write_value(value.numerator, collector) if value.denominator == 1
+
+          collector << "("
+          visit_write_value(value.numerator, collector)
+          collector << "::numeric / "
+          visit_write_value(value.denominator, collector)
+          collector << ")"
+        end
 
         def visit_Arel_Nodes_True(_o, collector)
           collector << "TRUE"

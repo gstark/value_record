@@ -569,6 +569,10 @@ module ValueRecord
       when nil then return nil
       when true then "t"
       when false then "f"
+      when Complex
+        raise TypeError, "cannot encode Complex value"
+      when Rational
+        encode_rational(value)
       when Time
         value.utc? ? value.strftime("%Y-%m-%dT%H:%M:%S.%6NZ") : value.strftime("%Y-%m-%dT%H:%M:%S.%6N%:z")
       else value.to_s
@@ -578,6 +582,30 @@ module ValueRecord
       encoded.encode(wire_encoding).b
     rescue Encoding::UndefinedConversionError, Encoding::InvalidByteSequenceError
       raise StatementError, "Bind value cannot be encoded in PostgreSQL client_encoding #{wire_encoding.name}", cause: nil
+    end
+
+    def encode_rational(value)
+      return value.numerator.to_s if value.denominator == 1
+
+      require "bigdecimal"
+      d = value.denominator
+      twos = 0
+      while (d & 1) == 0 && twos <= 38
+        d >>= 1
+        twos += 1
+      end
+      fives = 0
+      while (d % 5) == 0 && fives <= 38
+        d /= 5
+        fives += 1
+      end
+      if d == 1
+        scale = (twos > fives) ? twos : fives
+        int_digits = (value.numerator.abs >= value.denominator) ? value.numerator.abs.to_s.length : 1
+        BigDecimal(value, int_digits + scale + 1).to_s("F")
+      else
+        BigDecimal(value, 38).to_s("F")
+      end
     end
 
     def decode(value, oid, wire_encoding: nil)

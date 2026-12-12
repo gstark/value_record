@@ -50,19 +50,37 @@ module ValueRecord
         @mutex = Mutex.new
 
         def self.fetch(adapter, table)
+          fetch_with_hit(adapter, table).first
+        end
+
+        def self.fetch_with_hit(adapter, table)
           token = table.cache_token
           cached = @mutex.synchronize do
             entry = @caches[adapter]
             entry&.[](token)
           end
-          return cached unless cached.nil?
+          return [cached, true] unless cached.nil?
 
+          [reload(adapter, table), false]
+        end
+
+        def self.reload(adapter, table)
+          token = table.cache_token
           indexes = introspect(adapter, table)
           @mutex.synchronize do
             entry = @caches[adapter] ||= ObjectSpace::WeakKeyMap.new
             entry[token] = indexes
           end
           indexes
+        end
+
+        def self.invalidate(adapter, table)
+          token = table.cache_token
+          @mutex.synchronize do
+            entry = @caches[adapter]
+            entry&.delete(token)
+          end
+          nil
         end
 
         def self.introspect(adapter, table)
@@ -172,7 +190,18 @@ module ValueRecord
       end
 
       def resolve_conflict_target(unique_spec)
-        indexes = IndexCatalog.fetch(@target.adapter, @target.table)
+        indexes, from_cache = IndexCatalog.fetch_with_hit(@target.adapter, @target.table)
+        resolve_conflict_target_from(unique_spec, indexes)
+      rescue ArgumentError
+        raise unless from_cache
+
+        fresh = IndexCatalog.reload(@target.adapter, @target.table)
+        raise if fresh == indexes
+
+        resolve_conflict_target_from(unique_spec, fresh)
+      end
+
+      def resolve_conflict_target_from(unique_spec, indexes)
         if unique_spec.is_a?(Array)
           resolve_column_list_target(unique_spec, indexes)
         else
@@ -374,6 +403,9 @@ module ValueRecord
           result.affected_rows
         end
         BulkInsertResult.new(count, rows.freeze)
+      rescue InvalidStatementError => error
+        IndexCatalog.invalidate(@target.adapter, @target.table) if error.sqlstate == "42P10"
+        raise
       end
 
       def returned_rows(result)
