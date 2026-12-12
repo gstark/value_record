@@ -165,6 +165,9 @@ module ValueRecord
       end
     end
 
+    PG_PLAN_CACHE_LIMIT = 16
+    private_constant :PG_PLAN_CACHE_LIMIT
+
     def initialize(model: nil, table_metadata: nil, registry: Types.default_registry, mode: :auto)
       raise ArgumentError, "Invalid mapping mode: #{mode.inspect}" unless %i[auto record projection].include?(mode)
       if mode == :record && !(model && table_metadata)
@@ -177,7 +180,8 @@ module ValueRecord
       @columns = table_metadata ? table_metadata.columns.to_h { |column| [column.name, column] }.freeze : {}.freeze
       @names = @columns.keys.freeze
       @registry = registry
-      @cached_pg_plan = nil
+      @last_pg_plan = nil
+      @pg_plans = [].freeze
     end
 
     def map(result, persisted: true)
@@ -236,17 +240,39 @@ module ValueRecord
 
     def resolve_pg_plan(pg_result)
       nfields = pg_result.nfields
-      cached = @cached_pg_plan
-      if cached && pg_plan_matches?(cached, pg_result, nfields)
-        if cached.record && (!@model.schema_loaded? || @model.members != @names)
-          @cached_pg_plan = nil
-        else
-          return cached
+      cached = @last_pg_plan
+      if cached && pg_plan_matches?(cached, pg_result, nfields) && !pg_plan_stale?(cached)
+        return cached
+      end
+
+      plans = @pg_plans
+      i = 0
+      len = plans.length
+      while i < len
+        candidate = plans[i]
+        if !candidate.equal?(cached) && pg_plan_matches?(candidate, pg_result, nfields) && !pg_plan_stale?(candidate)
+          @last_pg_plan = candidate
+          return candidate
         end
+        i += 1
       end
 
       plan = build_pg_plan(pg_result, nfields)
-      @cached_pg_plan = plan
+      next_plans = [plan]
+      plans.each do |existing|
+        break if next_plans.length >= PG_PLAN_CACHE_LIMIT
+        next if existing.nfields == plan.nfields &&
+          existing.result_field_names == plan.result_field_names &&
+          existing.result_field_oids == plan.result_field_oids
+
+        next_plans << existing
+      end
+      @pg_plans = next_plans.freeze
+      @last_pg_plan = plan
+    end
+
+    def pg_plan_stale?(plan)
+      plan.record && (!@model.schema_loaded? || @model.members != @names)
     end
 
     def pg_plan_matches?(plan, pg_result, nfields)

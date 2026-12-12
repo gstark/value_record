@@ -13,8 +13,8 @@ module ValueRecord
       def initialize(introspector, default_schema: nil)
         @introspector = introspector
         @default_schema = -default_schema.to_s unless default_schema.nil?
-        @entries = {}.freeze
-        @fast_entries = {}.freeze
+        @entries = {}
+        @fast_entries = {}
         @in_flight = {}
         @generation = 0
         @mutex = Mutex.new
@@ -23,15 +23,15 @@ module ValueRecord
       def fetch(table_name, schema: nil, primary_key: nil)
         if schema.nil? && primary_key.nil?
           fast_key = table_name.is_a?(Symbol) ? table_name.name : table_name
-          if fast_key.is_a?(String) && (hit = @fast_entries[fast_key])
-            return hit
+          if fast_key.is_a?(String)
+            hit = @mutex.synchronize { @fast_entries[fast_key] }
+            return hit if hit
           end
         end
 
         key = normalize_key(table_name, schema, primary_key)
-        if (hit = @entries[key])
-          return hit
-        end
+        hit = @mutex.synchronize { @entries[key] }
+        return hit if hit
 
         resolved_schema, name, normalized_pk = key
 
@@ -74,7 +74,7 @@ module ValueRecord
 
       def cached?(table_name, schema: nil, primary_key: nil)
         key = normalize_key(table_name, schema, primary_key)
-        @entries.key?(key)
+        @mutex.synchronize { @entries.key?(key) }
       end
 
       def invalidate(table_name, schema: nil, primary_key: :all)
@@ -84,10 +84,15 @@ module ValueRecord
 
         @mutex.synchronize do
           @generation += 1
-          next_entries = @entries.reject do |key, metadata|
-            key_matches?(key, target_schema, target_name, all_primary_keys, target_pk, resolved_schema: metadata.schema)
+          @entries.delete_if do |key, metadata|
+            if key_matches?(key, target_schema, target_name, all_primary_keys, target_pk, resolved_schema: metadata.schema)
+              key_schema, key_name, key_pk = key
+              @fast_entries.delete(key_name) if key_pk.nil? && key_schema == @default_schema
+              true
+            else
+              false
+            end
           end
-          replace_entries!(next_entries)
           @in_flight.delete_if do |key, _|
             key_matches?(key, target_schema, target_name, all_primary_keys, target_pk)
           end
@@ -103,8 +108,8 @@ module ValueRecord
 
       def clear!
         @mutex.synchronize do
-          @entries = {}.freeze
-          @fast_entries = {}.freeze
+          @entries.clear
+          @fast_entries.clear
           @in_flight.clear
           @generation += 1
         end
@@ -113,29 +118,22 @@ module ValueRecord
       end
 
       def size
-        @entries.size
+        @mutex.synchronize { @entries.size }
       end
 
       private
 
-      def replace_entries!(next_entries)
-        @entries = next_entries.freeze
-        fast = {}
-        @entries.each do |(key_schema, key_name, key_pk), metadata|
-          next unless key_pk.nil? && key_schema == @default_schema
-
-          fast[key_name] = metadata
-        end
-        @fast_entries = fast.freeze
+      def store_entry!(key, metadata)
+        @entries[key] = metadata
+        key_schema, key_name, key_pk = key
+        @fast_entries[key_name] = metadata if key_pk.nil? && key_schema == @default_schema
       end
 
       def fetch_direct(key, resolved_schema, name, normalized_pk, generation)
         metadata = @introspector.inspect_table(name, schema: resolved_schema, primary_key: normalized_pk)
         @mutex.synchronize do
           if generation == @generation && !@entries.key?(key)
-            next_entries = @entries.dup
-            next_entries[key] = metadata
-            replace_entries!(next_entries)
+            store_entry!(key, metadata)
           end
         end
         metadata
@@ -165,9 +163,7 @@ module ValueRecord
             @in_flight.delete(key) if @in_flight[key].equal?(flight)
             # Drop stale results if invalidate/clear! ran while this catalog read was in flight.
             if completed && error.nil? && flight.generation == @generation
-              next_entries = @entries.dup
-              next_entries[key] = metadata
-              replace_entries!(next_entries)
+              store_entry!(key, metadata)
             end
             flight.condition.broadcast
           end

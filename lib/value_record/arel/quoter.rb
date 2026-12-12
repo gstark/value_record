@@ -6,16 +6,17 @@ module ValueRecord
   module Arel
     # Narrow explicit PostgreSQL quoting context for Visitors::ToSql and Visitors::PostgreSQL.
     class Quoter
-      CACHE_LIMIT = 512
-      private_constant :CACHE_LIMIT
+      CACHE_LIMIT = 1024
+      LRU_PROMOTE_THRESHOLD = 512
+      private_constant :CACHE_LIMIT, :LRU_PROMOTE_THRESHOLD
 
       def self.default
         @default ||= new
       end
 
       def initialize
-        @table_cache = {}.freeze
-        @column_cache = {}.freeze
+        @table_cache = {}
+        @column_cache = {}
         @mutex = Mutex.new
       end
 
@@ -23,16 +24,15 @@ module ValueRecord
         return name.to_s if name.is_a?(Nodes::SqlLiteral)
 
         key = name.is_a?(Symbol) ? name.name : name.to_s
-        if (cached = @table_cache[key])
-          return cached
-        end
+        cached = lookup_cache(@table_cache, key)
+        return cached if cached
 
         quoted = if key.include?(".")
           key.split(".", -1).map { |part| quote_identifier(part) }.join(".").freeze
         else
           quote_identifier(key)
         end
-        cache_table_name(key, quoted)
+        store_cache(@table_cache, key, quoted)
       end
 
       def quote_column_name(name)
@@ -41,11 +41,10 @@ module ValueRecord
         key = name.is_a?(Symbol) ? name.name : name.to_s
         return "*" if key == "*"
 
-        if (cached = @column_cache[key])
-          return cached
-        end
+        cached = lookup_cache(@column_cache, key)
+        return cached if cached
 
-        cache_column_name(key, quote_identifier(key))
+        store_cache(@column_cache, key, quote_identifier(key))
       end
 
       def quote(value)
@@ -110,20 +109,22 @@ module ValueRecord
         %("#{escaped}").freeze
       end
 
-      def cache_table_name(key, quoted)
+      def lookup_cache(cache, key)
         @mutex.synchronize do
-          next_cache = (@table_cache.size >= CACHE_LIMIT) ? {} : @table_cache.dup
-          next_cache[-key] = quoted
-          @table_cache = next_cache.freeze
+          value = cache[key]
+          if value && cache.size > LRU_PROMOTE_THRESHOLD
+            cache.delete(key)
+            cache[-key] = value
+          end
+          value
         end
-        quoted
       end
 
-      def cache_column_name(key, quoted)
+      def store_cache(cache, key, quoted)
         @mutex.synchronize do
-          next_cache = (@column_cache.size >= CACHE_LIMIT) ? {} : @column_cache.dup
-          next_cache[-key] = quoted
-          @column_cache = next_cache.freeze
+          cache.delete(key)
+          cache.shift while cache.size >= CACHE_LIMIT
+          cache[-key] = quoted
         end
         quoted
       end
