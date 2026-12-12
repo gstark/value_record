@@ -38,14 +38,21 @@ module ValueRecord
         loop do
           flight = nil
           owner = false
+          bypass_generation = nil
 
           @mutex.synchronize do
             return @entries[key] if @entries.key?(key)
 
             if (existing = @in_flight[key])
-              flight = existing
-              # Wait on a per-key condition so lookups for other tables proceed concurrently.
-              flight.condition.wait(@mutex) until flight.done
+              if @introspector.respond_to?(:connection_held?) && @introspector.connection_held?
+                # Current thread already owns a connection (e.g. borrowed connection or pool_size=1).
+                # Waiting on another thread's flight would AB-BA deadlock if that thread awaits our connection.
+                bypass_generation = @generation
+              else
+                flight = existing
+                # Wait on a per-key condition so lookups for other tables proceed concurrently.
+                flight.condition.wait(@mutex) until flight.done
+              end
             else
               flight = Flight.new(ConditionVariable.new, @generation, false, false, nil, nil)
               @in_flight[key] = flight
@@ -53,6 +60,7 @@ module ValueRecord
             end
           end
 
+          return fetch_direct(key, resolved_schema, name, normalized_pk, bypass_generation) unless bypass_generation.nil?
           return execute_flight(key, resolved_schema, name, normalized_pk, flight) if owner
           raise flight.error if flight.error
           return flight.value if flight.completed
@@ -114,6 +122,18 @@ module ValueRecord
           fast[key_name] = metadata
         end
         @fast_entries = fast.freeze
+      end
+
+      def fetch_direct(key, resolved_schema, name, normalized_pk, generation)
+        metadata = @introspector.inspect_table(name, schema: resolved_schema, primary_key: normalized_pk)
+        @mutex.synchronize do
+          if generation == @generation && !@entries.key?(key)
+            next_entries = @entries.dup
+            next_entries[key] = metadata
+            replace_entries!(next_entries)
+          end
+        end
+        metadata
       end
 
       def execute_flight(key, resolved_schema, name, normalized_pk, flight)

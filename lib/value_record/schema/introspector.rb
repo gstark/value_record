@@ -38,6 +38,10 @@ module ValueRecord
         @default_schema = -default_schema.to_s unless default_schema.nil?
       end
 
+      def connection_held?
+        @adapter.respond_to?(:connection_held?) && @adapter.connection_held?
+      end
+
       def inspect_table(table_name, schema: nil, primary_key: nil)
         schema, name = resolve_name(table_name, schema)
         rows = @adapter.execute(CATALOG_SQL, [schema, name], category: :schema, schema: true).hashes

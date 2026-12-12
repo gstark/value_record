@@ -17,13 +17,10 @@ module ValueRecord
     private_constant :UNSPECIFIED
 
     module SchemaCacheStore
-      @caches = ObjectSpace::WeakKeyMap.new
-      @mutex = Mutex.new
-
       def self.for_adapter(adapter)
-        @mutex.synchronize do
-          @caches[adapter] ||= Schema::Cache.for_adapter(adapter)
-        end
+        return adapter.default_schema_cache if adapter.respond_to?(:default_schema_cache)
+
+        Schema::Cache.for_adapter(adapter)
       end
     end
     private_constant :SchemaCacheStore

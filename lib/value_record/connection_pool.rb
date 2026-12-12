@@ -48,6 +48,10 @@ module ValueRecord
       @mutex.synchronize { @closed }
     end
 
+    def held_by_current_thread?
+      @mutex.synchronize { !@owners[Thread.current].nil? }
+    end
+
     def close
       idle = @mutex.synchronize do
         @closed = true

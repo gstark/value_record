@@ -54,6 +54,10 @@ module ValueRecord
       owned? ? @pool.closed? : @mutex.synchronize { @closed }
     end
 
+    def held_by_current_thread?
+      owned? ? @pool.held_by_current_thread? : @mutex.synchronize { @owner == Thread.current }
+    end
+
     def inspect
       "#<#{self.class} owned=#{owned?} closed=#{closed?}>"
     end
@@ -63,8 +67,11 @@ module ValueRecord
 
     def acquire
       @mutex.synchronize do
-        @available.wait(@mutex) while @owner && @owner != Thread.current && !@closed
-        raise ConnectionClosedError, "Borrowed connection is closed" if @closed || disconnected?
+        @available.wait(@mutex) while @owner && @owner != Thread.current && !@closed && !disconnected?
+        if @closed || disconnected?
+          @available.broadcast
+          raise ConnectionClosedError, "Borrowed connection is closed"
+        end
 
         @owner = Thread.current
         @depth += 1
@@ -76,7 +83,11 @@ module ValueRecord
         @depth -= 1
         if @depth.zero?
           @owner = nil
-          @available.signal
+          if @closed || disconnected?
+            @available.broadcast
+          else
+            @available.signal
+          end
         end
       end
     end

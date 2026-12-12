@@ -55,6 +55,14 @@ module ValueRecord
         names.each { |name| safe_deallocate(connection, name) }
       end
 
+      def flush_pending_deallocations(connection)
+        return if @pending_deallocations.empty?
+        return unless can_deallocate?(connection)
+
+        @pending_deallocations.each { |name| safe_deallocate(connection, name) }
+        @pending_deallocations.clear
+      end
+
       private
 
       def evict_if_full(connection)
@@ -66,16 +74,15 @@ module ValueRecord
         deallocate_or_queue(connection, oldest_name)
       end
 
-      def flush_pending_deallocations(connection)
-        return if @pending_deallocations.empty?
-        return unless connection.transaction_status == ::PG::PQTRANS_IDLE
+      def can_deallocate?(connection)
+        return false if connection.finished?
 
-        @pending_deallocations.each { |name| safe_deallocate(connection, name) }
-        @pending_deallocations.clear
+        status = connection.transaction_status
+        status == ::PG::PQTRANS_IDLE || status == ::PG::PQTRANS_INTRANS
       end
 
       def deallocate_or_queue(connection, name)
-        if !connection.finished? && connection.transaction_status == ::PG::PQTRANS_IDLE
+        if can_deallocate?(connection)
           safe_deallocate(connection, name)
         else
           @pending_deallocations << name
@@ -141,6 +148,20 @@ module ValueRecord
       @instrumentation.subscribe(subscriber) if subscriber
       @transactions = {}
       @transaction_mutex = Mutex.new
+      @default_schema_cache = nil
+      @schema_cache_mutex = Mutex.new
+    end
+
+    def default_schema_cache
+      return @default_schema_cache if @default_schema_cache
+
+      @schema_cache_mutex.synchronize do
+        @default_schema_cache ||= Schema::Cache.for_adapter(self)
+      end
+    end
+
+    def connection_held?
+      provider.held_by_current_thread?
     end
 
     def prepared_statements?
@@ -353,12 +374,49 @@ module ValueRecord
         stack.pop
         # Only normal completion can commit. Exceptions and nonlocal exits
         # must also unwind savepoints and borrowed connections.
-        rollback_transaction(stack, savepoint, preserve_error: commit.nil? && $!) unless commit
+        unless commit
+          rollback_transaction(stack, savepoint, preserve_error: commit.nil? && $!)
+          flush_prepared_deallocations unless savepoint
+        end
       end
       return unless commit
 
-      execute_transaction_control(savepoint ? "RELEASE SAVEPOINT #{savepoint}" : "COMMIT")
+      if !savepoint && transaction_aborted_on_connection?
+        execute_transaction_control("ROLLBACK")
+        flush_prepared_deallocations
+        raise TransactionError, "PostgreSQL transaction was aborted and rolled back"
+      end
+
+      cmd_status = execute_transaction_control(savepoint ? "RELEASE SAVEPOINT #{savepoint}" : "COMMIT")
+      flush_prepared_deallocations unless savepoint
+      if !savepoint && cmd_status == "ROLLBACK"
+        raise TransactionError, "PostgreSQL transaction was aborted and rolled back"
+      end
+
       value
+    end
+
+    def transaction_aborted_on_connection?
+      return false unless defined?(::PG::PQTRANS_INERROR)
+
+      with_connection do |connection|
+        connection.respond_to?(:transaction_status) && connection.transaction_status == ::PG::PQTRANS_INERROR
+      end
+    rescue ConnectionClosedError
+      false
+    end
+
+    def flush_prepared_deallocations
+      return unless @prepared_statements
+
+      with_connection do |connection|
+        next unless defined?(::PG::Connection) && connection.instance_of?(::PG::Connection)
+
+        cache = @prepared_mutex.synchronize { @prepared_caches[connection] }
+        cache&.flush_pending_deallocations(connection)
+      end
+    rescue ConnectionClosedError
+      nil
     end
 
     def rollback_transaction(stack, savepoint, preserve_error:)
@@ -374,11 +432,15 @@ module ValueRecord
     end
 
     def execute_transaction_control(sql)
-      return execute(sql, category: :transaction) if @instrumentation.has_subscribers?
+      if @instrumentation.has_subscribers?
+        return execute_raw(sql, category: :transaction) do |result|
+          result.respond_to?(:cmd_status) ? result.cmd_status : nil
+        end
+      end
 
       with_connection do |connection|
         result = connection.exec_params(sql, EMPTY_BINDS)
-        nil
+        result.respond_to?(:cmd_status) ? result.cmd_status : nil
       rescue => error
         raise unless defined?(PG::Error) && error.is_a?(PG::Error)
 
