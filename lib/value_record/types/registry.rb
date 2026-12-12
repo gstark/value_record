@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "value_record/types/array_codec"
 require "value_record/types/errors"
 
 module ValueRecord
@@ -19,7 +20,8 @@ module ValueRecord
       alias_method :with, :register
 
       def resolve_or_nil(key = nil, type_name: key, oid: nil)
-        @codecs[oid] || @codecs[type_name.is_a?(Symbol) ? type_name.to_s : type_name]
+        name = type_name.is_a?(Symbol) ? type_name.to_s : type_name
+        @codecs[oid] || @codecs[name] || resolve_dynamic_array(name)
       end
 
       def resolve!(key = nil, type_name: key, oid: nil)
@@ -32,6 +34,17 @@ module ValueRecord
 
       def for_column(column)
         resolve!(type_name: column.type_name, oid: column.oid)
+      end
+
+      private
+
+      def resolve_dynamic_array(name)
+        return unless name.is_a?(String) && name.start_with?("_") && name.bytesize > 1
+
+        element_codec = @codecs[name.delete_prefix("_")]
+        return unless element_codec && !element_codec.is_a?(ArrayCodec)
+
+        ArrayCodec.new(element_codec:, type_name: name)
       end
     end
   end
