@@ -62,6 +62,8 @@ module ValueRecord
           value.frozen? ? value : value.dup.freeze
         elsif defined?(Record) && value.is_a?(Record)
           value
+        elsif defined?(Types::Codec) && value.is_a?(Types::Codec) && value.frozen?
+          value
         else
           COMPOSITE
         end
@@ -99,6 +101,7 @@ module ValueRecord
           visit(value) { copy_data(value) }
         else
           return value if defined?(Record) && value.is_a?(Record)
+          return value if defined?(Types::Codec) && value.is_a?(Types::Codec) && value.frozen?
           if defined?(::Set) && value.is_a?(::Set)
             return visit(value) { ::Set.new(value) { |item| copy(item) }.freeze }
           end

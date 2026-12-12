@@ -24,7 +24,6 @@ module ValueRecord
 
         @element_codec = element_codec
         @dimensions = dimensions
-        @dimensional_variants = nil
         super(type_name)
       end
 
