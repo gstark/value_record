@@ -46,7 +46,47 @@ module ValueRecord
         calculate(:average, column_name)
       end
 
+      # With no arguments, pluck reads table.* and returns scalars for a one-column table.
+      def pluck(*column_names)
+        columns = column_names.map { |name| build_select_node(name) }
+        return EMPTY_RESULT if null_relation? || limit_value == 0
+
+        executor = resolve_calculation_executor!
+        compiled = with_state(@state.with(select_values: columns)).compiled_query
+        result = executor.adapter.execute(compiled.sql, compiled.binds, category: :select)
+        return EMPTY_RESULT if result.empty?
+
+        decode_plucked_rows(executor, result, columns)
+      end
+
+      def pick(column_name, *other_columns)
+        limit(capped_limit(1)).pluck(column_name, *other_columns).first
+      end
+
+      def ids
+        raise_missing_primary_key! if explicitly_keyless_model?
+        return EMPTY_RESULT if null_relation? || limit_value == 0
+
+        pluck(resolve_primary_key!)
+      end
+
       private
+
+      def decode_plucked_rows(executor, result, columns)
+        codecs = result.column_types.map.with_index do |column, index|
+          node = columns.empty? ? @table[column.name] : unwrap_alias_node(columns[index])
+          codec_for_node(executor, node, column.oid)
+        end
+
+        if codecs.size == 1
+          codec = codecs.first
+          return result.rows.map { |row| codec.deserialize(row.first) }.freeze
+        end
+
+        result.rows.map do |row|
+          Array.new(codecs.size) { |index| codecs[index].deserialize(row[index]) }.freeze
+        end.freeze
+      end
 
       def calculate(operation, column_name)
         target = resolve_calculation_target(operation, column_name)

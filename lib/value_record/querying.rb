@@ -366,6 +366,18 @@ module ValueRecord
       all.average(...)
     end
 
+    def pluck(...)
+      all.pluck(...)
+    end
+
+    def pick(...)
+      all.pick(...)
+    end
+
+    def ids
+      all.ids
+    end
+
     private
 
     def default_schema_cache_for(current_adapter)
