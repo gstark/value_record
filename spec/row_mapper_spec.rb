@@ -250,20 +250,17 @@ RSpec.describe ValueRecord::RowMapper do
     end
 
     describe "#map_pg_result C decoder parity" do
-      it "preserves CastError on PostgreSQL infinity timestamps, infinity dates, BC dates, and non-ISO DateStyle" do
+      it "deserializes PostgreSQL infinity timestamps, infinity dates, and BC dates while rejecting non-ISO DateStyle" do
         proj_mapper = described_class.new(mode: :projection)
 
-        expect do
-          adapter.execute_raw("SELECT 'infinity'::timestamptz AS ts") { |pg| proj_mapper.map_pg_result(pg) }
-        end.to raise_error(ValueRecord::Types::CastError)
+        ts_inf = adapter.execute_raw("SELECT 'infinity'::timestamptz AS ts") { |pg| proj_mapper.map_pg_result(pg) }
+        expect(ts_inf.first.ts).to eq(Float::INFINITY)
 
-        expect do
-          adapter.execute_raw("SELECT 'infinity'::date AS d") { |pg| proj_mapper.map_pg_result(pg) }
-        end.to raise_error(ValueRecord::Types::CastError)
+        date_inf = adapter.execute_raw("SELECT 'infinity'::date AS d") { |pg| proj_mapper.map_pg_result(pg) }
+        expect(date_inf.first.d).to eq(Float::INFINITY)
 
-        expect do
-          adapter.execute_raw("SELECT '0044-03-15 00:00:00 BC'::timestamp AS ts") { |pg| proj_mapper.map_pg_result(pg) }
-        end.to raise_error(ValueRecord::Types::CastError)
+        bc_ts = adapter.execute_raw("SELECT '0044-03-15 00:00:00 BC'::timestamp AS ts") { |pg| proj_mapper.map_pg_result(pg) }
+        expect(bc_ts.first.ts).to eq(Time.utc(-43, 3, 15, 0, 0, 0))
 
         adapter.transaction do
           adapter.execute("SET LOCAL DateStyle = 'Postgres, MDY'")

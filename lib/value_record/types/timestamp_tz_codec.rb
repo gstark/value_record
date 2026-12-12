@@ -8,14 +8,36 @@ module ValueRecord
   module Types
     class TimestampTzCodec < Codec
       TIMESTAMP = /\A
-        (\d{4})-(\d{2})-(\d{2})[T\x20]
+        (\d{4,})-(\d{2})-(\d{2})[T\x20]
         ([01]\d|2[0-3]):([0-5]\d):([0-5]\d)(?:\.(\d+))?
         (
           Z|
           ([+-])([01]\d|2[0-3])
           (?::([0-5]\d)(?::([0-5]\d))?|([0-5]\d))?
         )?
-      \z/x
+        (?:\s+(BC))?
+      \z/ix
+
+      SPECIAL_TIMESTAMPS = {
+        "infinity" => Float::INFINITY,
+        "-infinity" => -Float::INFINITY
+      }.freeze
+      private_constant :SPECIAL_TIMESTAMPS
+
+      def deserialize(value, field: nil)
+        return nil if value.nil?
+        if value.is_a?(String)
+          special = SPECIAL_TIMESTAMPS[value]
+          return special unless special.nil?
+
+          parsed = parse(value, allow_extended_years: true)
+          return parsed.freeze unless parsed.nil?
+        elsif value.instance_of?(Time)
+          return value.getutc.floor(6).freeze
+        end
+
+        super
+      end
 
       private
 
@@ -40,12 +62,14 @@ module ValueRecord
         end
       end
 
-      def parse(value)
+      def parse(value, allow_extended_years: false)
         match = TIMESTAMP.match(value)
         return unless match
         return unless match.begin(8) || type_name == :timestamp
+        return if !allow_extended_years && (match[14] || match.end(1) - match.begin(1) != 4)
 
-        year = parse_digits(value, match.begin(1), 4)
+        year = parse_digits(value, match.begin(1), match.end(1) - match.begin(1))
+        year = 1 - year if match[14]
         month = parse_digits(value, match.begin(2), 2)
         day = parse_digits(value, match.begin(3), 2)
         return unless Date.valid_date?(year, month, day, Date::GREGORIAN)

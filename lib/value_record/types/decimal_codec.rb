@@ -11,7 +11,23 @@ module ValueRecord
       MAX_STRING_BYTES = 150_000
       MAX_NUMERATOR_BITS = 440_000
       MAX_DENOMINATOR_BITS = 55_000
-      private_constant :MAX_EXPONENT, :MAX_SCALE, :MAX_STRING_BYTES, :MAX_NUMERATOR_BITS, :MAX_DENOMINATOR_BITS
+      SPECIAL_DESERIALIZE = {
+        "NaN" => BigDecimal("NaN").freeze,
+        "Infinity" => BigDecimal::INFINITY,
+        "-Infinity" => -BigDecimal::INFINITY
+      }.freeze
+      private_constant :MAX_EXPONENT, :MAX_SCALE, :MAX_STRING_BYTES, :MAX_NUMERATOR_BITS, :MAX_DENOMINATOR_BITS,
+        :SPECIAL_DESERIALIZE
+
+      def deserialize(value, field: nil)
+        return nil if value.nil?
+        if value.is_a?(String)
+          special = SPECIAL_DESERIALIZE[value]
+          return special unless special.nil?
+        end
+
+        super
+      end
 
       private
 

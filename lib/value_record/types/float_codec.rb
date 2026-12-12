@@ -17,9 +17,21 @@ module ValueRecord
 
       def convert(value)
         case value
-        when Float, Integer, BigDecimal then value.to_f
+        when Float
+          value
+        when Integer
+          converted = value.to_f
+          converted.finite? ? converted : nil
+        when BigDecimal
+          converted = value.to_f
+          (value.finite? && !converted.finite?) ? nil : converted
         when String
-          SPECIAL_VALUES.fetch(value) { Float(value) if DECIMAL_PATTERN.match?(value) }
+          SPECIAL_VALUES.fetch(value) do
+            if DECIMAL_PATTERN.match?(value)
+              converted = Float(value)
+              converted.finite? ? converted : nil
+            end
+          end
         end
       end
     end

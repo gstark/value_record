@@ -409,10 +409,6 @@ module ValueRecord
           val = hash[col]
           unless val.nil?
             if val.instance_of?(Time)
-              unless val.year.between?(1, 9999)
-                raise Types::CastError.new(type_name: timestamp_codecs[i].type_name, field: col)
-              end
-
               val.utc.freeze
             else
               hash[col] = timestamp_codecs[i].deserialize(val, field: col)
@@ -427,10 +423,6 @@ module ValueRecord
           val = hash[col]
           unless val.nil?
             if val.instance_of?(::Date)
-              unless val.year.between?(1, 9999)
-                raise Types::CastError.new(type_name: date_codecs[i].type_name, field: col)
-              end
-
               val.freeze
             else
               hash[col] = date_codecs[i].deserialize(val, field: col)
@@ -557,26 +549,12 @@ module ValueRecord
         op.codec.deserialize(val, field: op.name)
       when :timestamp
         return nil if val.nil?
-
-        if val.instance_of?(Time)
-          unless val.year.between?(1, 9999)
-            raise Types::CastError.new(type_name: op.codec.type_name, field: op.name)
-          end
-
-          return val.utc.freeze
-        end
+        return val.utc.freeze if val.instance_of?(Time)
 
         op.codec.deserialize(val, field: op.name)
       when :date
         return nil if val.nil?
-
-        if val.instance_of?(::Date)
-          unless val.year.between?(1, 9999)
-            raise Types::CastError.new(type_name: op.codec.type_name, field: op.name)
-          end
-
-          return val.freeze
-        end
+        return val.freeze if val.instance_of?(::Date)
 
         op.codec.deserialize(val, field: op.name)
       else

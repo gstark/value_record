@@ -105,9 +105,15 @@ RSpec.describe ValueRecord::Types::Registry do
       expect(codec.cast(1r / (2**128)).to_r).to eq(1r / (2**128))
     end
 
-    it "rejects lossy, non-finite and malformed decimals" do
-      expect_invalid(codec, 1r / 3, Float::INFINITY, BigDecimal("NaN"), "Infinity", "NaN",
-        "secret-token-xyz", "", "1_2", "1.2x", false)
+    it "rejects lossy, non-finite and malformed decimals on cast/serialize while deserializing PostgreSQL special numerics" do
+      expect_invalid(codec, 1r / 3, Float::INFINITY, BigDecimal("NaN"), "secret-token-xyz", "", "1_2", "1.2x", false)
+      ["Infinity", "-Infinity", "NaN"].each do |special|
+        expect { codec.cast(special, field: :payload) }.to raise_error(ValueRecord::Types::CastError)
+        expect { codec.serialize(special, field: :payload) }.to raise_error(ValueRecord::Types::CastError)
+      end
+      expect(codec.deserialize("NaN")).to be_a(BigDecimal).and be_nan
+      expect(codec.deserialize("Infinity")).to eq(BigDecimal::INFINITY)
+      expect(codec.deserialize("-Infinity")).to eq(-BigDecimal::INFINITY)
     end
 
     it "checks PostgreSQL numeric limits before expanding an exponent into a bind" do
@@ -187,9 +193,15 @@ RSpec.describe ValueRecord::Types::Registry do
       expect(codec.deserialize("2024-02-29")).to eql(Date.new(2024, 2, 29))
     end
 
-    it "rejects malformed dates, infinity and implicit time conversions" do
-      expect_invalid(codec, "secret-token-xyz", "", "2025-02-30", "20240229", "infinity", "-infinity",
+    it "rejects malformed dates, implicit time conversions, and infinity on cast/serialize while deserializing PostgreSQL infinity" do
+      expect_invalid(codec, "secret-token-xyz", "", "2025-02-30", "20240229",
         DateTime.new(2025), Time.utc(2025))
+      ["infinity", "-infinity"].each do |special|
+        expect { codec.cast(special, field: :payload) }.to raise_error(ValueRecord::Types::CastError)
+        expect { codec.serialize(special, field: :payload) }.to raise_error(ValueRecord::Types::CastError)
+      end
+      expect(codec.deserialize("infinity")).to eq(Float::INFINITY)
+      expect(codec.deserialize("-infinity")).to eq(-Float::INFINITY)
     end
   end
 
@@ -216,9 +228,15 @@ RSpec.describe ValueRecord::Types::Registry do
       expect(codec.serialize("2025-01-01T00:00:00Z")).to eq("2025-01-01T00:00:00.000000Z")
     end
 
-    it "rejects missing offsets, impossible dates, invalid times and infinity" do
-      expect_invalid(codec, "secret-token-xyz", "", "infinity", "-infinity", "2025-03-09 02:30:00",
+    it "rejects missing offsets, impossible dates, invalid times, and infinity on cast/serialize while deserializing PostgreSQL infinity" do
+      expect_invalid(codec, "secret-token-xyz", "", "2025-03-09 02:30:00",
         "2025-02-30T12:00:00Z", "2025-01-01T25:00:00Z", "2025-01-01T00:00:00+02:61", Date.new(2025))
+      ["infinity", "-infinity"].each do |special|
+        expect { codec.cast(special, field: :payload) }.to raise_error(ValueRecord::Types::CastError)
+        expect { codec.serialize(special, field: :payload) }.to raise_error(ValueRecord::Types::CastError)
+      end
+      expect(codec.deserialize("infinity")).to eq(Float::INFINITY)
+      expect(codec.deserialize("-infinity")).to eq(-Float::INFINITY)
     end
 
     it "treats PostgreSQL timestamps without a time zone as UTC" do

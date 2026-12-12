@@ -640,13 +640,21 @@ module ValueRecord
       diff = {}
       attributes.each do |key, current|
         # Strict eql? avoids conflating numeric types (0 vs 0.0) or falsy boundaries
-        # while still treating equal values after codec conversion as unchanged.
-        if !baseline.key?(key) || !current.eql?(baseline[key])
+        # while still treating equal values (and NaN == NaN) as unchanged.
+        if !baseline.key?(key) || !same_attribute_value?(current, baseline[key])
           diff[key] = [baseline[key], current].freeze
         end
       end
 
       diff.empty? ? EMPTY_CHANGES : diff.freeze
+    end
+
+    def same_attribute_value?(current, previous)
+      return true if current.eql?(previous)
+      return true if current.is_a?(Float) && previous.is_a?(Float) && current.nan? && previous.nan?
+      return true if defined?(::BigDecimal) && current.is_a?(::BigDecimal) && previous.is_a?(::BigDecimal) && current.nan? && previous.nan?
+
+      false
     end
 
     RESERVED_READERS = (
