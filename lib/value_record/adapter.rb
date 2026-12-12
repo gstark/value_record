@@ -235,7 +235,8 @@ module ValueRecord
         return join_transaction(stack, &block) unless requires_new
 
         stack.first.savepoint_count += 1
-        return run_transaction(stack, connection: stack.first.connection, savepoint: self.class.next_savepoint_name, &block)
+        conn = stack.first.connection
+        return run_transaction(stack, connection: conn, savepoint: next_savepoint_name(conn), &block)
       end
 
       with_connection do |connection|
@@ -251,7 +252,8 @@ module ValueRecord
         previous_tx = Fiber[:value_record_transactions]
         set_transaction_stack(previous_tx, stack)
         begin
-          savepoint = external_tx ? self.class.next_savepoint_name : nil
+          reset_savepoint_counter(connection) unless external_tx
+          savepoint = external_tx ? next_savepoint_name(connection) : nil
           run_transaction(stack, connection:, savepoint:, isolation: (external_tx ? nil : isolation), &block)
         ensure
           Fiber[:value_record_transactions] = previous_tx
@@ -408,6 +410,22 @@ module ValueRecord
       updated = previous_tx ? previous_tx.dup : {}
       updated[object_id] = stack
       Fiber[:value_record_transactions] = updated.freeze
+    end
+
+    def reset_savepoint_counter(connection)
+      return if connection.nil? || connection.frozen?
+
+      connection.instance_variable_set(:@vr_savepoint_seq, 0)
+    end
+
+    def next_savepoint_name(connection)
+      if connection.nil? || connection.frozen?
+        return self.class.next_savepoint_name
+      end
+
+      seq = (connection.instance_variable_get(:@vr_savepoint_seq) || 0) + 1
+      connection.instance_variable_set(:@vr_savepoint_seq, seq)
+      "value_record_sp_#{seq}"
     end
 
     def external_transaction_active?(connection)
