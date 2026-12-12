@@ -8,6 +8,7 @@
 require "value_record/arel/nodes/ascending"
 require "value_record/arel/nodes/binary"
 require "value_record/arel/nodes/bind_param"
+require "value_record/arel/nodes/bound_sql_literal"
 require "value_record/arel/nodes/casted"
 require "value_record/arel/nodes/count"
 require "value_record/arel/nodes/delete_statement"

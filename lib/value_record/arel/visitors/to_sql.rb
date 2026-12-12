@@ -3,11 +3,13 @@
 # Adapted from Ruby on Rails v8.1.4.1 (commit 3f290b759c8e2ffe7c257951b1255740751355e4)
 # Source: activerecord/lib/arel/visitors/to_sql.rb
 # License: MIT (see THIRD_PARTY_NOTICES.md)
-# Local changes: Namespaced under ValueRecord::Arel, required an explicit quoter, bound write values, and avoided mutating IN arrays.
+# Local changes: Namespaced under ValueRecord::Arel, required an explicit quoter, bound writes and SQL expressions, and preserved IN arrays.
 
 require "value_record/arel/bind_value"
 require "value_record/arel/collectors/sql_string"
 require "value_record/arel/nodes/bind_param"
+require "value_record/arel/nodes/bound_sql_literal"
+require "value_record/arel/nodes/grouping"
 require "value_record/arel/nodes/nary"
 require "value_record/arel/visitors/visitor"
 
@@ -568,6 +570,18 @@ module ValueRecord
           collector.add_bind(o.value, &bind_block)
         end
 
+        def visit_Arel_Nodes_BoundSqlLiteral(o, collector)
+          collector.retryable = false
+          o.parts.each do |part|
+            if part.is_a?(BindValue)
+              collector.add_bind(part, &bind_block)
+            else
+              collector << part
+            end
+          end
+          collector
+        end
+
         def visit_Arel_Nodes_SqlLiteral(o, collector)
           return visit_write_value(o, collector) if @bind_literals
 
@@ -630,8 +644,11 @@ module ValueRecord
         end
 
         def inject_join(list, collector, join_str)
+          # An OR inside a fragment must not bypass an adjacent AND predicate.
+          group_predicates = join_str == " AND " && list.size > 1
           list.each_with_index do |x, i|
             collector << join_str unless i == 0
+            x = Nodes::Grouping.new(x) if group_predicates && x.is_a?(Nodes::BoundSqlLiteral)
             collector = visit(x, collector)
           end
           collector
