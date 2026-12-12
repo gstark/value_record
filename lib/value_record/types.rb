@@ -101,8 +101,18 @@ module ValueRecord
       def deserialize(value, field: nil)
         cast(@base_codec.deserialize(value, field:), field:)
       end
+
+      def type_name
+        if @caster.respond_to?(:type_name)
+          @caster.type_name
+        elsif @base_codec.respond_to?(:type_name)
+          @base_codec.type_name
+        else
+          :unknown
+        end
+      end
     end
-    AttributeTypeOverrideCodec = Data.define(:codec) do
+    AttributeTypeOverrideCodec = Data.define(:codec, :base_codec) do
       def cast(value, field: nil)
         Types.call_codec_method(codec, :cast, value, field:)
       end
@@ -113,6 +123,16 @@ module ValueRecord
 
       def deserialize(value, field: nil)
         Types.call_codec_method(codec, :deserialize, value, field:)
+      end
+
+      def type_name
+        if codec.respond_to?(:type_name)
+          codec.type_name
+        elsif base_codec.respond_to?(:type_name)
+          base_codec.type_name
+        else
+          :unknown
+        end
       end
 
       def unboundable?(value)
@@ -142,6 +162,14 @@ module ValueRecord
       true
     end
 
+    def self.array_codec?(codec)
+      return true if codec.is_a?(ArrayCodec)
+      return array_codec?(codec.base_codec) if codec.instance_of?(CastOverrideCodec)
+      return array_codec?(codec.codec) || array_codec?(codec.base_codec) if codec.instance_of?(AttributeTypeOverrideCodec)
+
+      false
+    end
+
     def self.codec_for_model_column(model, column, registry, attribute_types: nil)
       override = if attribute_types
         attribute_types[column.name]
@@ -149,7 +177,14 @@ module ValueRecord
         model.explicit_attribute_types[column.name]
       end
       return registry.for_column(column) unless override
-      return AttributeTypeOverrideCodec.new(codec: override) if override.respond_to?(:serialize)
+      if override.respond_to?(:serialize)
+        base_codec = begin
+          registry.for_column(column)
+        rescue UnknownTypeError
+          nil
+        end
+        return AttributeTypeOverrideCodec.new(codec: override, base_codec:)
+      end
 
       CastOverrideCodec.new(override, registry.for_column(column))
     end

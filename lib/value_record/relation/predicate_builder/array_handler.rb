@@ -19,13 +19,14 @@ module ValueRecord
         def call(attribute, value)
           codec = @predicate_builder.column_codec(attribute.name)
           field_name = attribute.name.to_sym
-          if codec.is_a?(Types::ArrayCodec)
+          if Types.array_codec?(codec)
             bind = @predicate_builder.build_bind_attribute_with_codec(field_name, value, codec)
             return Arel::Nodes::Equality.new(attribute, bind).freeze
           end
           return Arel::Nodes::In.new(attribute, EMPTY_ARRAY).freeze if value.empty?
           if value.any?(Array)
-            raise Types::CastError.new(type_name: codec.type_name, field: field_name)
+            type_name = codec.respond_to?(:type_name) ? codec.type_name : :unknown
+            raise Types::CastError.new(type_name:, field: field_name)
           end
 
           values = value.compact
