@@ -209,6 +209,10 @@ module ValueRecord
       )
     end
 
+    def none
+      all.none
+    end
+
     def where(*args, **kwargs)
       all.where(*args, **kwargs)
     end

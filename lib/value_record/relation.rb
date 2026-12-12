@@ -5,6 +5,7 @@ require "value_record/errors"
 require "value_record/relation/executor"
 require "value_record/relation/finder_methods"
 require "value_record/relation/predicate_builder"
+require "value_record/relation/query_combinators"
 require "value_record/relation/where_clause"
 require "value_record/value_freezer"
 
@@ -46,16 +47,17 @@ module ValueRecord
     end
     private_constant :NodeFreezer
 
-    QueryState = Data.define(:where_clause, :order_values, :limit_value) do
+    QueryState = Data.define(:where_clause, :order_values, :limit_value, :null_relation) do
       def self.empty
         @empty ||= new(
           where_clause: WhereClause.empty,
           order_values: [].freeze,
-          limit_value: nil
+          limit_value: nil,
+          null_relation: false
         )
       end
 
-      def initialize(where_clause:, order_values:, limit_value:)
+      def initialize(where_clause:, order_values:, limit_value:, null_relation: false)
         unless where_clause.is_a?(WhereClause)
           raise ArgumentError, "where_clause must be a ValueRecord::Relation::WhereClause"
         end
@@ -66,9 +68,17 @@ module ValueRecord
         unless valid_limit
           raise ArgumentError, "limit must be a non-negative Integer or nil"
         end
+        unless null_relation == true || null_relation == false
+          raise ArgumentError, "null_relation must be true or false"
+        end
 
         frozen_orders = order_values.map { |node| NodeFreezer.freeze_node(node) }.freeze
-        super(where_clause: where_clause, order_values: frozen_orders, limit_value: limit_value)
+        super(
+          where_clause: where_clause,
+          order_values: frozen_orders,
+          limit_value: limit_value,
+          null_relation: null_relation
+        )
       end
     end
 
@@ -100,9 +110,12 @@ module ValueRecord
     end
 
     UNSPECIFIED = Object.new.freeze
-    private_constant :UNSPECIFIED
+    EMPTY_RESULT = [].freeze
+    EMPTY_SQL = ""
+    private_constant :UNSPECIFIED, :EMPTY_RESULT, :EMPTY_SQL
 
     include FinderMethods
+    include QueryCombinators
 
     attr_reader :model, :table, :state
 
@@ -125,6 +138,10 @@ module ValueRecord
 
     def limit_value
       @state.limit_value
+    end
+
+    def null_relation?
+      @state.null_relation
     end
 
     def all
@@ -163,6 +180,8 @@ module ValueRecord
     end
 
     def to_sql
+      return EMPTY_SQL if null_relation?
+
       if @executor.respond_to?(:to_sql)
         @executor.to_sql(self)
       else
@@ -174,6 +193,8 @@ module ValueRecord
     # every #to_a call executes the configured executor once and returns a fresh
     # frozen Array so repeated enumeration sees current rows and never mutates self.
     def to_a
+      return EMPTY_RESULT if null_relation?
+
       if @executor.nil?
         label = model_label
         raise ConfigurationError, "no query executor configured for #{label}"
@@ -223,6 +244,7 @@ module ValueRecord
       parts << "where=#{@state.where_clause.predicates.size}" unless @state.where_clause.empty?
       parts << "order=#{@state.order_values.size}" unless @state.order_values.empty?
       parts << "limit=#{@state.limit_value.inspect}" unless @state.limit_value.nil?
+      parts << "none=true" if @state.null_relation
       "#<#{self.class} #{parts.join(" ")}>"
     end
     alias_method :to_s, :inspect
