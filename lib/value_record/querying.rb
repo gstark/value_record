@@ -238,6 +238,14 @@ module ValueRecord
       all.reselect(*columns, **aliases, &block)
     end
 
+    def group(*columns)
+      all.group(*columns)
+    end
+
+    def having(*args, **kwargs)
+      all.having(*args, **kwargs)
+    end
+
     def order(*args, **kwargs)
       all.order(*args, **kwargs)
     end
@@ -320,6 +328,26 @@ module ValueRecord
 
     def empty?
       all.empty?
+    end
+
+    def count(...)
+      all.count(...)
+    end
+
+    def sum(...)
+      all.sum(...)
+    end
+
+    def minimum(...)
+      all.minimum(...)
+    end
+
+    def maximum(...)
+      all.maximum(...)
+    end
+
+    def average(...)
+      all.average(...)
     end
 
     private

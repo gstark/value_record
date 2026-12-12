@@ -3,6 +3,7 @@
 require "value_record/arel"
 require "value_record/associations/join_builder"
 require "value_record/errors"
+require "value_record/relation/calculations"
 require "value_record/relation/executor"
 require "value_record/relation/finder_methods"
 require "value_record/relation/predicate_builder"
@@ -58,11 +59,13 @@ module ValueRecord
     end
     private_constant :NodeFreezer
 
-    QueryState = Data.define(:where_clause, :select_values, :joins_values, :order_values, :limit_value, :offset_value, :distinct_value, :null_relation) do
+    QueryState = Data.define(:where_clause, :select_values, :joins_values, :group_values, :having_clause, :order_values, :limit_value, :offset_value, :distinct_value, :null_relation) do
       def self.empty
         @empty ||= new(
           where_clause: WhereClause.empty,
           select_values: [].freeze,
+          group_values: [].freeze,
+          having_clause: WhereClause.empty,
           order_values: [].freeze,
           limit_value: nil,
           null_relation: false
@@ -75,6 +78,8 @@ module ValueRecord
         limit_value:,
         select_values: [].freeze,
         joins_values: [].freeze,
+        group_values: [].freeze,
+        having_clause: WhereClause.empty,
         offset_value: nil,
         distinct_value: nil,
         null_relation: false
@@ -87,6 +92,12 @@ module ValueRecord
         end
         unless joins_values.is_a?(Array) && joins_values.all?(Associations::JoinBuilder::Join)
           raise ArgumentError, "joins_values must be an Array of association joins"
+        end
+        unless group_values.is_a?(Array)
+          raise ArgumentError, "group_values must be an Array"
+        end
+        unless having_clause.is_a?(WhereClause)
+          raise ArgumentError, "having_clause must be a ValueRecord::Relation::WhereClause"
         end
         unless order_values.is_a?(Array)
           raise ArgumentError, "order_values must be an Array"
@@ -101,11 +112,14 @@ module ValueRecord
         end
 
         frozen_selects = select_values.map { |node| NodeFreezer.freeze_node(node) }.freeze
+        frozen_groups = group_values.map { |node| NodeFreezer.freeze_node(node) }.freeze
         frozen_orders = order_values.map { |node| NodeFreezer.freeze_node(node) }.freeze
         super(
           where_clause: where_clause,
           select_values: frozen_selects,
           joins_values: joins_values.dup.freeze,
+          group_values: frozen_groups,
+          having_clause: having_clause,
           order_values: frozen_orders,
           limit_value: limit_value,
           offset_value: offset_value,
@@ -198,6 +212,7 @@ module ValueRecord
     SAFE_IDENTIFIER = /\A[[:alpha:]_][[:alnum:]_]*\z/
     private_constant :UNSPECIFIED, :EMPTY_RESULT, :EMPTY_SQL, :SAFE_IDENTIFIER
 
+    include Calculations
     include FinderMethods
     include QueryCombinators
 
@@ -222,6 +237,14 @@ module ValueRecord
 
     def joins_values
       @state.joins_values
+    end
+
+    def group_values
+      @state.group_values
+    end
+
+    def having_clause
+      @state.having_clause
     end
 
     def order_values
@@ -291,6 +314,23 @@ module ValueRecord
       raise ArgumentError, "reselect does not accept a block" if block
 
       with_state(@state.with(select_values: build_select_nodes(columns, aliases)))
+    end
+
+    def group(*columns)
+      return self if columns.empty?
+
+      nodes = columns.map { |column| build_group_node(column) }
+      with_state(@state.with(group_values: @state.group_values + nodes))
+    end
+
+    def having(*args, **kwargs)
+      return self if args.empty? && kwargs.empty?
+
+      predicates = build_condition_predicates(args, kwargs, clause: "having")
+      return self if predicates.empty?
+
+      next_clause = @state.having_clause + WhereClause.new(predicates)
+      with_state(@state.with(having_clause: next_clause))
     end
 
     def order(*args, **kwargs)
@@ -399,6 +439,8 @@ module ValueRecord
       parts << "select=#{@state.select_values.size}" unless @state.select_values.empty?
       parts << "joins=#{joins_values.size}" unless joins_values.empty?
       parts << "where=#{@state.where_clause.predicates.size}" unless @state.where_clause.empty?
+      parts << "group=#{@state.group_values.size}" unless @state.group_values.empty?
+      parts << "having=#{@state.having_clause.predicates.size}" unless @state.having_clause.empty?
       parts << "order=#{@state.order_values.size}" unless @state.order_values.empty?
       parts << "limit=#{@state.limit_value.inspect}" unless @state.limit_value.nil?
       parts << "offset=#{offset_value}" unless offset_value.nil?
@@ -446,6 +488,10 @@ module ValueRecord
     end
 
     def build_where_predicates(args, kwargs)
+      build_condition_predicates(args, kwargs, clause: "where")
+    end
+
+    def build_condition_predicates(args, kwargs, clause:)
       predicates = []
 
       args.each do |arg|
@@ -455,7 +501,7 @@ module ValueRecord
         when Arel::Nodes::Node
           predicates << freeze_node(arg)
         else
-          raise ArgumentError, "unsupported where condition: #{arg.inspect} (expected Hash or ValueRecord::Arel::Nodes::Node)"
+          raise ArgumentError, "unsupported #{clause} condition: #{arg.inspect} (expected Hash or ValueRecord::Arel::Nodes::Node)"
         end
       end
 
@@ -632,51 +678,79 @@ module ValueRecord
     end
 
     def validate_select_attribute(attribute)
+      validate_expression_attribute(attribute, clause: "select", allow_star: true)
+    end
+
+    def validate_expression_attribute(attribute, clause:, allow_star:)
       relation = attribute.relation
       if relation.nil? ||
           !relation.respond_to?(:name) ||
           relation.name.is_a?(Arel::Nodes::SqlLiteral) ||
           (relation.respond_to?(:table_alias) && relation.table_alias.is_a?(Arel::Nodes::SqlLiteral))
-        raise ArgumentError, "invalid select attribute relation: #{attribute.inspect}"
+        raise ArgumentError, "invalid #{clause} attribute relation: #{attribute.inspect}"
       end
 
       name = attribute.name
       if name.is_a?(Arel::Nodes::SqlLiteral)
-        return if name.to_s == "*"
+        return if allow_star && name.to_s == "*"
 
-        raise ArgumentError, "raw Arel::Nodes::SqlLiteral is not supported in select; use ValueRecord::SqlExpression instead"
+        raise ArgumentError, "raw Arel::Nodes::SqlLiteral is not supported in #{clause}; use ValueRecord::SqlExpression instead"
       end
 
       validated = validate_column_name(name)
       if validated == "*" || validated.include?("\0") || validated.strip.empty?
-        raise ArgumentError, "invalid select column: #{name.inspect}"
+        raise ArgumentError, "invalid #{clause} column: #{name.inspect}"
       end
     end
 
     def validate_select_function(node)
+      validate_expression_function(node, clause: "select", allow_star: true)
+    end
+
+    def validate_expression_function(node, clause:, allow_star:)
       if node.is_a?(Arel::Nodes::NamedFunction)
-        validate_select_identifier(node.name, role: "function name")
+        validate_identifier_for(node.name, clause: clause, role: "function name")
       end
 
       unless node.expressions.is_a?(Array)
-        raise ArgumentError, "unsupported select function expressions: #{node.expressions.inspect}"
+        raise ArgumentError, "unsupported #{clause} function expressions: #{node.expressions.inspect}"
       end
 
       node.expressions.each do |expr|
         case expr
         when Arel::Attributes::Attribute
-          validate_select_attribute(expr)
+          validate_expression_attribute(expr, clause: clause, allow_star: allow_star)
         when Arel::Nodes::Function
-          validate_select_function(expr)
+          validate_expression_function(expr, clause: clause, allow_star: allow_star)
         when Arel::Nodes::BoundSqlLiteral, Arel::Nodes::BindParam, Arel::Nodes::Casted, Arel::Nodes::Quoted
           next
         when Arel::Nodes::SqlLiteral
-          next if expr.to_s == "*"
+          next if allow_star && expr.to_s == "*"
 
-          raise ArgumentError, "raw Arel::Nodes::SqlLiteral is not supported in select; use ValueRecord::SqlExpression instead"
+          raise ArgumentError, "raw Arel::Nodes::SqlLiteral is not supported in #{clause}; use ValueRecord::SqlExpression instead"
         else
-          raise ArgumentError, "unsupported select function argument: #{expr.inspect}"
+          raise ArgumentError, "unsupported #{clause} function argument: #{expr.inspect}"
         end
+      end
+    end
+
+    def build_group_node(item)
+      case item
+      when Arel::Nodes::SqlLiteral
+        raise ArgumentError, "raw Arel::Nodes::SqlLiteral is not supported in group; use ValueRecord::SqlExpression instead"
+      when Symbol, String
+        name = validate_identifier_for(item, clause: "group", role: "column")
+        @table[-name].freeze
+      when Arel::Attributes::Attribute
+        validate_expression_attribute(item, clause: "group", allow_star: false)
+        freeze_node(item)
+      when Arel::Nodes::BoundSqlLiteral
+        freeze_node(item)
+      when Arel::Nodes::Function
+        validate_expression_function(item, clause: "group", allow_star: false)
+        freeze_node(item)
+      else
+        raise ArgumentError, "unsupported group argument: #{item.inspect}"
       end
     end
 
@@ -692,13 +766,17 @@ module ValueRecord
     end
 
     def validate_select_identifier(value, role:)
+      validate_identifier_for(value, clause: "select", role: role)
+    end
+
+    def validate_identifier_for(value, clause:, role:)
       unless value.is_a?(Symbol) || value.instance_of?(String)
-        raise ArgumentError, "invalid select #{role}: #{value.inspect} (expected Symbol or String)"
+        raise ArgumentError, "invalid #{clause} #{role}: #{value.inspect} (expected Symbol or String)"
       end
 
       name = value.to_s
       unless SAFE_IDENTIFIER.match?(name)
-        raise ArgumentError, "invalid select #{role}: #{value.inspect}"
+        raise ArgumentError, "invalid #{clause} #{role}: #{value.inspect}"
       end
 
       name

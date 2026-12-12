@@ -1,0 +1,365 @@
+# frozen_string_literal: true
+
+require "value_record/arel"
+require "value_record/errors"
+require "value_record/relation/executor"
+require "value_record/schema/errors"
+require "value_record/types/integer_codec"
+
+module ValueRecord
+  class Relation
+    module Calculations
+      NUMERIC_OID = 1700
+      EMPTY_GROUPED_RESULT = {}.freeze
+      CALCULATION_ALIAS = "__vr_calc"
+      SUBQUERY_COLUMN_ALIAS = "__vr_calc_col"
+      INTEGER_PATTERN = /\A[+-]?\d+\z/
+      private_constant :NUMERIC_OID, :EMPTY_GROUPED_RESULT, :CALCULATION_ALIAS, :SUBQUERY_COLUMN_ALIAS, :INTEGER_PATTERN
+
+      def count(column_name = UNSPECIFIED, &block)
+        if block
+          unless column_name.equal?(UNSPECIFIED)
+            raise ArgumentError, "count cannot accept both a column argument and a block"
+          end
+          return 0 if null_relation? || limit_value == 0
+
+          return to_a.count(&block)
+        end
+
+        normalized = column_name.equal?(UNSPECIFIED) ? nil : column_name
+        calculate(:count, normalized)
+      end
+
+      def sum(column_name = nil)
+        calculate(:sum, column_name)
+      end
+
+      def minimum(column_name)
+        calculate(:minimum, column_name)
+      end
+
+      def maximum(column_name)
+        calculate(:maximum, column_name)
+      end
+
+      def average(column_name)
+        calculate(:average, column_name)
+      end
+
+      private
+
+      def calculate(operation, column_name)
+        target = resolve_calculation_target(operation, column_name)
+
+        if null_relation? || limit_value == 0
+          return group_values.empty? ? empty_calculation_value(operation) : EMPTY_GROUPED_RESULT
+        end
+
+        executor = resolve_calculation_executor!
+        if group_values.empty?
+          execute_ungrouped_calculation(executor, operation, target)
+        else
+          execute_grouped_calculation(executor, operation, target)
+        end
+      end
+
+      def resolve_calculation_target(operation, column_name)
+        if operation == :count
+          return nil if column_name.nil?
+          return :all if column_name == :all
+        elsif column_name.nil?
+          raise ArgumentError, "#{operation} requires a column argument"
+        end
+
+        case column_name
+        when Arel::Nodes::SqlLiteral
+          raise ArgumentError, "raw Arel::Nodes::SqlLiteral is not supported in #{operation}; use ValueRecord::SqlExpression instead"
+        when Symbol, String
+          name = validate_identifier_for(column_name, clause: operation.to_s, role: "column")
+          @table[-name].freeze
+        when Arel::Attributes::Attribute
+          validate_expression_attribute(column_name, clause: operation.to_s, allow_star: false)
+          freeze_node(column_name)
+        when Arel::Nodes::BoundSqlLiteral
+          freeze_node(column_name)
+        when Arel::Nodes::Function
+          validate_expression_function(column_name, clause: operation.to_s, allow_star: false)
+          freeze_node(column_name)
+        else
+          raise ArgumentError, "unsupported #{operation} argument: #{column_name.inspect}"
+        end
+      end
+
+      def resolve_calculation_executor!
+        if @executor.nil?
+          raise ConfigurationError, "no query executor configured for #{model_label}"
+        end
+        unless @executor.respond_to?(:adapter) && @executor.respond_to?(:type_registry)
+          raise ConfigurationError, "calculations require a ValueRecord::Relation::Executor for #{model_label}"
+        end
+
+        @executor
+      end
+
+      def empty_calculation_value(operation)
+        (operation == :count || operation == :sum) ? 0 : nil
+      end
+
+      def execute_ungrouped_calculation(executor, operation, target)
+        manager = if operation == :count
+          build_ungrouped_count_manager(target)
+        else
+          build_ungrouped_aggregate_manager(operation, target)
+        end
+
+        compiled = compile_calculation_manager(executor, manager)
+        result = executor.adapter.execute(compiled.sql, compiled.binds, category: :select)
+        return empty_calculation_value(operation) if result.empty?
+
+        decoder = build_calculation_decoder(executor, operation, target, result.column_types.first.oid)
+        decoder.call(result.rows.first.first)
+      end
+
+      def execute_grouped_calculation(executor, operation, target)
+        unique_groups = group_values.uniq
+        aggregate = if operation == :count
+          _mode, expr, distinct = resolve_count_mode(target, grouped: true)
+          Arel::Nodes::Count.new([expr], distinct)
+        else
+          build_aggregate_node(operation, target, distinct_value == true)
+        end
+
+        manager = Executor.build_select_manager(except(:select, :distinct, :group))
+        group_projections = unique_groups.each_with_index.map do |node, index|
+          alias_calculation_projection(node, "__vr_group_#{index}")
+        end
+        group_clauses = unique_groups.each_with_index.map do |node, index|
+          bound_sql_with_binds?(node) ? Arel::Nodes::SqlLiteral.new((index + 1).to_s) : node
+        end
+        manager.projections = group_projections + [alias_calculation_projection(aggregate, CALCULATION_ALIAS)]
+        manager.group(*group_clauses)
+
+        compiled = compile_calculation_manager(executor, manager)
+        result = executor.adapter.execute(compiled.sql, compiled.binds, category: :select)
+        return EMPTY_GROUPED_RESULT if result.empty?
+
+        group_count = unique_groups.size
+        calc_oid = result.column_types[group_count].oid
+        group_codecs = unique_groups.each_with_index.map do |node, index|
+          codec_for_node(executor, node, result.column_types[index].oid)
+        end
+        calc_decoder = build_calculation_decoder(executor, operation, target, calc_oid)
+
+        mapped = {}
+        result.rows.each do |row|
+          key = if group_count == 1
+            group_codecs.first.deserialize(row.first)
+          else
+            Array.new(group_count) { |index| group_codecs[index].deserialize(row[index]) }.freeze
+          end
+          mapped[key] = calc_decoder.call(row[group_count])
+        end
+        mapped.freeze
+      end
+
+      def build_ungrouped_count_manager(target)
+        mode, expr, distinct = resolve_count_mode(target, grouped: false)
+
+        if mode == :distinct_rows_subquery || mode == :selected_rows_subquery
+          inner_scope = (limit_value || offset_value) ? except(:having) : except(:order, :having)
+          inner_manager = Executor.build_select_manager(inner_scope)
+          unless select_values.empty?
+            inner_manager.projections = select_values.each_with_index.map do |node, index|
+              alias_calculation_projection(unwrap_alias_node(node), "__vr_col_#{index}")
+            end
+          end
+          wrap_count_subquery(inner_manager, Arel::Nodes::Count.new([Arel.star], false))
+        elsif limit_value || offset_value
+          inner_manager = Executor.build_select_manager(except(:select, :distinct, :having))
+          if mode == :rows
+            inner_manager.projections = [Arel.sql("1 AS one")]
+            wrap_count_subquery(inner_manager, Arel::Nodes::Count.new([Arel.star], false))
+          else
+            inner_manager.projections = [alias_calculation_projection(expr, SUBQUERY_COLUMN_ALIAS)]
+            subquery = inner_manager.as("subquery_for_count")
+            outer = Arel::SelectManager.new(subquery)
+            outer.project(alias_calculation_projection(Arel::Nodes::Count.new([subquery[SUBQUERY_COLUMN_ALIAS]], distinct), CALCULATION_ALIAS))
+            outer.having(having_clause.ast) unless having_clause.empty?
+            outer
+          end
+        else
+          manager = Executor.build_select_manager(except(:order, :select, :distinct))
+          manager.projections = [alias_calculation_projection(Arel::Nodes::Count.new([expr], distinct), CALCULATION_ALIAS)]
+          manager
+        end
+      end
+
+      def wrap_count_subquery(inner_manager, aggregate)
+        subquery = inner_manager.as("subquery_for_count")
+        outer = Arel::SelectManager.new(subquery)
+        outer.project(alias_calculation_projection(aggregate, CALCULATION_ALIAS))
+        outer.having(having_clause.ast) unless having_clause.empty?
+        outer
+      end
+
+      def build_ungrouped_aggregate_manager(operation, target)
+        distinct = distinct_value == true
+
+        if limit_value || offset_value
+          inner_manager = Executor.build_select_manager(except(:select, :distinct, :having))
+          inner_manager.projections = [alias_calculation_projection(target, SUBQUERY_COLUMN_ALIAS)]
+          subquery = inner_manager.as("subquery_for_#{operation}")
+          outer = Arel::SelectManager.new(subquery)
+          aggregate = build_aggregate_node(operation, subquery[SUBQUERY_COLUMN_ALIAS], distinct)
+          outer.project(alias_calculation_projection(aggregate, CALCULATION_ALIAS))
+          outer.having(having_clause.ast) unless having_clause.empty?
+          outer
+        else
+          manager = Executor.build_select_manager(except(:order, :select, :distinct))
+          aggregate = build_aggregate_node(operation, target, distinct)
+          manager.projections = [alias_calculation_projection(aggregate, CALCULATION_ALIAS)]
+          manager
+        end
+      end
+
+      def resolve_count_mode(target, grouped:)
+        distinct = distinct_value == true
+
+        unless target.nil? || target == :all
+          return [:column, target, distinct]
+        end
+
+        if target == :all
+          return resolve_wildcard_count_mode(distinct: distinct, grouped: grouped, preserve_selected_distinct: !select_values.empty?)
+        end
+
+        if select_values.empty? || (select_values.one? && star_attribute?(unwrap_alias_node(select_values.first)))
+          resolve_wildcard_count_mode(distinct: distinct, grouped: grouped, preserve_selected_distinct: false)
+        elsif select_values.one?
+          [:column, unwrap_alias_node(select_values.first), distinct]
+        elsif !grouped
+          [:selected_rows_subquery, nil, distinct]
+        elsif !distinct
+          [:rows, Arel.star, false]
+        else
+          [:column, @table[resolve_primary_key!].freeze, true]
+        end
+      end
+
+      def resolve_wildcard_count_mode(distinct:, grouped:, preserve_selected_distinct:)
+        return [:rows, Arel.star, false] unless distinct
+
+        if !grouped && (limit_value || offset_value || preserve_selected_distinct)
+          return [:distinct_rows_subquery, nil, true]
+        end
+
+        pk = resolve_primary_key
+        return [:column, @table[pk].freeze, true] if pk
+        return [:distinct_rows_subquery, nil, true] unless grouped
+
+        raise_missing_primary_key!
+      end
+
+      def build_aggregate_node(operation, expression, distinct)
+        node = case operation
+        when :count then Arel::Nodes::Count.new([expression], distinct)
+        when :sum then Arel::Nodes::Sum.new([expression])
+        when :minimum then Arel::Nodes::Min.new([expression])
+        when :maximum then Arel::Nodes::Max.new([expression])
+        when :average then Arel::Nodes::Avg.new([expression])
+        else
+          raise ArgumentError, "unsupported calculation: #{operation.inspect}"
+        end
+        node.distinct = true if distinct && operation != :count
+        node
+      end
+
+      def compile_calculation_manager(executor, manager)
+        if executor.respond_to?(:compile_manager)
+          executor.compile_manager(manager)
+        else
+          Arel::Compiler.compile(manager)
+        end
+      end
+
+      def build_calculation_decoder(executor, operation, target, oid)
+        if operation == :sum && oid == NUMERIC_OID && integer_column_target?(executor, target)
+          return lambda do |raw|
+            next 0 if raw.nil?
+            next raw if raw.is_a?(Integer)
+            next Integer(raw, 10) if raw.is_a?(String) && INTEGER_PATTERN.match?(raw)
+
+            executor.type_registry.resolve!(oid:).deserialize(raw)
+          end
+        end
+
+        codec = codec_for_node(executor, target, oid)
+        empty_value = empty_calculation_value(operation)
+        lambda do |raw|
+          raw.nil? ? empty_value : codec.deserialize(raw)
+        end
+      end
+
+      def integer_column_target?(executor, target)
+        column = resolve_attribute_column(executor, target)
+        return false unless column
+
+        executor.type_registry.for_column(column).is_a?(Types::IntegerCodec)
+      rescue Types::UnknownTypeError
+        false
+      end
+
+      def codec_for_node(executor, node, oid)
+        registry = executor.type_registry
+        codec = registry.resolve_or_nil(oid:)
+        return codec if codec
+
+        column = resolve_attribute_column(executor, node)
+        return registry.for_column(column) if column && column.oid == oid
+
+        registry.resolve!(oid:)
+      end
+
+      def resolve_attribute_column(executor, node)
+        return nil unless node.is_a?(Arel::Attributes::Attribute)
+        return nil unless executor.respond_to?(:schema_cache) && executor.schema_cache
+
+        table_name = resolve_attribute_table_name(node)
+        return nil unless table_name
+
+        pk_override = (table_name == @table.name && executor.respond_to?(:primary_key)) ? executor.primary_key : nil
+        executor.schema_cache.fetch(table_name, primary_key: pk_override).column(node.name)
+      rescue Schema::SchemaError
+        nil
+      end
+
+      def resolve_attribute_table_name(attribute)
+        relation = attribute.relation
+        return nil unless relation.respond_to?(:name)
+
+        name = relation.name.to_s
+        return @table.name if relation == @table || name == @table.name
+
+        join = joins_values.find { |entry| entry.table == relation || entry.table_alias == name || entry.table_name == name }
+        join ? join.table_name : name
+      end
+
+      def alias_calculation_projection(expression, alias_name)
+        alias_node = Arel::Nodes::UnqualifiedColumn.new(@table[-alias_name].freeze).freeze
+        Arel::Nodes::As.new(expression, alias_node).freeze
+      end
+
+      def unwrap_alias_node(node)
+        node.is_a?(Arel::Nodes::As) ? node.left : node
+      end
+
+      def star_attribute?(node)
+        node.is_a?(Arel::Attributes::Attribute) && node.name.to_s == "*"
+      end
+
+      def bound_sql_with_binds?(node)
+        node.is_a?(Arel::Nodes::BoundSqlLiteral) && (!node.positional_binds.empty? || !node.named_binds.empty?)
+      end
+    end
+  end
+end

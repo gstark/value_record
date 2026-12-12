@@ -33,6 +33,8 @@ module ValueRecord
         elsif !relation.where_clause.empty?
           manager.where(relation.where_clause.ast)
         end
+        manager.group(*relation.group_values) unless relation.group_values.empty?
+        manager.having(relation.having_clause.ast) unless relation.having_clause.empty?
         manager.order(*relation.order_values) unless relation.order_values.empty?
         manager.take(relation.limit_value) unless relation.limit_value.nil?
         manager.skip(relation.offset_value) unless relation.offset_value.nil?
@@ -76,6 +78,10 @@ module ValueRecord
 
       def compile(relation)
         @compiler.compile(self.class.build_select_manager(relation))
+      end
+
+      def compile_manager(manager)
+        @compiler.compile(manager)
       end
 
       def to_sql(relation)

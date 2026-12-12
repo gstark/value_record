@@ -10,6 +10,8 @@ module ValueRecord
         where: :where_clause,
         select: :select_values,
         joins: :joins_values,
+        group: :group_values,
+        having: :having_clause,
         order: :order_values,
         limit: :limit_value,
         offset: :offset_value,
@@ -22,7 +24,8 @@ module ValueRecord
         offset: :offset_value,
         distinct: :distinct?,
         joins: :joins_values,
-        group: :group_values
+        group: :group_values,
+        having: :having_clause
       }.freeze
       private_constant :SUPPORTED_CLAUSES, :STRUCTURAL_CLAUSES
 
@@ -68,6 +71,8 @@ module ValueRecord
 
         merged_where = freeze_where_clause(@state.where_clause.merge(incoming.where_clause))
         merged_selects = incoming.select_values.empty? ? select_values : (select_values + incoming.select_values).uniq
+        merged_groups = incoming.group_values.empty? ? group_values : (group_values + incoming.group_values).uniq
+        merged_having = freeze_where_clause(@state.having_clause.merge(incoming.having_clause))
         merged_orders = incoming.order_values.empty? ? order_values : (order_values + incoming.order_values)
 
         with_state(
@@ -75,6 +80,8 @@ module ValueRecord
             where_clause: merged_where,
             select_values: merged_selects,
             joins_values: join_builder.combine(joins_values, incoming.joins_values),
+            group_values: merged_groups,
+            having_clause: merged_having,
             order_values: merged_orders,
             limit_value: incoming.limit_value || limit_value,
             offset_value: incoming.offset_value || offset_value,
@@ -168,8 +175,15 @@ module ValueRecord
         return other.state if join.table == other.table
 
         predicates = other.where_clause.predicates.map { |node| qualify_node(node, other.table, join.table) }
+        groups = other.group_values.map { |node| qualify_node(node, other.table, join.table) }
+        havings = other.having_clause.predicates.map { |node| qualify_node(node, other.table, join.table) }
         orders = other.order_values.map { |node| qualify_node(node, other.table, join.table) }
-        other.state.with(where_clause: WhereClause.new(predicates), order_values: orders)
+        other.state.with(
+          where_clause: WhereClause.new(predicates),
+          group_values: groups,
+          having_clause: WhereClause.new(havings),
+          order_values: orders
+        )
       end
 
       def qualify_node(node, source, target)
