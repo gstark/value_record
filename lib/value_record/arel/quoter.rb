@@ -62,8 +62,16 @@ module ValueRecord
           value.to_s
         when Float
           value.finite? ? value.to_s : "'#{value}'"
+        when Rational
+          quote_rational(value)
+        when Complex
+          raise TypeError, "cannot quote Complex value"
         when Numeric
-          value.to_s
+          if defined?(::BigDecimal) && value.is_a?(::BigDecimal)
+            quote_big_decimal(value)
+          else
+            value.to_s
+          end
         else
           str = value.to_s
           if str.include?("\\")
@@ -75,6 +83,24 @@ module ValueRecord
       end
 
       private
+
+      def quote_big_decimal(value)
+        if value.finite?
+          value.to_s("F")
+        elsif value.nan?
+          "'NaN'"
+        elsif value.infinite? > 0
+          "'Infinity'"
+        else
+          "'-Infinity'"
+        end
+      end
+
+      def quote_rational(value)
+        return value.numerator.to_s if value.denominator == 1
+
+        "(#{value.numerator}::numeric / #{value.denominator})"
+      end
 
       def quote_identifier(identifier)
         str = identifier.is_a?(Symbol) ? identifier.name : identifier.to_s

@@ -547,6 +547,8 @@ module ValueRecord
       when nil then nil
       when true then "t"
       when false then "f"
+      when Time
+        value.utc? ? value.strftime("%Y-%m-%dT%H:%M:%S.%6NZ") : value.strftime("%Y-%m-%dT%H:%M:%S.%6N%:z")
       else value.to_s
       end
     end

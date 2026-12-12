@@ -5,6 +5,9 @@ require "value_record/types/codec"
 module ValueRecord
   module Types
     class IntegerCodec < Codec
+      MAX_STRING_BYTES = 256
+      private_constant :MAX_STRING_BYTES
+
       def initialize(type_name, bits:)
         limit = 2**(bits - 1)
         @min = -limit
@@ -17,8 +20,8 @@ module ValueRecord
 
         integer = if value.is_a?(Integer)
           value
-        elsif value.is_a?(String) && /\A[+-]?\d+\z/.match?(value)
-          Integer(value, 10)
+        elsif value.is_a?(String)
+          parse_integer_string(value, field:)
         else
           raise CastError.new(type_name:, field:)
         end
@@ -32,10 +35,25 @@ module ValueRecord
 
       private
 
+      def parse_integer_string(value, field:)
+        if value.bytesize > MAX_STRING_BYTES
+          if /\A[+-]?\d+\z/.match?(value)
+            raise RangeError.new(type_name:, field:)
+          end
+          raise CastError.new(type_name:, field:)
+        end
+        raise CastError.new(type_name:, field:) unless /\A[+-]?\d+\z/.match?(value)
+
+        Integer(value, 10)
+      end
+
       def convert(value)
         case value
         when Integer then value
-        when String then Integer(value, 10) if /\A[+-]?\d+\z/.match?(value)
+        when String
+          return nil if value.bytesize > MAX_STRING_BYTES
+
+          Integer(value, 10) if /\A[+-]?\d+\z/.match?(value)
         end
       end
     end

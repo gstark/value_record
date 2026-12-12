@@ -13,7 +13,7 @@ module ValueRecord
       # Keep the relation, columns and constraint in a single PostgreSQL snapshot.
       CATALOG_SQL = <<~SQL
         SELECT n.nspname, c.relname, c.relkind, a.attname, a.attnum,
-               a.atttypid::bigint AS oid, a.atttypmod, t.typname,
+               a.atttypid::bigint AS oid, a.atttypmod, a.attndims, t.typname,
                pg_catalog.format_type(a.atttypid, a.atttypmod) AS sql_type,
                NOT a.attnotnull AS nullable, a.attidentity, a.attgenerated,
                pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS expression,
@@ -98,7 +98,8 @@ module ValueRecord
           name:, position: row["attnum"], oid: row["oid"], sql_type: row["sql_type"],
           type_name: row["typname"], type_modifier: row["atttypmod"], nullable: row["nullable"],
           default_sql: (expression unless generated || identity), identity:, generated:,
-          generated_sql: (expression if generated), primary_key: name == primary_key
+          generated_sql: (expression if generated), primary_key: name == primary_key,
+          dimensions: row["attndims"].to_i
         )
       end
     end

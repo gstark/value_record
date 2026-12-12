@@ -33,7 +33,12 @@ module ValueRecord
       end
 
       def for_column(column)
-        resolve!(type_name: column.type_name, oid: column.oid)
+        codec = resolve!(type_name: column.type_name, oid: column.oid)
+        if codec.is_a?(ArrayCodec) && codec.json_element? && column.respond_to?(:dimensions) && column.dimensions > 1
+          codec.with_dimensions(column.dimensions)
+        else
+          codec
+        end
       end
 
       private

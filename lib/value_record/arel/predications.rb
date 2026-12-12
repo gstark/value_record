@@ -71,6 +71,8 @@ module ValueRecord
       def in(other)
         if defined?(SelectManager) && other.is_a?(SelectManager)
           Nodes::In.new(self, other.ast)
+        elsif other.is_a?(Range)
+          between(other)
         elsif other.is_a?(Enumerable)
           Nodes::In.new(self, quoted_array(other))
         else
@@ -117,6 +119,8 @@ module ValueRecord
       def not_in(other)
         if defined?(SelectManager) && other.is_a?(SelectManager)
           Nodes::NotIn.new(self, other.ast)
+        elsif other.is_a?(Range)
+          not_between(other)
         elsif other.is_a?(Enumerable)
           Nodes::NotIn.new(self, quoted_array(other))
         else

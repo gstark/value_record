@@ -9,17 +9,33 @@ module ValueRecord
   module Types
     class ArrayCodec < Codec
       NEEDS_QUOTING = /[{}",\\\s]/
-      private_constant :NEEDS_QUOTING
+      MAX_DEPTH = 64
+      private_constant :NEEDS_QUOTING, :MAX_DEPTH
 
-      attr_reader :element_codec
+      attr_reader :element_codec, :dimensions
 
-      def initialize(element_codec:, type_name: :"_#{element_codec.type_name}")
+      def initialize(element_codec:, type_name: :"_#{element_codec.type_name}", dimensions: nil)
         unless element_codec.is_a?(Codec) && element_codec.frozen?
           raise ArgumentError, "Expected a frozen ValueRecord::Types::Codec"
         end
+        if !dimensions.nil? && !(dimensions.is_a?(Integer) && dimensions.positive?)
+          raise ArgumentError, "dimensions must be nil or a positive Integer"
+        end
 
         @element_codec = element_codec
+        @dimensions = dimensions
+        @dimensional_variants = nil
         super(type_name)
+      end
+
+      def json_element?
+        defined?(JsonCodec) && @element_codec.is_a?(JsonCodec)
+      end
+
+      def with_dimensions(dims)
+        return self if dims == @dimensions
+
+        self.class.new(element_codec: @element_codec, type_name: @type_name, dimensions: dims)
       end
 
       def cast(value, field: nil)
@@ -27,7 +43,7 @@ module ValueRecord
         raise CastError.new(type_name:, field:) unless value.is_a?(Array)
 
         coerced = if json_element?
-          value.map { |item| cast_leaf(item, field:) }
+          cast_json_array(value, depth: json_pg_dimensions, field:)
         else
           validate_rectangular!(value, field:)
           map_leaves(value) { |item| cast_leaf(item, field:) }
@@ -62,16 +78,65 @@ module ValueRecord
 
       private
 
-      def json_element?
-        defined?(JsonCodec) && @element_codec.is_a?(JsonCodec)
-      end
-
       def deserialize_array(value, field:)
         if json_element?
-          value.map { |item| deserialize_leaf(item, field:) }
+          deserialize_json_array(value, depth: json_pg_dimensions, field:)
         else
           validate_rectangular!(value, field:)
           map_leaves(value) { |item| deserialize_leaf(item, field:) }
+        end
+      end
+
+      def json_pg_dimensions
+        (@dimensions && @dimensions > 1) ? @dimensions : 1
+      end
+
+      def cast_json_array(array, depth:, field:)
+        return [] if array.empty?
+        return array.map { |item| cast_leaf(item, field:) } if depth <= 1
+
+        validate_rectangular_to_depth!(array, depth:, field:)
+        map_at_depth(array, depth) { |item| cast_leaf(item, field:) }
+      end
+
+      def deserialize_json_array(array, depth:, field:)
+        return [] if array.empty?
+        return array.map { |item| deserialize_leaf(item, field:) } if depth <= 1
+
+        validate_rectangular_to_depth!(array, depth:, field:)
+        map_at_depth(array, depth) { |item| deserialize_leaf(item, field:) }
+      end
+
+      def map_at_depth(array, depth, &block)
+        return array.map(&block) if depth <= 1
+
+        array.map { |item| map_at_depth(item, depth - 1, &block) }
+      end
+
+      def validate_rectangular_to_depth!(array, depth:, field:)
+        measure_shape_to_depth(array, depth:, field:, visiting: {}.compare_by_identity)
+      end
+
+      def measure_shape_to_depth(array, depth:, field:, visiting:)
+        if visiting.key?(array)
+          raise CyclicValueError, "cyclic record value involving Array"
+        end
+        return [array.length] if depth <= 1
+
+        visiting[array] = true
+        begin
+          expected_subshape = nil
+          array.each do |item|
+            raise CastError.new(type_name:, field:) unless item.is_a?(Array) && !item.empty?
+
+            subshape = measure_shape_to_depth(item, depth: depth - 1, field:, visiting:)
+            expected_subshape ||= subshape
+            raise CastError.new(type_name:, field:) unless subshape == expected_subshape
+          end
+
+          [array.length, *expected_subshape]
+        ensure
+          visiting.delete(array)
         end
       end
 
@@ -99,10 +164,10 @@ module ValueRecord
         array.map { |item| item.is_a?(Array) ? map_leaves(item, &block) : yield(item) }
       end
 
-      def encode_array(array, field:)
+      def encode_array(array, field:, pg_depth: json_element? ? json_pg_dimensions : nil)
         elements = array.map do |item|
-          if !json_element? && item.is_a?(Array)
-            encode_array(item, field:)
+          if item.is_a?(Array) && (pg_depth.nil? || pg_depth > 1)
+            encode_array(item, field:, pg_depth: pg_depth ? pg_depth - 1 : nil)
           elsif item.nil?
             "NULL"
           else
@@ -133,7 +198,8 @@ module ValueRecord
         measure_shape(array, field:, visiting: {}.compare_by_identity)
       end
 
-      def measure_shape(array, field:, visiting:)
+      def measure_shape(array, field:, visiting:, depth: 1)
+        raise CastError.new(type_name:, field:) if depth > MAX_DEPTH
         if visiting.key?(array)
           raise CyclicValueError, "cyclic record value involving Array"
         end
@@ -148,7 +214,7 @@ module ValueRecord
             # PostgreSQL forbids mixing sub-arrays with leaves and empty inner sub-arrays.
             raise CastError.new(type_name:, field:) unless item.is_a?(Array) && !item.empty?
 
-            subshape = measure_shape(item, field:, visiting:)
+            subshape = measure_shape(item, field:, visiting:, depth: depth + 1)
             expected_subshape ||= subshape
             raise CastError.new(type_name:, field:) unless subshape == expected_subshape
           end
@@ -170,6 +236,7 @@ module ValueRecord
 
       class Parser
         WHITESPACE = /[ \t\n\r\v\f]+/
+        DIMENSION_PREFIX = /(?:\[[+-]?\d+:[+-]?\d+\])+[ \t\n\r\v\f]*=/
         QUOTED_RUN = /[^"\\]+/
         UNQUOTED_RUN = /[^,}"{\\ \t\n\r\v\f]+/
 
@@ -181,8 +248,11 @@ module ValueRecord
 
         def parse
           skip_whitespace
+          if @scanner.skip(DIMENSION_PREFIX)
+            skip_whitespace
+          end
           fail_parse! unless @scanner.peek(1) == "{"
-          result = parse_array(top_level: true)
+          result = parse_array(top_level: true, depth: 1)
           skip_whitespace
           fail_parse! unless @scanner.eos?
           result
@@ -190,7 +260,8 @@ module ValueRecord
 
         private
 
-        def parse_array(top_level:)
+        def parse_array(top_level:, depth:)
+          fail_parse! if depth > MAX_DEPTH
           fail_parse! unless @scanner.skip("{")
           skip_whitespace
 
@@ -206,7 +277,7 @@ module ValueRecord
             fail_parse! if next_char.nil? || next_char == "," || next_char == "}"
 
             elements << case next_char
-            when "{" then parse_array(top_level: false)
+            when "{" then parse_array(top_level: false, depth: depth + 1)
             when '"' then parse_quoted
             else parse_unquoted
             end

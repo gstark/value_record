@@ -93,7 +93,9 @@ module ValueRecord
 
           def each_placeholder
             depth = 0
+            bracket_depth = 0
             empty = true
+            prev_was_value = false
             until eos?
               next if skip(/\s+/)
               if skip(/--[^\r\n]*/)
@@ -106,25 +108,55 @@ module ValueRecord
               end
 
               empty = false
-              next if skip_quoted || skip(/::+|[[:alpha:]_](?:[[:word:]]|\$(?!\d))*/)
+              if skip_quoted
+                prev_was_value = true
+                next
+              end
+              if skip(/::+/)
+                prev_was_value = false
+                next
+              end
+              if skip(/[[:alpha:]_][[:word:]$]*/) || skip(/\d+(?:\.\d+)?/)
+                prev_was_value = true
+                next
+              end
 
               if skip(/\(/)
                 depth += 1
+                prev_was_value = false
               elsif skip(/\)/)
                 depth -= 1
                 raise BindError, "unmatched closing parenthesis" if depth.negative?
+                prev_was_value = true
+              elsif skip(/\[/)
+                bracket_depth += 1
+                prev_was_value = false
+              elsif skip(/\]/)
+                bracket_depth -= 1 if bracket_depth > 0
+                prev_was_value = true
               elsif skip(/;/)
                 raise BindError, "statement separators are not allowed"
               elsif skip(/\$\d/)
                 raise BindError, "use ? or :name instead of numbered parameters"
-              elsif skip(/%(?:[sd]\b|[{<])|#\{/)
+              elsif skip(/%(?:[{<])|#\{/)
                 raise BindError, "SQL interpolation is not supported"
+              elsif check(/%[sd]\b/)
+                if pos > 0 && /[[:word:])\]]/.match?(string.getbyte(pos - 1).chr)
+                  getch
+                  prev_was_value = false
+                else
+                  raise BindError, "SQL interpolation is not supported"
+                end
               elsif skip(/\?[\d?]/)
                 raise BindError, "invalid positional placeholder"
+              elsif bracket_depth > 0 && prev_was_value && skip(/:/)
+                prev_was_value = false
               elsif (token = scan(/\?|:[A-Za-z_]\w*/))
                 yield token
+                prev_was_value = true
               else
                 getch
+                prev_was_value = false
               end
             end
             raise BindError, "SQL expression cannot be empty" if empty

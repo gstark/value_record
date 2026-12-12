@@ -6,26 +6,65 @@ require "value_record/types/codec"
 module ValueRecord
   module Types
     class DecimalCodec < Codec
+      MAX_EXPONENT = 131_072
+      MAX_SCALE = 16_383
+      MAX_STRING_BYTES = 150_000
+      MAX_NUMERATOR_BITS = 440_000
+      MAX_DENOMINATOR_BITS = 55_000
+      private_constant :MAX_EXPONENT, :MAX_SCALE, :MAX_STRING_BYTES, :MAX_NUMERATOR_BITS, :MAX_DENOMINATOR_BITS
+
       private
 
       def convert(value)
         decimal = case value
         when BigDecimal then value
-        when Integer then BigDecimal(value)
+        when Integer
+          return nil if value.bit_length > MAX_NUMERATOR_BITS
+
+          BigDecimal(value)
         when Float then BigDecimal(value.to_s) if value.finite?
         when Rational then exact_decimal(value)
-        when String then BigDecimal(value) if DECIMAL_PATTERN.match?(value)
+        when String
+          return nil if value.bytesize > MAX_STRING_BYTES
+
+          BigDecimal(value) if DECIMAL_PATTERN.match?(value)
         end
 
         # Bound fixed-point expansion to PostgreSQL's unconstrained numeric limits.
-        decimal if decimal&.finite? && decimal.exponent <= 131_072 && decimal.scale <= 16_383
+        decimal if decimal&.finite? && decimal.exponent <= MAX_EXPONENT && decimal.scale <= MAX_SCALE
       end
 
       def exact_decimal(value)
-        # A terminating fraction needs at most one decimal place per denominator bit.
-        precision = value.numerator.abs.to_s.size + value.denominator.bit_length
+        num = value.numerator
+        den = value.denominator
+        return nil if num.bit_length > MAX_NUMERATOR_BITS || den.bit_length > MAX_DENOMINATOR_BITS
+
+        scale = terminating_decimal_scale(den)
+        return nil unless scale
+
+        int_digits = (num.abs >= den) ? ((num.abs.bit_length - den.bit_length) * 302 / 1000) + 3 : 1
+        precision = int_digits + scale + 1
         decimal = BigDecimal(value, precision)
         decimal if decimal.to_r == value
+      end
+
+      def terminating_decimal_scale(denominator)
+        d = denominator
+        twos = 0
+        while (d & 1) == 0
+          d >>= 1
+          twos += 1
+          return nil if twos > MAX_SCALE
+        end
+        fives = 0
+        while (d % 5) == 0
+          d /= 5
+          fives += 1
+          return nil if fives > MAX_SCALE
+        end
+        return nil unless d == 1
+
+        (twos > fives) ? twos : fives
       end
 
       def encode(value)

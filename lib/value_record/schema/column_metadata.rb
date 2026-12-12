@@ -4,10 +4,10 @@ module ValueRecord
   module Schema
     ColumnMetadata = Data.define(
       :name, :position, :oid, :sql_type, :type_name, :type_modifier, :nullable,
-      :default_sql, :identity, :generated, :generated_sql, :primary_key
+      :default_sql, :identity, :generated, :generated_sql, :primary_key, :dimensions
     ) do
-      def initialize(**attributes)
-        super(**attributes.transform_values { |value| value.is_a?(String) ? -value : value })
+      def initialize(dimensions: 0, **attributes)
+        super(dimensions:, **attributes.transform_values { |value| value.is_a?(String) ? -value : value })
       end
 
       alias_method :nullable?, :nullable
