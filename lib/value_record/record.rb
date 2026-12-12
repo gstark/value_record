@@ -10,6 +10,9 @@ module ValueRecord
   class ImmutablePrimaryKeyError < Error
   end
 
+  class RecordNotPersistedError < Error
+  end
+
   class Record
     FIELD_NAME_PATTERN = /\A[[:alpha:]_][[:alnum:]_]*\z/
     private_constant :FIELD_NAME_PATTERN
@@ -222,15 +225,51 @@ module ValueRecord
         instance
       end
 
-      def instantiate_snapshot(attributes, baseline: UNSPECIFIED, persisted: true)
+      def from_read_row(attributes)
         normalized = normalize_snapshot_attributes(attributes)
-        if !@explicit_fields && (!@schema_loaded || @schema_members != normalized.keys)
-          bind_schema(normalized.keys)
+        bind_inferred_schema(normalized.keys)
+        allocate_record(normalized, baseline: normalized, persisted: true)
+      end
+
+      def from_write_row(record, returned_attributes)
+        validate_record_instance!(record)
+        unless returned_attributes.is_a?(Hash) && !returned_attributes.empty?
+          raise ArgumentError, "returned row attributes must be a non-empty Hash"
         end
 
-        resolved_baseline = if baseline.equal?(UNSPECIFIED)
-          persisted ? normalized : nil
-        elsif baseline.nil?
+        from_read_row(returned_attributes)
+      end
+
+      def rebaseline_unchanged(record)
+        validate_record_instance!(record)
+        unless record.persisted?
+          raise RecordNotPersistedError, "cannot update an unsaved #{name || inspect}"
+        end
+        if record.changed?
+          raise ArgumentError, "record has unsaved changes"
+        end
+
+        attributes = record.instance_variable_get(:@attributes)
+        baseline = record.instance_variable_get(:@baseline)
+        return record if attributes.equal?(baseline)
+
+        clean_attributes = baseline || attributes
+        allocate_record(clean_attributes, baseline: clean_attributes, persisted: true)
+      end
+
+      def validate_record_instance!(record)
+        return if record.instance_of?(self)
+
+        raise TypeError, "expected #{name || inspect}, got #{record.class}"
+      end
+
+      def instantiate_snapshot(attributes, baseline: UNSPECIFIED, persisted: true)
+        return from_read_row(attributes) if baseline.equal?(UNSPECIFIED) && persisted
+
+        normalized = normalize_snapshot_attributes(attributes)
+        bind_inferred_schema(normalized.keys)
+
+        resolved_baseline = if baseline.equal?(UNSPECIFIED) || baseline.nil?
           nil
         else
           normalize_snapshot_attributes(baseline)
@@ -239,8 +278,29 @@ module ValueRecord
         allocate_record(normalized, baseline: resolved_baseline, persisted: !!persisted)
       end
 
+      def bind_inferred_schema(columns)
+        return if @explicit_fields
+        return if @schema_loaded && @schema_members == columns
+
+        bind_schema(columns)
+      end
+
       def normalize_snapshot_attributes(attributes)
-        ValueFreezer.freeze_attributes(attributes.transform_keys(&:to_sym))
+        unless attributes.is_a?(Hash) && !attributes.empty?
+          raise ArgumentError, "expected a non-empty Hash of attributes"
+        end
+
+        symbolized = {}
+        attributes.each do |key, value|
+          sym = normalize_field_name(key)
+          if symbolized.key?(sym)
+            raise ArgumentError, "duplicate attribute: #{sym.inspect}"
+          end
+
+          symbolized[sym] = value
+        end
+
+        ValueFreezer.freeze_attributes(cast_attributes(symbolized))
       end
 
       def attribute_readers_module
