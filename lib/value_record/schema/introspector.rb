@@ -19,17 +19,30 @@ module ValueRecord
                NOT a.attnotnull AS nullable, a.attidentity, a.attgenerated,
                pg_catalog.pg_get_expr(d.adbin, d.adrelid) AS expression,
                pk.ordinality AS key_position,
-               EXISTS (
-                 SELECT 1
-                 FROM pg_catalog.pg_index idx
-                 WHERE idx.indrelid = c.oid
-                   AND idx.indisunique
-                   AND idx.indisvalid
-                   AND idx.indisready
-                   AND idx.indpred IS NULL
-                   AND idx.indexprs IS NULL
-                   AND idx.indnkeyatts = 1
-                   AND idx.indkey[0] = a.attnum
+               (
+                 -- A classic INHERITS parent reads its children's rows too, and its
+                 -- indexes do not cover them. Partitioned tables (relkind 'p') do
+                 -- enforce their unique indexes across partitions.
+                 NOT (
+                   c.relkind = 'r'
+                   AND EXISTS (
+                     SELECT 1
+                     FROM pg_catalog.pg_inherits inh
+                     WHERE inh.inhparent = c.oid
+                   )
+                 )
+                 AND EXISTS (
+                   SELECT 1
+                   FROM pg_catalog.pg_index idx
+                   WHERE idx.indrelid = c.oid
+                     AND idx.indisunique
+                     AND idx.indisvalid
+                     AND idx.indisready
+                     AND idx.indpred IS NULL
+                     AND idx.indexprs IS NULL
+                     AND idx.indnkeyatts = 1
+                     AND idx.indkey[0] = a.attnum
+                 )
                ) AS is_unique
         FROM pg_catalog.pg_class c
         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
