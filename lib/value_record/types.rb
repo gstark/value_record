@@ -102,6 +102,24 @@ module ValueRecord
         cast(@base_codec.deserialize(value, field:), field:)
       end
     end
+    AttributeTypeOverrideCodec = Data.define(:codec) do
+      def cast(value, field: nil)
+        Types.call_codec_method(codec, :cast, value, field:)
+      end
+
+      def serialize(value, field: nil)
+        Types.call_codec_method(codec, :serialize, value, field:)
+      end
+
+      def deserialize(value, field: nil)
+        Types.call_codec_method(codec, :deserialize, value, field:)
+      end
+
+      def unboundable?(value)
+        codec.respond_to?(:unboundable?) && codec.unboundable?(value)
+      end
+    end
+
     PreSerializedCodec = Data.define(:codec, :encoded_value) do
       def serialize(_value, field: nil)
         encoded_value
@@ -111,7 +129,7 @@ module ValueRecord
         codec.respond_to?(:unboundable?) && codec.unboundable?(value)
       end
     end
-    private_constant :CastOverrideCodec, :PreSerializedCodec
+    private_constant :CastOverrideCodec, :AttributeTypeOverrideCodec, :PreSerializedCodec
 
     def self.default_registry
       DEFAULT_REGISTRY
@@ -131,7 +149,7 @@ module ValueRecord
         model.explicit_attribute_types[column.name]
       end
       return registry.for_column(column) unless override
-      return override if override.respond_to?(:serialize)
+      return AttributeTypeOverrideCodec.new(codec: override) if override.respond_to?(:serialize)
 
       CastOverrideCodec.new(override, registry.for_column(column))
     end
@@ -147,16 +165,17 @@ module ValueRecord
       if codec.instance_of?(CastOverrideCodec)
         return [codec.cast(value, field:), codec.base_codec]
       end
-      if codec.respond_to?(:serialize)
-        encoded = call_codec_method(codec, :serialize, value, field:)
+      if codec.instance_of?(AttributeTypeOverrideCodec)
+        inner = codec.codec
+        encoded = call_codec_method(inner, :serialize, value, field:)
         coerced = if encoded.nil?
           nil
-        elsif codec.respond_to?(:deserialize)
-          call_codec_method(codec, :deserialize, encoded, field:)
+        elsif inner.respond_to?(:deserialize)
+          call_codec_method(inner, :deserialize, encoded, field:)
         else
           encoded
         end
-        return [coerced, PreSerializedCodec.new(codec:, encoded_value: encoded)]
+        return [coerced, PreSerializedCodec.new(codec: inner, encoded_value: encoded)]
       end
 
       [call_codec_method(codec, :cast, value, field:), codec]
@@ -165,12 +184,16 @@ module ValueRecord
     def self.serialize_once(codec, value, field:)
       return codec.serialize(value, field:) if trusted_builtin_codec?(codec)
       return codec.serialize(value, field:) if codec.instance_of?(CastOverrideCodec)
+      return call_codec_method(codec.codec, :serialize, value, field:) if codec.instance_of?(AttributeTypeOverrideCodec)
 
-      call_codec_method(codec, :serialize, value, field:)
+      casted = call_codec_method(codec, :cast, value, field:)
+      return nil if casted.nil?
+
+      call_codec_method(codec, :serialize, casted, field:)
     end
 
     def self.call_codec_method(codec, method_name, value, field:)
-      if codec.is_a?(Codec) || codec_accepts_field_keyword?(codec, method_name)
+      if codec_accepts_field_keyword?(codec, method_name)
         codec.public_send(method_name, value, field:)
       else
         codec.public_send(method_name, value)

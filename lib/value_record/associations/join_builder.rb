@@ -77,8 +77,7 @@ module ValueRecord
       def build(existing, associations, type)
         joins = existing.dup
         by_path = joins.each_with_object({}) { |join, map| map[join.path] = join }
-        used_names = {correlation_name(@table.name) => true}
-        joins.each { |join| used_names[correlation_name(join.effective_name)] = true }
+        used_names = build_used_names(joins)
 
         associations.each do |spec|
           walk_spec(spec, @model, EMPTY_PATH, @table, type, joins, by_path, used_names)
@@ -92,8 +91,7 @@ module ValueRecord
 
         joins = existing.dup
         by_path = joins.each_with_object({}) { |join, map| map[join.path] = join }
-        used_names = {correlation_name(@table.name) => true}
-        joins.each { |join| used_names[correlation_name(join.effective_name)] = true }
+        used_names = build_used_names(joins)
 
         additions.each do |join|
           if (current = by_path[join.path])
@@ -108,7 +106,7 @@ module ValueRecord
           resolved = (table == join.table && parent == join.parent) ? join : join.with(table:, parent:)
           joins << resolved
           by_path[resolved.path] = resolved
-          used_names[correlation_name(resolved.effective_name)] = true
+          record_used_name(used_names, resolved.effective_name)
         end
 
         joins.freeze
@@ -161,7 +159,7 @@ module ValueRecord
         join = Join.new(path:, type:, table: target, parent: parent_table, **reflection.join_keys)
         joins << join
         by_path[path] = join
-        used_names[correlation_name(join.effective_name)] = true
+        record_used_name(used_names, join.effective_name)
         [join, reflection]
       end
 
@@ -179,7 +177,7 @@ module ValueRecord
 
       def resolve_combined_table(join, parent, used_names)
         target_name = join.table_name
-        return Arel::Table.new(-target_name).freeze unless used_names.key?(correlation_name(target_name))
+        return Arel::Table.new(-target_name).freeze unless name_conflicts?(used_names, target_name)
 
         reflection = reflection_for_path(join.path)
         allocate_table(target_name, reflection, parent, used_names)
@@ -187,10 +185,37 @@ module ValueRecord
 
       def allocate_table(target_name, reflection, parent_table, used_names)
         base_table = Arel::Table.new(-target_name).freeze
-        return base_table unless used_names.key?(correlation_name(target_name))
+        return base_table unless name_conflicts?(used_names, target_name)
 
         alias_name = allocate_alias(reflection, parent_table, used_names)
         Arel::Nodes::TableAlias.new(base_table, -alias_name).freeze
+      end
+
+      def build_used_names(joins)
+        used_names = {exact: {}, unqualified: {}, base: {}}
+        record_used_name(used_names, @table.name)
+        joins.each { |join| record_used_name(used_names, join.effective_name) }
+        used_names
+      end
+
+      def record_used_name(used_names, name)
+        str = name.to_s
+        base = correlation_name(str)
+        used_names[:exact][str] = true
+        used_names[:base][base] = true
+        used_names[:unqualified][str] = true unless str.include?(".")
+      end
+
+      def name_conflicts?(used_names, name)
+        str = name.to_s
+        return true if used_names[:exact].key?(str)
+
+        base = correlation_name(str)
+        if str.include?(".")
+          used_names[:unqualified].key?(base)
+        else
+          used_names[:base].key?(base)
+        end
       end
 
       def correlation_name(name)
@@ -204,14 +229,14 @@ module ValueRecord
         # An alias must be a single identifier even when its parent is schema-qualified.
         parent_table_name = real_table_name(parent_table).tr(".", "_")
         base_alias = truncate_identifier("#{association_segment}_#{parent_table_name}", MAX_ALIAS_BYTES)
-        return base_alias unless used_names.key?(base_alias)
+        return base_alias unless name_conflicts?(used_names, base_alias)
 
         suffix = 2
         loop do
           tag = "_#{suffix}"
           prefix = truncate_identifier(base_alias, MAX_ALIAS_BYTES - tag.bytesize)
           candidate = "#{prefix}#{tag}"
-          return candidate unless used_names.key?(candidate)
+          return candidate unless name_conflicts?(used_names, candidate)
 
           suffix += 1
         end
