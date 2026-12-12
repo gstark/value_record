@@ -44,12 +44,12 @@ RSpec.describe ValueRecord do
       RUBY
     end
 
-    it "depends only on pg and keeps Rails and Sequel out of the main bundle" do
+    it "depends only on bigdecimal and pg and keeps Rails and Sequel out of the main bundle" do
       check_in_fresh_ruby <<~'RUBY'
         require "bundler"
 
         dependencies = Gem::Specification.load("value_record.gemspec").runtime_dependencies.map(&:name)
-        abort "Unexpected runtime dependencies: #{dependencies.inspect}" unless dependencies == ["pg"]
+        abort "Unexpected runtime dependencies: #{dependencies.inspect}" unless dependencies.sort == %w[bigdecimal pg]
 
         locked = Bundler::LockfileParser.new(File.read("Gemfile.lock")).specs.map(&:name)
         forbidden = locked & %w[rails activerecord activemodel activesupport sequel]
