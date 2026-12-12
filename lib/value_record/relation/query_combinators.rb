@@ -61,7 +61,12 @@ module ValueRecord
       # can specify projections and join paths.
       def merge(other)
         validate_relation!(other, :merge)
-        incoming = same_source?(other) ? other.state : foreign_scope_state(other)
+        same_source = same_source?(other)
+        incoming = same_source ? other.state : foreign_scope_state(other)
+        combined_joins = join_builder.combine(joins_values, incoming.joins_values)
+        if same_source && !incoming.joins_values.empty?
+          incoming = remap_merged_join_aliases(incoming, combined_joins)
+        end
 
         merged_where = freeze_where_clause(@state.where_clause.merge(incoming.where_clause))
         merged_selects = incoming.select_values.empty? ? select_values : (select_values + incoming.select_values).uniq
@@ -75,7 +80,7 @@ module ValueRecord
           @state.with(
             where_clause: merged_where,
             select_values: merged_selects,
-            joins_values: join_builder.combine(joins_values, incoming.joins_values),
+            joins_values: combined_joins,
             includes_values: merged_includes,
             preload_values: merged_preloads,
             group_values: merged_groups,
@@ -200,6 +205,43 @@ module ValueRecord
         )
       end
 
+      def remap_merged_join_aliases(incoming, combined_joins)
+        by_path = combined_joins.to_h { |join| [join.path, join.table] }
+        table_remap = {}
+        incoming.joins_values.each do |join|
+          new_table = by_path[join.path]
+          table_remap[join.table] = new_table if new_table && new_table != join.table
+        end
+        return incoming if table_remap.empty?
+
+        predicates = incoming.where_clause.predicates.map { |node| remap_tables(node, table_remap) }
+        selects = incoming.select_values.map { |node| remap_tables(node, table_remap) }
+        groups = incoming.group_values.map { |node| remap_tables(node, table_remap) }
+        havings = incoming.having_clause.predicates.map { |node| remap_tables(node, table_remap) }
+        orders = incoming.order_values.map { |node| remap_tables(node, table_remap) }
+        incoming.with(
+          where_clause: WhereClause.new(predicates),
+          select_values: selects,
+          group_values: groups,
+          having_clause: WhereClause.new(havings),
+          order_values: orders
+        )
+      end
+
+      def remap_tables(node, table_remap)
+        case node
+        when Arel::Attributes::Attribute
+          target = table_remap[node.relation]
+          target ? target[node.name].freeze : node
+        when Arel::Nodes::SelectStatement, Arel::SelectManager
+          NodeFreezer.freeze_node(node)
+        when Arel::Nodes::BoundSqlLiteral, Arel::Nodes::SqlLiteral
+          node
+        else
+          NodeFreezer.copy_node(node) { |child| remap_tables(child, table_remap) }
+        end
+      end
+
       def qualify_node(node, source, target)
         case node
         when Arel::Attributes::Attribute
@@ -279,11 +321,12 @@ module ValueRecord
       def validate_unscope_where_target(item)
         case item
         when Symbol, String
-          if item.to_s.empty?
+          str = item.to_s
+          if str.empty?
             raise ArgumentError, "unscope(where: ...) column name cannot be empty"
           end
 
-          item
+          str.include?(".") ? str : {@table.name => str}
         when Arel::Attributes::Attribute
           item
         when Hash

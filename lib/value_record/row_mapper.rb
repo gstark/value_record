@@ -215,6 +215,11 @@ module ValueRecord
         return map(extract_fallback_result(pg_result), persisted:)
       end
 
+      wire_encoding = pg_result.instance_variable_defined?(:@vr_wire_encoding) ? pg_result.instance_variable_get(:@vr_wire_encoding) : nil
+      if wire_encoding
+        return map(extract_fallback_result(pg_result, wire_encoding:), persisted:)
+      end
+
       plan = resolve_pg_plan(pg_result)
       ntuples = pg_result.ntuples
       return EMPTY_ROWS if ntuples.zero?
@@ -591,12 +596,15 @@ module ValueRecord
       end
     end
 
-    def extract_fallback_result(pg_result)
+    def extract_fallback_result(pg_result, wire_encoding: nil)
       columns = Array.new(pg_result.nfields) do |i|
         Result::Column.new(pg_result.fname(i).freeze, pg_result.ftype(i), pg_result.fformat(i), pg_result.fmod(i))
       end
       rows = Array.new(pg_result.ntuples) do |row|
-        Array.new(columns.length) { |i| pg_result.getvalue(row, i) }.freeze
+        Array.new(columns.length) do |i|
+          val = pg_result.getvalue(row, i)
+          (wire_encoding && val.is_a?(String)) ? val.dup.force_encoding(wire_encoding) : val
+        end.freeze
       end
       Result.new(columns, rows, pg_result.cmd_tuples)
     end

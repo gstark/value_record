@@ -154,7 +154,7 @@ module ValueRecord
 
     def connect(config)
       require "pg"
-      PG.connect(config.to_pg_params)
+      PG.connect({client_encoding: "UTF8"}.merge(config.to_pg_params))
     end
 
     def open_connection

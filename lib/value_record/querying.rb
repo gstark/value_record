@@ -492,7 +492,9 @@ module ValueRecord
     def schema_primary_key_override
       return nil unless respond_to?(:primary_key)
       if respond_to?(:primary_key_explicit?)
-        return primary_key_explicit? ? primary_key : nil
+        return nil unless primary_key_explicit?
+
+        return primary_key.nil? ? false : primary_key
       end
 
       pk = primary_key

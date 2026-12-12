@@ -160,7 +160,9 @@ module ValueRecord
       def primary_key_override(model)
         return nil unless model.respond_to?(:primary_key)
         if model.respond_to?(:primary_key_explicit?)
-          return model.primary_key_explicit? ? model.primary_key : nil
+          return nil unless model.primary_key_explicit?
+
+          return model.primary_key.nil? ? false : model.primary_key
         end
 
         pk = model.primary_key

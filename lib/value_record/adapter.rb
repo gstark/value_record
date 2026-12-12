@@ -307,12 +307,18 @@ module ValueRecord
 
     def execute_raw_statement(sql, binds, preparable: false, on_affected_rows: nil)
       with_connection do |connection|
-        encoded = binds.empty? ? EMPTY_BINDS : binds.map { |value| encode(value) }
+        wire_encoding = connection_wire_encoding(connection)
+        encoded = if binds.empty?
+          EMPTY_BINDS
+        else
+          binds.map { |value| encode(value, wire_encoding:) }
+        end
         result = if preparable && @prepared_statements && defined?(::PG::Connection) && connection.instance_of?(::PG::Connection)
           exec_prepared_statement(connection, sql, encoded)
         else
           connection.exec_params(sql, encoded)
         end
+        result.instance_variable_set(:@vr_wire_encoding, wire_encoding) if wire_encoding
         on_affected_rows&.call(result.cmd_tuples)
         yield result
       rescue => error
@@ -416,7 +422,13 @@ module ValueRecord
         raise ConnectionClosedError, "Connection is closed"
       end
 
-      if !savepoint && transaction_aborted_on_connection?(connection)
+      if transaction_aborted_on_connection?(connection)
+        if savepoint
+          execute_transaction_control_on(connection, "ROLLBACK TO SAVEPOINT #{savepoint}")
+          execute_transaction_control_on(connection, "RELEASE SAVEPOINT #{savepoint}")
+          raise TransactionError, "PostgreSQL savepoint was aborted and rolled back"
+        end
+
         execute_transaction_control_on(connection, "ROLLBACK")
         flush_prepared_deallocations(connection)
         raise TransactionError, "PostgreSQL transaction was aborted and rolled back"
@@ -497,11 +509,12 @@ module ValueRecord
     end
 
     def extract_result(result)
+      wire_encoding = result.instance_variable_defined?(:@vr_wire_encoding) ? result.instance_variable_get(:@vr_wire_encoding) : nil
       columns = Array.new(result.nfields) do |i|
         Result::Column.new(result.fname(i).freeze, result.ftype(i), result.fformat(i), result.fmod(i))
       end
       rows = Array.new(result.ntuples) do |row|
-        columns.map.with_index { |column, i| decode(result.getvalue(row, i), column.oid) }.freeze
+        columns.map.with_index { |column, i| decode(result.getvalue(row, i), column.oid, wire_encoding:) }.freeze
       end
       Result.new(columns, rows, result.cmd_tuples)
     end
@@ -542,25 +555,41 @@ module ValueRecord
       end
     end
 
-    def encode(value)
-      case value
-      when nil then nil
+    def connection_wire_encoding(connection)
+      return nil unless connection.respond_to?(:internal_encoding)
+
+      enc = connection.internal_encoding
+      return nil if enc.nil? || enc.equal?(Encoding::UTF_8) || enc.equal?(Encoding::ASCII_8BIT)
+
+      enc
+    end
+
+    def encode(value, wire_encoding: nil)
+      encoded = case value
+      when nil then return nil
       when true then "t"
       when false then "f"
       when Time
         value.utc? ? value.strftime("%Y-%m-%dT%H:%M:%S.%6NZ") : value.strftime("%Y-%m-%dT%H:%M:%S.%6N%:z")
       else value.to_s
       end
+      return encoded unless wire_encoding && !encoded.ascii_only?
+
+      encoded.encode(wire_encoding).b
+    rescue Encoding::UndefinedConversionError, Encoding::InvalidByteSequenceError
+      raise StatementError, "Bind value cannot be encoded in PostgreSQL client_encoding #{wire_encoding.name}", cause: nil
     end
 
-    def decode(value, oid)
+    def decode(value, oid, wire_encoding: nil)
       return if value.nil?
 
       case oid
       when 16 then value == "t"
       when 20, 21, 23 then Integer(value, 10)
       when 700, 701 then SPECIAL_FLOATS.fetch(value) { Float(value) }
-      else value.encode(Encoding::UTF_8).freeze
+      else
+        text = wire_encoding ? value.dup.force_encoding(wire_encoding) : value
+        text.encode(Encoding::UTF_8).freeze
       end
     end
   end
