@@ -70,6 +70,11 @@ module ValueRecord
 
       @mutex = Mutex.new
       @entries = {}.compare_by_identity.freeze
+      @all_strings = nil
+
+      def self.all_strings
+        @all_strings ||= ::PG::TypeMapAllStrings.new.freeze
+      end
 
       def self.for_registry(registry)
         if (entry = @entries[registry])
@@ -600,6 +605,9 @@ module ValueRecord
     end
 
     def extract_fallback_result(pg_result, wire_encoding: nil)
+      if defined?(::PG::Result) && pg_result.instance_of?(::PG::Result) && defined?(::PG::TypeMapAllStrings)
+        pg_result.type_map = PgTypeMap.all_strings
+      end
       columns = Array.new(pg_result.nfields) do |i|
         Result::Column.new(pg_result.fname(i).freeze, pg_result.ftype(i), pg_result.fformat(i), pg_result.fmod(i))
       end

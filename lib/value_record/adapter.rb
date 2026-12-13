@@ -132,8 +132,16 @@ module ValueRecord
         nil
       end
     end
+
+    module PgTypeMaps
+      @all_strings = nil
+
+      def self.all_strings
+        @all_strings ||= ::PG::TypeMapAllStrings.new.freeze
+      end
+    end
     private_constant :DEFAULT_PREPARED_STATEMENT_LIMIT, :EMPTY_BINDS, :SPECIAL_FLOATS, :Transaction, :BEGIN_SQL,
-      :PreparedStatementCache, :SAVEPOINT_MUTEX
+      :PreparedStatementCache, :SAVEPOINT_MUTEX, :PgTypeMaps
 
     def self.from_config(config, connector: nil, subscriber: nil, prepared_statements: nil, prepared_statement_limit: nil)
       resolved = config.is_a?(Hash) ? Config.new(**config) : config
@@ -212,6 +220,7 @@ module ValueRecord
         next if transaction_aborted_on_connection?(connection)
 
         result = connection.exec_params("SELECT current_schemas(false)::text", EMPTY_BINDS)
+        reset_result_type_map(result)
         key = result.getvalue(0, 0).freeze
         @search_path_mutex.synchronize { @search_path_states[connection] = key }
       ensure
@@ -665,7 +674,17 @@ module ValueRecord
         (connection.respond_to?(:closed?) && connection.closed?)
     end
 
+    def reset_result_type_map(result)
+      return unless defined?(::PG::Result) && result.instance_of?(::PG::Result) && defined?(::PG::TypeMapAllStrings)
+
+      result.type_map = PgTypeMaps.all_strings
+    end
+
     def extract_result(result)
+      # Reset the ephemeral result's type map so borrowed connections with
+      # type_map_for_results yield canonical wire strings without mutating
+      # connection.type_map_for_results for the caller.
+      reset_result_type_map(result)
       wire_encoding = result.instance_variable_defined?(:@vr_wire_encoding) ? result.instance_variable_get(:@vr_wire_encoding) : nil
       columns = Array.new(result.nfields) do |i|
         Result::Column.new(result.fname(i).freeze, result.ftype(i), result.fformat(i), result.fmod(i))
@@ -718,6 +737,7 @@ module ValueRecord
       return if @prepared_mutex.synchronize { @float_digits_checked[connection] }
 
       digits = connection.exec("SHOW extra_float_digits")
+      reset_result_type_map(digits)
       value = digits.getvalue(0, 0).to_i
       digits.clear
       connection.exec("SET extra_float_digits = 3")&.clear if value < 1
@@ -783,10 +803,12 @@ module ValueRecord
       return if value.nil?
 
       case oid
-      when 16 then value == "t"
-      when 20, 21, 23 then Integer(value, 10)
-      when 700, 701 then SPECIAL_FLOATS.fetch(value) { Float(value) }
+      when 16 then value == true || value == "t"
+      when 20, 21, 23 then value.is_a?(Integer) ? value : Integer(value, 10)
+      when 700, 701 then value.is_a?(Float) ? value : SPECIAL_FLOATS.fetch(value) { Float(value) }
       else
+        return value unless value.is_a?(String)
+
         text = wire_encoding ? value.dup.force_encoding(wire_encoding) : value
         text.encode(Encoding::UTF_8).freeze
       end
