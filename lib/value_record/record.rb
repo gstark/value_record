@@ -135,6 +135,8 @@ module ValueRecord
       attr_reader :explicit_attribute_types
 
       def fields(*names, primary_key: UNSPECIFIED, types: UNSPECIFIED)
+        raise ArgumentError, "schema requires a non-empty list of field names" if names.empty?
+
         @schema_mutex.synchronize do
           bind_schema_locked(names, primary_key: primary_key, types: types, explicit: true)
         end
@@ -390,8 +392,8 @@ module ValueRecord
       end
 
       def normalize_field_names(columns)
-        unless columns.is_a?(Array) && !columns.empty?
-          raise ArgumentError, "schema requires a non-empty list of field names"
+        unless columns.is_a?(Array)
+          raise ArgumentError, "schema requires an Array of field names"
         end
 
         seen = {}
@@ -611,7 +613,7 @@ module ValueRecord
 
       if @persisted
         pk = self.class.primary_key
-        if pk && normalized.key?(pk) && @baseline&.key?(pk) && !normalized[pk].eql?(@baseline[pk])
+        if pk && normalized.key?(pk) && @baseline&.key?(pk) && !same_attribute_value?(normalized[pk], @baseline[pk])
           ::Kernel.raise ImmutablePrimaryKeyError, "cannot change primary key #{pk.inspect} on a persisted #{self.class}"
         end
       end
@@ -696,6 +698,54 @@ module ValueRecord
     end
 
     private
+
+    def marshal_dump
+      [@attributes, @baseline, @persisted, @loaded_associations, @members]
+    end
+
+    def marshal_load(state)
+      unless state.is_a?(Array) && state.length == 5
+        raise ArgumentError, "invalid marshaled #{self.class} state"
+      end
+
+      deep_freeze_unmarshaled(state)
+      initialize_record(*state)
+    end
+
+    def deep_freeze_unmarshaled(value, visited = {}.compare_by_identity)
+      return value if value.nil? || value.equal?(true) || value.equal?(false) || value.is_a?(Numeric) || value.is_a?(Symbol)
+      return value if visited.key?(value)
+
+      visited[value] = true
+      case value
+      when Array
+        value.each { |item| deep_freeze_unmarshaled(item, visited) }
+      when Hash
+        default = Hash.instance_method(:default).bind_call(value)
+        deep_freeze_unmarshaled(default, visited) unless default.nil?
+        value.each do |k, v|
+          deep_freeze_unmarshaled(k, visited)
+          deep_freeze_unmarshaled(v, visited)
+        end
+      when Range
+        deep_freeze_unmarshaled(value.begin, visited)
+        deep_freeze_unmarshaled(value.end, visited)
+      when Struct
+        Struct.instance_method(:each).bind_call(value) { |item| deep_freeze_unmarshaled(item, visited) }
+      when ::Data
+        ::Data.instance_method(:to_h).bind_call(value).each_value { |item| deep_freeze_unmarshaled(item, visited) }
+      else
+        if defined?(::Set) && value.is_a?(::Set)
+          value.each { |item| deep_freeze_unmarshaled(item, visited) }
+        end
+      end
+
+      Kernel.instance_method(:instance_variables).bind_call(value).each do |ivar|
+        deep_freeze_unmarshaled(Kernel.instance_method(:instance_variable_get).bind_call(value, ivar), visited)
+      end
+      Kernel.instance_method(:freeze).bind_call(value) unless value.frozen?
+      value
+    end
 
     def method_missing(method_name, *args, **kwargs, &block)
       if @attributes.key?(method_name)

@@ -21,7 +21,14 @@ module ValueRecord
     end
 
     def initialize(attributes)
-      @attributes = ValueFreezer.freeze_attributes(attributes.transform_keys(&:to_sym))
+      normalized = {}
+      attributes.each do |key, value|
+        name = key.to_sym
+        raise ArgumentError, "duplicate attribute: #{name.inspect}" if normalized.key?(name)
+
+        normalized[name] = value
+      end
+      @attributes = ValueFreezer.freeze_attributes(normalized)
       @members = @attributes.keys.freeze
       freeze
     end

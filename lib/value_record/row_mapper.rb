@@ -324,6 +324,9 @@ module ValueRecord
     end
 
     def deserialize_value(codec, value, name)
+      if codec.instance_of?(Types::TimestampTzCodec) || codec.instance_of?(Types::DateCodec)
+        return decode_temporal(value, codec, name)
+      end
       return codec.deserialize(value, field: name) if Types.trusted_builtin_codec?(codec)
 
       ValueFreezer.freeze_copy(Types.call_codec_method(codec, :deserialize, value, field: name))
@@ -532,9 +535,14 @@ module ValueRecord
           val = hash[col]
           unless val.nil?
             if val.instance_of?(Time)
-              val.utc.freeze
+              utc = val.utc
+              hash[col] = if utc.year.between?(-4712, 294_276)
+                utc.freeze
+              else
+                timestamp_codecs[i].cast(utc, field: col)
+              end
             else
-              hash[col] = timestamp_codecs[i].deserialize(val, field: col)
+              hash[col] = decode_temporal(val, timestamp_codecs[i], col)
             end
           end
           i += 1
@@ -545,10 +553,14 @@ module ValueRecord
           col = date_names[i]
           val = hash[col]
           unless val.nil?
-            if val.instance_of?(::Date)
-              val.freeze
+            hash[col] = if val.instance_of?(::Date)
+              if val.start == ::Date::GREGORIAN && val.year.between?(-4712, 5_874_897)
+                val.freeze
+              else
+                date_codecs[i].cast(val, field: col)
+              end
             else
-              hash[col] = date_codecs[i].deserialize(val, field: col)
+              decode_temporal(val, date_codecs[i], col)
             end
           end
           i += 1
@@ -625,14 +637,23 @@ module ValueRecord
         op.codec.deserialize(val, field: op.name)
       when :timestamp
         return nil if val.nil?
-        return val.utc.freeze if val.instance_of?(Time)
+        if val.instance_of?(Time)
+          utc = val.utc
+          return utc.freeze if utc.year.between?(-4712, 294_276)
 
-        op.codec.deserialize(val, field: op.name)
+          return op.codec.cast(utc, field: op.name)
+        end
+
+        decode_temporal(val, op.codec, op.name)
       when :date
         return nil if val.nil?
-        return val.freeze if val.instance_of?(::Date)
+        if val.instance_of?(::Date)
+          return val.freeze if val.start == ::Date::GREGORIAN && val.year.between?(-4712, 5_874_897)
 
-        op.codec.deserialize(val, field: op.name)
+          return op.codec.cast(val, field: op.name)
+        end
+
+        decode_temporal(val, op.codec, op.name)
       else
         return nil if val.nil? && op.trusted_frozen
 
@@ -640,6 +661,13 @@ module ValueRecord
 
         deserialize_value(op.codec, val, op.name)
       end
+    end
+
+    def decode_temporal(value, codec, name)
+      # PostgreSQL can return wire text for extended years. Cast the decoded
+      # value so the codec checks the UTC year or Gregorian date in either path.
+      value = codec.deserialize(value, field: name) if value.is_a?(String)
+      codec.cast(value, field: name)
     end
 
     def build_plan(result)

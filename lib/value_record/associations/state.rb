@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "value_record/associations/errors"
+require "value_record/value_freezer"
 
 module ValueRecord
   module Associations
@@ -35,7 +36,7 @@ module ValueRecord
         loaded.reject do |name, _|
           reflection = model.reflect_on_association!(name)
           key = reflection.belongs_to? ? reflection.foreign_key : reflection.primary_key
-          updates.key?(key) && !updates[key].eql?(attributes[key])
+          updates.key?(key) && !ValueEquality.eql?(updates[key], attributes[key])
         end.freeze
       end
 
