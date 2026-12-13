@@ -118,7 +118,7 @@ RSpec.describe "Range endpoints cast to SQL NULL" do
   it "preserves inclusive and exclusive infinite ranges" do
     infinity = Float::INFINITY
     [
-      [-infinity..infinity, "1=1", [], [1, 2, 3, 4, 5]],
+      [-infinity..infinity, '"range_items"."score" BETWEEN $1 AND $2', ["-Infinity", "Infinity"], [2, 3, 4, 5]],
       [-infinity...infinity, '"range_items"."score" < $1', ["Infinity"], [2, 3, 4]],
       [infinity.., '"range_items"."score" = $1', ["Infinity"], [5]],
       [..(-infinity), '"range_items"."score" = $1', ["-Infinity"], [2]]

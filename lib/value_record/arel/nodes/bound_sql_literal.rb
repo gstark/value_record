@@ -34,14 +34,19 @@ module ValueRecord
         end
 
         def hash
-          [self.class, sql_with_placeholders, positional_binds, named_binds].hash
+          [
+            self.class,
+            sql_with_placeholders,
+            ValueEquality.hash_value(positional_binds),
+            ValueEquality.hash_value(named_binds)
+          ].hash
         end
 
         def eql?(other)
           other.instance_of?(self.class) &&
             sql_with_placeholders.eql?(other.sql_with_placeholders) &&
-            positional_binds.eql?(other.positional_binds) &&
-            named_binds.eql?(other.named_binds)
+            ValueEquality.eql?(positional_binds, other.positional_binds) &&
+            ValueEquality.eql?(named_binds, other.named_binds)
         end
         alias_method :==, :eql?
 

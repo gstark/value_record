@@ -150,7 +150,13 @@ module ValueRecord
           collector << "FALSE"
         end
 
+        def subquery_visitor
+          @subquery_visitor ||= self.class.new(@quoter, bind_literals: false, bind_casted_literals: true)
+        end
+
         def visit_Arel_Nodes_SelectStatement(o, collector)
+          return subquery_visitor.accept(o, collector) if @bind_literals
+
           if o.with
             collector = visit(o.with, collector)
             collector << " "
@@ -178,6 +184,8 @@ module ValueRecord
         end
 
         def visit_Arel_Nodes_SelectCore(o, collector)
+          return subquery_visitor.accept(o, collector) if @bind_literals
+
           collector << "SELECT"
 
           collector = maybe_visit(o.set_quantifier, collector)
@@ -277,7 +285,7 @@ module ValueRecord
 
         def visit_Arel_Nodes_NamedFunction(o, collector)
           collector.retryable = false
-          collector << o.name
+          collector << o.name.to_s
           collector << "("
           collector << "DISTINCT " if o.distinct
           inject_join(o.expressions, collector, ", ") << ")"
