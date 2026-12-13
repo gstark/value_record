@@ -6,6 +6,7 @@
 # Local changes: Namespaced under ValueRecord::Arel.
 
 require "value_record/arel/nodes/node"
+require "value_record/value_freezer"
 
 module ValueRecord
   module Arel
@@ -19,12 +20,12 @@ module ValueRecord
         end
 
         def hash
-          [self.class, @value].hash
+          [self.class, ValueEquality.hash_value(@value)].hash
         end
 
         def eql?(other)
           other.is_a?(BindParam) &&
-            @value == other.value
+            ValueEquality.eql?(@value, other.value)
         end
         alias_method :==, :eql?
 

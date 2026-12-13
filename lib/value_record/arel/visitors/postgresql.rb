@@ -42,8 +42,8 @@ module ValueRecord
         end
 
         def visit_pg_distinct_from(o, collector, operator)
-          collector = visit(o.left, collector) << operator
-          o.right.equal?(nil) ? (collector << "NULL") : visit(o.right, collector)
+          collector = visit_operand(o.left, collector) << operator
+          o.right.equal?(nil) ? (collector << "NULL") : visit_operand(o.right, collector)
         end
 
         BIND_BLOCK = proc { |i| "$#{i}" }

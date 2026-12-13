@@ -4,14 +4,22 @@ require "value_record/arel/bind_value"
 require "value_record/arel/quoter"
 require "value_record/arel/tree_manager"
 require "value_record/arel/visitors/postgresql"
+require "value_record/value_freezer"
 
 module ValueRecord
   module Arel
+    EMPTY_BINDS = [].freeze
+    private_constant :EMPTY_BINDS
+
     # Immutable compiled PostgreSQL statement with ordered positional bind values.
     CompiledQuery = Data.define(:sql, :binds, :preparable) do
       def initialize(sql:, binds:, preparable: true)
         frozen_sql = sql.frozen? ? sql : sql.dup.freeze
-        frozen_binds = binds.frozen? ? binds : binds.dup.freeze
+        frozen_binds = if binds.empty?
+          EMPTY_BINDS
+        else
+          binds.map { |bind| bind.is_a?(BindValue) ? bind : ValueFreezer.freeze_copy(bind) }.freeze
+        end
         super(sql: frozen_sql, binds: frozen_binds, preparable: !!preparable)
       end
 

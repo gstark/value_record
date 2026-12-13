@@ -6,6 +6,7 @@
 # Local changes: Namespaced under ValueRecord::Arel, kept core unary subclasses, and added deep clone in initialize_copy.
 
 require "value_record/arel/nodes/node_expression"
+require "value_record/value_freezer"
 
 module ValueRecord
   module Arel
@@ -25,12 +26,12 @@ module ValueRecord
         end
 
         def hash
-          @expr.hash
+          [self.class, ValueEquality.hash_value(@expr)].hash
         end
 
         def eql?(other)
           self.class == other.class &&
-            @expr == other.expr
+            ValueEquality.eql?(@expr, other.expr)
         end
         alias_method :==, :eql?
       end

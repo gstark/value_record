@@ -7,10 +7,16 @@
 
 require "value_record/arel/bind_value"
 require "value_record/arel/collectors/sql_string"
+require "value_record/arel/nodes/binary"
 require "value_record/arel/nodes/bind_param"
 require "value_record/arel/nodes/bound_sql_literal"
+require "value_record/arel/nodes/equality"
 require "value_record/arel/nodes/grouping"
+require "value_record/arel/nodes/in"
+require "value_record/arel/nodes/matches"
 require "value_record/arel/nodes/nary"
+require "value_record/arel/nodes/sql_literal"
+require "value_record/arel/nodes/unary"
 require "value_record/arel/visitors/visitor"
 
 module ValueRecord
@@ -304,7 +310,15 @@ module ValueRecord
         end
 
         def visit_Arel_Nodes_Between(o, collector)
-          infix_value(o, collector, " BETWEEN ")
+          collector = visit_operand(o.left, collector)
+          collector << " BETWEEN "
+          if o.right.is_a?(Nodes::And) && o.right.children.size == 2
+            collector = visit_operand(o.right.children[0], collector)
+            collector << " AND "
+            visit_operand(o.right.children[1], collector)
+          else
+            visit(o.right, collector)
+          end
         end
 
         def visit_Arel_Nodes_GreaterThanOrEqual(o, collector)
@@ -522,15 +536,33 @@ module ValueRecord
         end
 
         def inject_join(list, collector, join_str)
-          # AND binds tighter than OR, so an ungrouped OR (bare or inside a
-          # fragment) would let one branch bypass an adjacent AND predicate.
+          # AND binds tighter than OR, so an ungrouped OR (bare, wrapped in a
+          # single-child AND, or inside a raw fragment) would let one branch
+          # bypass an adjacent AND predicate.
           group_predicates = join_str == " AND " && list.size > 1
           list.each_with_index do |x, i|
             collector << join_str unless i == 0
-            x = Nodes::Grouping.new(x) if group_predicates && (x.is_a?(Nodes::BoundSqlLiteral) || x.is_a?(Nodes::Or))
-            collector = visit(x, collector)
+            if group_predicates && needs_and_grouping?(x)
+              collector << "("
+              collector = visit(x, collector) << ")"
+            else
+              collector = visit(x, collector)
+            end
           end
           collector
+        end
+
+        def needs_and_grouping?(node)
+          case node
+          when Nodes::BoundSqlLiteral, Nodes::Or
+            true
+          when Nodes::SqlLiteral
+            !@bind_literals
+          when Nodes::And
+            node.children.size == 1 && needs_and_grouping?(node.children.first)
+          else
+            false
+          end
         end
 
         def unboundable?(value)
@@ -545,10 +577,52 @@ module ValueRecord
           end
         end
 
+        def visit_operand(node, collector)
+          if needs_operand_grouping?(node)
+            collector << "("
+            visit(node, collector) << ")"
+          else
+            visit(node, collector)
+          end
+        end
+
+        def needs_operand_grouping?(node)
+          case node
+          when Nodes::And, Nodes::Or
+            return needs_operand_grouping?(node.children.first) if node.children.size == 1
+
+            true
+          when Nodes::BoundSqlLiteral,
+            Nodes::Not,
+            Nodes::Equality,
+            Nodes::NotEqual,
+            Nodes::In,
+            Nodes::NotIn,
+            Nodes::Between,
+            Nodes::Matches,
+            Nodes::DoesNotMatch,
+            Nodes::IsDistinctFrom,
+            Nodes::IsNotDistinctFrom,
+            Nodes::GreaterThan,
+            Nodes::GreaterThanOrEqual,
+            Nodes::LessThan,
+            Nodes::LessThanOrEqual
+            true
+          else
+            false
+          end
+        end
+
         def infix_value(o, collector, value)
           collector = visit(o.left, collector)
           collector << value
           visit(o.right, collector)
+        end
+
+        def infix_operand_value(o, collector, value)
+          collector = visit_operand(o.left, collector)
+          collector << value
+          visit_operand(o.right, collector)
         end
 
         def visit_ordered_comparison(o, collector, operator, positive_sql, negative_sql)
@@ -557,14 +631,14 @@ module ValueRecord
           when -1 then return collector << negative_sql
           end
 
-          infix_value(o, collector, operator)
+          infix_operand_value(o, collector, operator)
         end
 
         def visit_match(o, collector, operator)
-          collector = infix_value(o, collector, operator)
+          collector = infix_operand_value(o, collector, operator)
           if o.escape
             collector << " ESCAPE "
-            visit(o.escape, collector)
+            visit_operand(o.escape, collector)
           else
             collector
           end
@@ -591,7 +665,7 @@ module ValueRecord
             end
             return collector << empty_sql if values.empty?
 
-            visit(o.left, collector) << operator
+            visit_operand(o.left, collector) << operator
             if values.all? { |value| value.instance_of?(Nodes::BindParam) }
               values.each_with_index do |param, index|
                 collector << ", " unless index == 0
@@ -602,7 +676,7 @@ module ValueRecord
             return visit(values, collector) << ")"
           end
 
-          visit(o.left, collector) << operator
+          visit_operand(o.left, collector) << operator
           visit(values, collector) << ")"
         end
 
@@ -610,18 +684,18 @@ module ValueRecord
           right = o.right
           return collector << unboundable_sql if unboundable?(right)
 
-          collector = visit(o.left, collector)
+          collector = visit_operand(o.left, collector)
           if right.nil?
             collector << null_sql
           else
             collector << operator
-            visit(right, collector)
+            visit_operand(right, collector)
           end
         end
 
         def visit_distinct_from(o, collector, null_sql, result_sql)
           if o.right.nil?
-            visit(o.left, collector) << null_sql
+            visit_operand(o.left, collector) << null_sql
           else
             is_distinct_from(o, collector) << result_sql
           end
@@ -635,13 +709,13 @@ module ValueRecord
 
         def is_distinct_from(o, collector)
           collector << "CASE WHEN "
-          collector = visit(o.left, collector)
+          collector = visit_operand(o.left, collector)
           collector << " = "
-          collector = visit(o.right, collector)
+          collector = visit_operand(o.right, collector)
           collector << " OR ("
-          collector = visit(o.left, collector)
+          collector = visit_operand(o.left, collector)
           collector << " IS NULL AND "
-          collector = visit(o.right, collector)
+          collector = visit_operand(o.right, collector)
           collector << " IS NULL)"
           collector << " THEN 0 ELSE 1 END"
         end

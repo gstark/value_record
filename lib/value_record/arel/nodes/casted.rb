@@ -34,13 +34,13 @@ module ValueRecord
         end
 
         def hash
-          [self.class, value, attribute].hash
+          [self.class, ValueEquality.hash_value(@value), @attribute].hash
         end
 
         def eql?(other)
           self.class == other.class &&
-            @value == other.value &&
-            @attribute == other.attribute
+            ValueEquality.eql?(@value, other.value) &&
+            @attribute.eql?(other.attribute)
         end
         alias_method :==, :eql?
       end

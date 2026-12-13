@@ -34,9 +34,24 @@ module ValueRecord
         [self.class, name, type, ValueEquality.hash_value(value)].hash
       end
 
+      def self.serialize_value(type, value, name = nil)
+        if (defined?(Types) && Types.trusted_builtin_codec?(type)) || accepts_field_keyword?(type)
+          type.serialize(value, field: name&.to_sym)
+        else
+          type.serialize(value)
+        end
+      end
+
+      def self.accepts_field_keyword?(type)
+        type.method(:serialize).parameters.any? do |param_type, param_name|
+          param_type == :keyrest || ((param_type == :key || param_type == :keyreq) && param_name == :field)
+        end
+      end
+      private_class_method :accepts_field_keyword?
+
       def value_for_database
         if type.respond_to?(:serialize)
-          type.serialize(value)
+          self.class.serialize_value(type, value, name)
         else
           value
         end

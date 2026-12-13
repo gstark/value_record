@@ -105,7 +105,7 @@ module ValueRecord
         end
         sql << ")"
         append_returning(sql, returning)
-        CompiledQuery.new(sql: sql.freeze, binds: binds.freeze)
+        CompiledQuery.new(sql: sql.freeze, binds: binds)
       end
 
       def compile_direct_update(table, assignments, where, returning, types)
@@ -120,7 +120,7 @@ module ValueRecord
         end
         append_hash_where(sql, quoted_table, where, types, binds) if where && !where.empty?
         append_returning(sql, returning)
-        CompiledQuery.new(sql: sql.freeze, binds: binds.freeze)
+        CompiledQuery.new(sql: sql.freeze, binds: binds)
       end
 
       def compile_direct_delete(table, where, returning, types)
@@ -132,7 +132,7 @@ module ValueRecord
           append_hash_where(sql, quoted_table, where, types, binds)
         end
         append_returning(sql, returning)
-        CompiledQuery.new(sql: sql.freeze, binds: (binds && !binds.empty?) ? binds.freeze : EMPTY_BINDS)
+        CompiledQuery.new(sql: sql.freeze, binds: (binds && !binds.empty?) ? binds : EMPTY_BINDS)
       end
 
       def quote_table(table)
@@ -154,14 +154,17 @@ module ValueRecord
         type = types.empty? ? nil : types[name.to_sym]
         if value.is_a?(BindValue)
           if type.nil? || type.equal?(value.type)
-            value.value_for_database
+            return value.value_for_database unless value.name.nil?
+            return BindValue.serialize_value(value.type, value.value, name) if value.type.respond_to?(:serialize)
+
+            value.value
           elsif type.respond_to?(:serialize)
-            type.serialize(value.value)
+            BindValue.serialize_value(type, value.value, value.name || name)
           else
             value.value
           end
         elsif type.respond_to?(:serialize)
-          type.serialize(value)
+          BindValue.serialize_value(type, value, name)
         else
           value
         end
