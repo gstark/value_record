@@ -5,6 +5,48 @@ require "value_record/relation/batches"
 require "value_record/relation/bulk_mutations"
 
 module ValueRecord
+  # PostgreSQL lower() follows the database locale and can differ from Ruby downcase.
+  class CitextKeys
+    def initialize(adapter)
+      @adapter = adapter
+      @folded = {}
+      @pending = {}
+    end
+
+    def prepare(rows)
+      rows.each { |row| add(yield(row)) }
+      load_pending
+    end
+
+    def add(value)
+      return unless value.is_a?(String) && !value.ascii_only? && !@folded.key?(value)
+
+      @pending[value] = true
+    end
+
+    def load_pending
+      return if @pending.empty?
+
+      if @adapter.nil?
+        @pending.each_key { |key| @folded[key] = key.downcase }
+        @pending.clear
+        return
+      end
+
+      bind = Types::DEFAULT_REGISTRY.resolve!(:_text).serialize(@pending.keys)
+      sql = "SELECT val, pg_catalog.lower(val) FROM pg_catalog.unnest($1::text[]) AS val"
+      @folded.merge!(@adapter.execute(sql, [bind], category: :select).to_h)
+      @pending.clear
+    end
+
+    def fold(value)
+      return value unless value.is_a?(String)
+
+      value.ascii_only? ? value.downcase(:ascii) : @folded.fetch(value)
+    end
+  end
+  private_constant :CitextKeys
+
   class Relation
     module FinderMethods
       include Batches
@@ -250,7 +292,13 @@ module ValueRecord
 
       def find_many(pk, ids)
         pk_type = resolve_table_metadata&.column(pk)&.type_name
-        binds = ids.map { |id| finder_bind(pk, id, pk_type) }.uniq { |bind| normalize_pk_lookup(bind.value_before_type_cast, pk_type) }
+        binds = ids.map { |id| finder_bind(pk, id, pk_type) }
+        if pk_type == "citext"
+          adapter = @executor.respond_to?(:adapter) ? @executor.adapter : nil
+          pk_type = CitextKeys.new(adapter)
+          pk_type.prepare(binds, &:value_before_type_cast)
+        end
+        binds = binds.uniq { |bind| normalize_pk_lookup(bind.value_before_type_cast, pk_type) }
         offset = offset_value || 0
         remaining = [binds.size - offset, 0].max
         expected_size = limit_value ? [limit_value, remaining].min : remaining
@@ -282,7 +330,11 @@ module ValueRecord
       def find_in_request_order(relation, binds, pk, pk_type)
         key_alias = finder_key_alias(pk)
         relation = relation.select(pk => key_alias) if key_alias
-        by_id = relation.to_a.to_h do |record|
+        records = relation.to_a
+        if pk_type.is_a?(CitextKeys)
+          pk_type.prepare(records) { |record| record.to_h.fetch(key_alias || pk) }
+        end
+        by_id = records.to_h do |record|
           attributes = record.to_h
           key = normalize_pk_lookup(attributes.fetch(key_alias || pk), pk_type)
           [key, key_alias ? Projection.new(attributes.except(key_alias)) : record]
@@ -310,7 +362,7 @@ module ValueRecord
         return value unless value.is_a?(String)
 
         case pk_type
-        when "citext" then value.downcase
+        when CitextKeys then pk_type.fold(value)
         when "bpchar" then value.sub(/ +\z/, "")
         else value
         end

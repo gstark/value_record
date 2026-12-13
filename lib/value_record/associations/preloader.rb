@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "value_record/record"
+require "value_record/relation/finder_methods"
 
 module ValueRecord
   module Associations
@@ -131,7 +132,7 @@ module ValueRecord
         end
 
         target_key = reflection.target_key
-        equivalence = join_key_equivalence(reflection, owner_key, target_key)
+        equivalence = join_key_equivalence(reflection, owner_key, target_key, non_nil_keys)
         distinct_keys = non_nil_keys.uniq { |key| normalize_join_key(key, equivalence) }
 
         if reflection.has_many?
@@ -147,7 +148,10 @@ module ValueRecord
           children = preload_plan(children, reflection.target_class, child_plan)
         end
 
-        equivalence ||= join_key_equivalence(reflection, owner_key, target_key) unless children.empty?
+        equivalence ||= join_key_equivalence(reflection, owner_key, target_key, keys) unless children.empty?
+        if equivalence.is_a?(CitextKeys)
+          equivalence.prepare(children) { |child| child.to_h.fetch(target_key) }
+        end
         grouped = {}
         children.each do |child|
           lookup = normalize_join_key(child.to_h.fetch(target_key), equivalence)
@@ -199,7 +203,10 @@ module ValueRecord
         keys.each_slice(@batch_size) do |batch|
           rows = target_batch(base_relation, reflection, target_key, batch, equivalence).to_a
           if equivalence.nil? && !rows.empty?
-            equivalence = join_key_equivalence(reflection, owner_key, target_key)
+            equivalence = join_key_equivalence(reflection, owner_key, target_key, keys)
+          end
+          if equivalence.is_a?(CitextKeys)
+            equivalence.prepare(rows) { |target| target.to_h.fetch(target_key) }
           end
           rows.each do |target|
             key = normalize_join_key(target.to_h.fetch(target_key), equivalence)
@@ -213,7 +220,7 @@ module ValueRecord
         [index, equivalence]
       end
 
-      def join_key_equivalence(reflection, owner_key, target_key)
+      def join_key_equivalence(reflection, owner_key, target_key, keys)
         owner_type = safe_column_type(reflection.owner_class, owner_key)
         target_type = safe_column_type(reflection.target_class, target_key, table_name: reflection.table_name)
         return :array if target_type&.start_with?("_")
@@ -233,7 +240,11 @@ module ValueRecord
         return :text_date if other == "date"
         return :text_number if NUMERIC_TYPES.include?(other)
 
-        return :citext if owner_type == "citext" || target_type == "citext"
+        if owner_type == "citext" || target_type == "citext"
+          folding = CitextKeys.new(reflection.target_class.adapter)
+          folding.prepare(keys, &:itself)
+          return folding
+        end
         return :bpchar if owner_type == "bpchar" || target_type == "bpchar"
 
         nil
@@ -304,7 +315,7 @@ module ValueRecord
         when :numeric, :text_number then BigDecimal(key.to_s, exception: false) || key
         when :uuid then key.rstrip.downcase
         when :text_date then key.to_s.rstrip
-        when :citext then key.is_a?(String) ? key.downcase : key
+        when CitextKeys then equivalence.fold(key)
         when :bpchar then key.is_a?(String) ? key.sub(/ +\z/, "") : key
         else key
         end

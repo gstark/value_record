@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "value_record/relation/finder_methods"
+
 module ValueRecord
   module Persistence
     class Upserter
@@ -454,10 +456,19 @@ module ValueRecord
         end
 
         # Implicit NULLs are identical across rows. Compare the supplied columns.
+        folding = nil
         key_specs = (@conflict_target.columns - omitted).map do |col|
           column = @target.table.column(col)
-          [@columns.index(col), column&.type_name, column&.type_modifier]
+          index = @columns.index(col)
+          type = column&.type_name
+          if type == "citext"
+            type = folding ||= CitextKeys.new(@target.adapter)
+            values.each { |row| folding.add(row[index]) }
+          end
+          [index, type, column&.type_modifier]
         end
+
+        folding&.load_pending
 
         seen = {}
         values.each do |row|
@@ -481,8 +492,8 @@ module ValueRecord
         return nil if value.nil?
 
         case type_name
-        when "citext"
-          value.is_a?(String) ? value.downcase : value
+        when CitextKeys
+          type_name.fold(value)
         when "varchar"
           return value unless type_modifier && type_modifier > 4
 
