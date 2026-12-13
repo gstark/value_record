@@ -8,7 +8,11 @@ module ValueRecord
 
   module ValueFreezer
     COMPOSITE = Object.new.freeze
-    private_constant :COMPOSITE
+    INSTANCE_VARIABLES = Kernel.instance_method(:instance_variables)
+    HASH_DEFAULT = Hash.instance_method(:default)
+    HASH_DEFAULT_PROC = Hash.instance_method(:default_proc)
+    HASH_COMPARE_BY_IDENTITY = Hash.instance_method(:compare_by_identity?)
+    private_constant :COMPOSITE, :INSTANCE_VARIABLES, :HASH_DEFAULT, :HASH_DEFAULT_PROC, :HASH_COMPARE_BY_IDENTITY
 
     def self.freeze_attributes(attributes)
       unless attributes.is_a?(Hash)
@@ -44,19 +48,19 @@ module ValueRecord
       when nil, true, false, Integer, Float, Symbol, Rational, Complex
         value
       when String
-        if value.instance_of?(String)
+        if value.instance_of?(String) && INSTANCE_VARIABLES.bind_call(value).empty?
           value.frozen? ? value : value.dup.freeze
         else
           COMPOSITE
         end
       when Time
-        if value.instance_of?(Time)
+        if value.instance_of?(Time) && INSTANCE_VARIABLES.bind_call(value).empty?
           value.frozen? ? value : value.dup.freeze
         else
           COMPOSITE
         end
       else
-        if defined?(::Date) && value.instance_of?(::Date)
+        if defined?(::Date) && value.instance_of?(::Date) && INSTANCE_VARIABLES.bind_call(value).empty?
           value.frozen? ? value : value.dup.freeze
         elsif defined?(::BigDecimal) && value.instance_of?(::BigDecimal)
           value.frozen? ? value : value.dup.freeze
@@ -91,7 +95,7 @@ module ValueRecord
         case value
         when nil, true, false, Integer, Float, Symbol, Rational, Complex
           value
-        when IO, Mutex, Thread, Fiber, Proc, Method, UnboundMethod, Binding
+        when Module, IO, Mutex, Thread, Fiber, Proc, Method, UnboundMethod, Binding
           raise TypeError, "unsupported record value: #{value.class}"
         when Array
           if defined?(Types::ArrayCodec) && Types::ArrayCodec.dimensional_array?(value) && value.frozen?
@@ -102,7 +106,13 @@ module ValueRecord
         when Hash
           visit(value) do
             copied = {}
-            copied.compare_by_identity if value.compare_by_identity?
+            if (default_proc = HASH_DEFAULT_PROC.bind_call(value))
+              copied.default_proc = default_proc.dup.freeze
+            else
+              default = HASH_DEFAULT.bind_call(value)
+              copied.default = copy(default, depth + 1) unless default.nil?
+            end
+            copied.compare_by_identity if HASH_COMPARE_BY_IDENTITY.bind_call(value)
             value.each { |key, item| copied[copy(key, depth + 1)] = copy(item, depth + 1) }
             copied.freeze
           end
@@ -147,7 +157,7 @@ module ValueRecord
       end
 
       def copy_object(value, depth)
-        ivars = value.instance_variables
+        ivars = INSTANCE_VARIABLES.bind_call(value)
         return value.frozen? ? value : value.dup.freeze if ivars.empty? && !value.is_a?(Exception)
 
         visit(value) do
@@ -158,9 +168,7 @@ module ValueRecord
             copied = copied.exception(copy(value.message, depth))
             copied.set_backtrace(copy(value.backtrace, depth)) if value.backtrace
           end
-          ivars.each do |ivar|
-            copied.instance_variable_set(ivar, copy(value.instance_variable_get(ivar), depth))
-          end
+          copy_ivars(value, copied, depth, ivars)
           Kernel.instance_method(:freeze).bind_call(copied)
         end
       end
@@ -176,7 +184,7 @@ module ValueRecord
         Kernel.instance_method(:freeze).bind_call(result)
       end
 
-      def copy_ivars(value, result, depth, ivars = Kernel.instance_method(:instance_variables).bind_call(value))
+      def copy_ivars(value, result, depth, ivars = INSTANCE_VARIABLES.bind_call(value))
         ivars.each do |ivar|
           item = Kernel.instance_method(:instance_variable_get).bind_call(value, ivar)
           Kernel.instance_method(:instance_variable_set).bind_call(result, ivar, copy(item, depth))
@@ -186,7 +194,7 @@ module ValueRecord
       def copy_data(value, depth)
         members = ::Data.instance_method(:to_h).bind_call(value)
         copies = members.transform_values { |item| copy(item, depth) }
-        ivars = Kernel.instance_method(:instance_variables).bind_call(value)
+        ivars = INSTANCE_VARIABLES.bind_call(value)
         return value if ivars.empty? && members.all? { |key, item| item.equal?(copies[key]) }
 
         # Data#with runs the custom initializer again on already initialized members.
@@ -202,8 +210,10 @@ module ValueRecord
 
   module ValueEquality
     OBJECT_CLASS = Kernel.instance_method(:class)
+    OBJECT_ID = BasicObject.instance_method(:__id__)
+    HASH_IDENTITY = Hash.instance_method(:compare_by_identity?)
     NAN_HASH_TAG = :__vr_nan
-    private_constant :OBJECT_CLASS, :NAN_HASH_TAG
+    private_constant :OBJECT_CLASS, :OBJECT_ID, :HASH_IDENTITY, :NAN_HASH_TAG
 
     def self.nan?(value)
       (value.is_a?(Float) && value.nan?) ||
@@ -241,6 +251,7 @@ module ValueRecord
 
       if left.is_a?(Hash)
         return false unless left.size == right.size
+        return false unless HASH_IDENTITY.bind_call(left) == HASH_IDENTITY.bind_call(right)
 
         return left.all? { |k, v| right.key?(k) && eql?(v, right[k]) }
       end
@@ -266,6 +277,7 @@ module ValueRecord
 
       if left.is_a?(Hash) && right.is_a?(Hash)
         return false unless left.size == right.size
+        return false unless HASH_IDENTITY.bind_call(left) == HASH_IDENTITY.bind_call(right)
 
         return left.all? { |k, v| right.key?(k) && equal?(v, right[k]) }
       end
@@ -299,10 +311,12 @@ module ValueRecord
       end
 
       if value.is_a?(Hash)
-        acc = OBJECT_CLASS.bind_call(value).hash ^ value.size.hash
+        identity = HASH_IDENTITY.bind_call(value)
+        acc = [OBJECT_CLASS.bind_call(value), value.size, identity].hash
         value.each do |k, v|
-          # Hash#key? uses Ruby equality for keys, which treats both Float zeros alike.
-          acc ^= [k, hash_value(v)].hash
+          # Ordinary hashes treat both Float zeros alike. Identity hashes ignore key.hash.
+          key = identity ? OBJECT_ID.bind_call(k) : k
+          acc ^= [key, hash_value(v)].hash
         end
         return acc
       end
