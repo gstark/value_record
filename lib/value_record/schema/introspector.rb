@@ -9,6 +9,7 @@ module ValueRecord
       }.freeze
 
       IDENTITY_KINDS = {"a" => :always, "d" => :by_default}.freeze
+      GENERATED_KINDS = {"s" => :stored, "v" => :virtual}.freeze
 
       # Keep the relation, columns and constraint in a single PostgreSQL snapshot.
       CATALOG_SQL = <<~SQL
@@ -112,7 +113,7 @@ module ValueRecord
           AND c.relname = $2::text AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
         ORDER BY a.attnum
       SQL
-      private_constant :RELATION_KINDS, :IDENTITY_KINDS, :CATALOG_SQL
+      private_constant :RELATION_KINDS, :IDENTITY_KINDS, :GENERATED_KINDS, :CATALOG_SQL
 
       def initialize(adapter, default_schema: nil)
         @adapter = adapter
@@ -178,7 +179,8 @@ module ValueRecord
       def build_column(row, primary_key, relation_kind)
         name = row["attname"].to_sym
         identity = IDENTITY_KINDS[row["attidentity"]]
-        generated = :stored if row["attgenerated"] == "s"
+        attgenerated = row["attgenerated"]
+        generated = GENERATED_KINDS.fetch(attgenerated, :generated) if attgenerated && !attgenerated.empty?
         expression = row["expression"]
         unique = (%i[view materialized_view].include?(relation_kind) ? nil : row["is_unique"] == true)
         ColumnMetadata.new(

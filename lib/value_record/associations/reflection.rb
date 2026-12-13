@@ -53,23 +53,41 @@ module ValueRecord
         {owner_key:, target_key:}.freeze
       end
 
+      NOT_FOUND = Object.new.freeze
+      private_constant :NOT_FOUND
+
       private
 
       def resolve_target
-        namespace = owner_class.name.to_s.rpartition("::").first
-        unless namespace.empty? || class_name.start_with?("::")
-          qualified = "#{namespace}::#{class_name}"
-          return Object.const_get(qualified, false) if constant_defined?(qualified)
+        if class_name.start_with?("::")
+          target = lookup_constant(Object, class_name.delete_prefix("::"))
+          return target.equal?(NOT_FOUND) ? nil : target
         end
 
-        Object.const_get(class_name, false) if constant_defined?(class_name)
+        parts = owner_class.name.to_s.split("::")
+        parts.pop
+        until parts.empty?
+          base = lookup_constant(Object, parts)
+          if base.is_a?(Module)
+            target = lookup_constant(base, class_name)
+            return target unless target.equal?(NOT_FOUND)
+          end
+          parts.pop
+        end
+
+        target = lookup_constant(Object, class_name)
+        target.equal?(NOT_FOUND) ? nil : target
       end
 
-      def constant_defined?(path)
-        Object.const_defined?(path, false)
-      rescue TypeError
-        # A constant along the path exists but cannot contain other constants.
-        false
+      def lookup_constant(base, path)
+        segments = path.is_a?(Array) ? path : path.split("::")
+        segments.reduce(base) do |namespace, part|
+          return NOT_FOUND unless namespace.is_a?(Module) && namespace.const_defined?(part, false)
+
+          namespace.const_get(part, false)
+        end
+      rescue NameError, TypeError
+        NOT_FOUND
       end
 
       def default_foreign_key

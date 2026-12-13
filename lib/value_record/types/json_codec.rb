@@ -28,6 +28,7 @@ module ValueRecord
 
     class JsonCodec < Codec
       MAX_DEPTH = 100
+      DESERIALIZE_MAX_DEPTH = 512
       FIXED_POINT_EXPONENT_LIMIT = 100
 
       module DecimalParser
@@ -42,7 +43,7 @@ module ValueRecord
         end
       end
 
-      private_constant :MAX_DEPTH, :FIXED_POINT_EXPONENT_LIMIT, :DecimalParser
+      private_constant :MAX_DEPTH, :DESERIALIZE_MAX_DEPTH, :FIXED_POINT_EXPONENT_LIMIT, :DecimalParser
 
       def initialize(type_name = :jsonb)
         super
@@ -73,7 +74,14 @@ module ValueRecord
         parsed = parse_json(value, field:)
         return JSON_NULL if parsed.nil?
 
-        cast(parsed, field:)
+        normalize_value(
+          parsed,
+          field:,
+          visiting: {}.compare_by_identity,
+          memo: {}.compare_by_identity,
+          depth: 0,
+          max_depth: DESERIALIZE_MAX_DEPTH
+        )
       end
 
       private
@@ -82,7 +90,7 @@ module ValueRecord
         text = value.encode(Encoding::UTF_8)
         raise CastError.new(type_name:, field:) unless text.valid_encoding?
 
-        JSON.parse(text, decimal_class: DecimalParser)
+        JSON.parse(text, decimal_class: DecimalParser, max_nesting: DESERIALIZE_MAX_DEPTH, allow_duplicate_key: true)
       rescue JSON::JSONError, EncodingError, ArgumentError, ::RangeError
         # Parser exceptions can echo raw JSON payloads.
         raise CastError.new(type_name:, field:), cause: nil
@@ -128,7 +136,7 @@ module ValueRecord
         "#{prefix}#{mantissa}e#{sci_exp}"
       end
 
-      def normalize_value(value, field:, visiting:, memo:, depth:)
+      def normalize_value(value, field:, visiting:, memo:, depth:, max_depth: MAX_DEPTH)
         case value
         when nil, true, false, Integer
           value
@@ -141,15 +149,15 @@ module ValueRecord
         when String
           normalize_string(value, field:)
         when Array
-          raise CastError.new(type_name:, field:) if depth >= MAX_DEPTH
+          raise CastError.new(type_name:, field:) if depth >= max_depth
 
           visit(value, visiting, memo) do
-            value.map { |item| normalize_value(item, field:, visiting:, memo:, depth: depth + 1) }.freeze
+            value.map { |item| normalize_value(item, field:, visiting:, memo:, depth: depth + 1, max_depth:) }.freeze
           end
         when Hash
-          raise CastError.new(type_name:, field:) if depth >= MAX_DEPTH
+          raise CastError.new(type_name:, field:) if depth >= max_depth
 
-          normalize_hash(value, field:, visiting:, memo:, depth:)
+          normalize_hash(value, field:, visiting:, memo:, depth:, max_depth:)
         else
           # Inside a JSON container there is no SQL NULL vs JSON null distinction.
           return nil if value.equal?(JSON_NULL)
@@ -158,14 +166,14 @@ module ValueRecord
         end
       end
 
-      def normalize_hash(hash, field:, visiting:, memo:, depth:)
+      def normalize_hash(hash, field:, visiting:, memo:, depth:, max_depth: MAX_DEPTH)
         visit(hash, visiting, memo) do
           normalized = {}
           hash.each do |raw_key, item|
             key = normalize_key(raw_key, field:)
             raise CastError.new(type_name:, field:) if normalized.key?(key)
 
-            normalized[key] = normalize_value(item, field:, visiting:, memo:, depth: depth + 1)
+            normalized[key] = normalize_value(item, field:, visiting:, memo:, depth: depth + 1, max_depth:)
           end
           normalized.freeze
         end

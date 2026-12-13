@@ -61,9 +61,11 @@ module ValueRecord
         key_schema, key_name, key_pk = key
         return false unless key_name == target_name
         return false unless all_primary_keys || key_pk == target_pk
+        return true if target_schema.nil?
+
         key_schema = nil if key_schema.is_a?(Array) && key_schema.first == :search_path
         return true if key_schema == target_schema
-        return false unless key_schema.nil? && !target_schema.nil?
+        return false unless key_schema.nil?
 
         resolved_schema.nil? || resolved_schema == target_schema
       end
@@ -110,7 +112,8 @@ module ValueRecord
         resolved_schema, name, normalized_pk = key
         resolved_schema = nil if sp_key
 
-        loop do
+        # Avoid Kernel#loop so StopIteration from a custom introspector is not swallowed.
+        while true # standard:disable Style/InfiniteLoop
           flight = nil
           owner = false
           bypass_generation = nil
