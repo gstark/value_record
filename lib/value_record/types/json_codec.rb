@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "bigdecimal"
 require "json"
 require "value_record/types/codec"
 require "value_record/types/errors"
@@ -27,7 +28,21 @@ module ValueRecord
 
     class JsonCodec < Codec
       MAX_DEPTH = 100
-      private_constant :MAX_DEPTH
+      FIXED_POINT_EXPONENT_LIMIT = 100
+
+      module DecimalParser
+        def self.new(str)
+          float = Float(str)
+          decimal = BigDecimal(str)
+          if float.finite? && BigDecimal(float.to_s) == decimal
+            float
+          else
+            decimal.freeze
+          end
+        end
+      end
+
+      private_constant :MAX_DEPTH, :FIXED_POINT_EXPONENT_LIMIT, :DecimalParser
 
       def initialize(type_name = :jsonb)
         super
@@ -44,7 +59,8 @@ module ValueRecord
         return nil if value.nil?
         return "null" if value.equal?(JSON_NULL)
 
-        JSON.generate(cast(value, field:))
+        normalized = cast(value, field:)
+        JSON.generate(prepare_json_value(normalized))
       rescue JSON::JSONError
         raise CastError.new(type_name:, field:), cause: nil
       end
@@ -66,10 +82,50 @@ module ValueRecord
         text = value.encode(Encoding::UTF_8)
         raise CastError.new(type_name:, field:) unless text.valid_encoding?
 
-        JSON.parse(text)
+        JSON.parse(text, decimal_class: DecimalParser)
       rescue JSON::JSONError, EncodingError, ArgumentError
         # Parser exceptions can echo raw JSON payloads.
         raise CastError.new(type_name:, field:), cause: nil
+      end
+
+      def prepare_json_value(value)
+        case value
+        when BigDecimal
+          JSON::Fragment.new(format_decimal(value))
+        when Array
+          copy = nil
+          value.each_with_index do |item, index|
+            prepared = prepare_json_value(item)
+            next if prepared.equal?(item)
+
+            copy ||= value.dup
+            copy[index] = prepared
+          end
+          copy || value
+        when Hash
+          copy = nil
+          value.each do |key, item|
+            prepared = prepare_json_value(item)
+            next if prepared.equal?(item)
+
+            copy ||= value.dup
+            copy[key] = prepared
+          end
+          copy || value
+        else
+          value
+        end
+      end
+
+      def format_decimal(decimal)
+        return decimal.to_s("F") if decimal.exponent.abs <= FIXED_POINT_EXPONENT_LIMIT
+
+        # Avoid O(exponent) string allocation from BigDecimal#to_s("F") on extreme exponents.
+        sign, digits, _base, exponent = decimal.split
+        prefix = sign.negative? ? "-" : ""
+        sci_exp = exponent - 1
+        mantissa = (digits.bytesize == 1) ? digits : "#{digits.getbyte(0).chr}.#{digits.byteslice(1..)}"
+        "#{prefix}#{mantissa}e#{sci_exp}"
       end
 
       def normalize_value(value, field:, visiting:, memo:, depth:)
@@ -78,6 +134,10 @@ module ValueRecord
           value
         when Float
           value.finite? ? value : raise(CastError.new(type_name:, field:))
+        when BigDecimal
+          raise CastError.new(type_name:, field:) unless value.finite?
+
+          value.frozen? ? value : value.dup.freeze
         when String
           normalize_string(value, field:)
         when Array

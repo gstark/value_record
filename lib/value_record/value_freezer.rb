@@ -190,7 +190,8 @@ module ValueRecord
 
       if left.is_a?(Array)
         if defined?(Types::ArrayCodec) && Types::ArrayCodec.dimensional_array?(left) &&
-            Types::ArrayCodec.pg_dimensions(left) != Types::ArrayCodec.pg_dimensions(right)
+            (Types::ArrayCodec.pg_dimensions(left) != Types::ArrayCodec.pg_dimensions(right) ||
+              Types::ArrayCodec.pg_lower_bounds(left) != Types::ArrayCodec.pg_lower_bounds(right))
           return false
         end
         return false unless left.length == right.length
@@ -242,8 +243,13 @@ module ValueRecord
       return [value.class, NAN_HASH_TAG].hash if nan?(value)
 
       if value.is_a?(Array)
-        dims = (defined?(Types::ArrayCodec) && Types::ArrayCodec.dimensional_array?(value)) ? Types::ArrayCodec.pg_dimensions(value) : nil
-        acc = [value.class, dims, value.length].hash
+        dims = nil
+        lower_bounds = nil
+        if defined?(Types::ArrayCodec) && Types::ArrayCodec.dimensional_array?(value)
+          dims = Types::ArrayCodec.pg_dimensions(value)
+          lower_bounds = Types::ArrayCodec.pg_lower_bounds(value)
+        end
+        acc = [value.class, dims, lower_bounds, value.length].hash
         i = 0
         len = value.length
         while i < len

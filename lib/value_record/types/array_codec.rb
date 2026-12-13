@@ -9,20 +9,30 @@ module ValueRecord
   module Types
     class ArrayCodec < Codec
       class DimensionalArray < Array
-        attr_reader :pg_dimensions
+        attr_reader :pg_dimensions, :pg_lower_bounds
 
-        def initialize(elements, pg_dimensions:)
+        def initialize(elements, pg_dimensions: nil, pg_lower_bounds: nil)
           super(ValueFreezer.freeze_copy(elements))
           @pg_dimensions = pg_dimensions
+          @pg_lower_bounds = if pg_lower_bounds.nil?
+            nil
+          elsif pg_lower_bounds.frozen?
+            pg_lower_bounds
+          else
+            pg_lower_bounds.dup.freeze
+          end
           freeze
         end
 
         def eql?(other)
-          other.instance_of?(self.class) && @pg_dimensions == other.pg_dimensions && super
+          other.instance_of?(self.class) &&
+            @pg_dimensions == other.pg_dimensions &&
+            @pg_lower_bounds == other.pg_lower_bounds &&
+            super
         end
 
         def hash
-          [self.class, @pg_dimensions, super].hash
+          [self.class, @pg_dimensions, @pg_lower_bounds, super].hash
         end
       end
 
@@ -32,6 +42,10 @@ module ValueRecord
 
       def self.pg_dimensions(value)
         value.is_a?(DimensionalArray) ? value.pg_dimensions : nil
+      end
+
+      def self.pg_lower_bounds(value)
+        value.is_a?(DimensionalArray) ? value.pg_lower_bounds : nil
       end
 
       NEEDS_QUOTING = /[{}",\\\s]/
@@ -67,22 +81,19 @@ module ValueRecord
         return nil if value.nil?
         raise CastError.new(type_name:, field:) unless value.is_a?(Array)
 
-        coerced = if json_element?
+        lower_bounds = value.is_a?(DimensionalArray) ? value.pg_lower_bounds : nil
+
+        if json_element?
           depth = effective_json_pg_depth(value)
-          cast_json_array(value, depth:, field:)
-        else
-          validate_rectangular!(value, field:)
-          map_leaves(value) { |item| cast_leaf(item, field:) }
+          coerced = cast_json_array(value, depth:, field:)
+          lower_bounds = nil if lower_bounds && lower_bounds.length != depth
+          return wrap_dimensional(coerced, pg_dimensions: depth, pg_lower_bounds: lower_bounds)
         end
 
-        if json_element? && coerced.is_a?(Array) && !coerced.empty?
-          depth = effective_json_pg_depth(value)
-          if depth > 1
-            return DimensionalArray.new(ValueFreezer.freeze_copy(coerced), pg_dimensions: depth)
-          end
-        end
-
-        ValueFreezer.freeze_copy(coerced)
+        shape = validate_rectangular!(value, field:)
+        coerced = map_leaves(value) { |item| cast_leaf(item, field:) }
+        lower_bounds = nil if lower_bounds && lower_bounds.length != shape.length
+        wrap_dimensional(coerced, pg_dimensions: nil, pg_lower_bounds: lower_bounds)
       end
 
       def serialize(value, field: nil)
@@ -95,41 +106,44 @@ module ValueRecord
       def deserialize(value, field: nil)
         return nil if value.nil?
 
-        decoded = case value
+        case value
         when Array
-          deserialize_array(value, field:)
+          lower_bounds = value.is_a?(DimensionalArray) ? value.pg_lower_bounds : nil
+          if json_element?
+            depth = effective_json_pg_depth(value)
+            decoded = deserialize_json_array(value, depth:, field:)
+            lower_bounds = nil if lower_bounds && lower_bounds.length != depth
+            return wrap_dimensional(decoded, pg_dimensions: depth, pg_lower_bounds: lower_bounds)
+          end
+
+          shape = validate_rectangular!(value, field:)
+          decoded = map_leaves(value) { |item| deserialize_leaf(item, field:) }
+          lower_bounds = nil if lower_bounds && lower_bounds.length != shape.length
+          wrap_dimensional(decoded, pg_dimensions: nil, pg_lower_bounds: lower_bounds)
         when String
-          parsed = parse_pg_array(value, field:)
+          parsed, lower_bounds = parse_pg_array(value, field:)
           validate_rectangular!(parsed, field:)
           mapped = map_leaves(parsed) { |item| deserialize_leaf(item, field:) }
-          if json_element? && !mapped.empty?
-            pg_depth = parsed_nesting_depth(parsed)
-            if pg_depth > 1
-              return DimensionalArray.new(ValueFreezer.freeze_copy(mapped), pg_dimensions: pg_depth)
-            end
-          end
-          mapped
+          pg_depth = json_element? ? parsed_nesting_depth(parsed) : nil
+          wrap_dimensional(mapped, pg_dimensions: pg_depth, pg_lower_bounds: lower_bounds)
         else
           raise CastError.new(type_name:, field:)
         end
-
-        if json_element? && value.is_a?(DimensionalArray) && value.pg_dimensions > 1 && !decoded.empty?
-          return DimensionalArray.new(ValueFreezer.freeze_copy(decoded), pg_dimensions: value.pg_dimensions)
-        end
-
-        ValueFreezer.freeze_copy(decoded)
       end
 
       private
 
-      def deserialize_array(value, field:)
-        if json_element?
-          depth = effective_json_pg_depth(value)
-          deserialize_json_array(value, depth:, field:)
-        else
-          validate_rectangular!(value, field:)
-          map_leaves(value) { |item| deserialize_leaf(item, field:) }
+      def wrap_dimensional(array, pg_dimensions:, pg_lower_bounds:)
+        return ValueFreezer.freeze_copy(array) if array.empty?
+
+        needs_dims = json_element? && !pg_dimensions.nil? &&
+          (pg_dimensions > 1 || (@dimensions && @dimensions > 1 && pg_dimensions != @dimensions))
+        if needs_dims || !pg_lower_bounds.nil?
+          stored_dims = json_element? ? pg_dimensions : nil
+          return DimensionalArray.new(array, pg_dimensions: stored_dims, pg_lower_bounds:)
         end
+
+        ValueFreezer.freeze_copy(array)
       end
 
       def json_pg_dimensions
@@ -137,7 +151,7 @@ module ValueRecord
       end
 
       def effective_json_pg_depth(array)
-        return array.pg_dimensions if array.is_a?(DimensionalArray) && array.pg_dimensions > 1
+        return array.pg_dimensions if array.is_a?(DimensionalArray) && !array.pg_dimensions.nil?
 
         json_pg_dimensions
       end
@@ -244,10 +258,23 @@ module ValueRecord
         memo[array] = array.map { |item| item.is_a?(Array) ? map_leaves(item, memo, &block) : yield(item) }
       end
 
-      def encode_array(array, field:, pg_depth: json_element? ? effective_json_pg_depth(array) : nil)
+      def encode_array(array, field:)
+        pg_depth = json_element? ? effective_json_pg_depth(array) : nil
+        body = encode_elements(array, field:, pg_depth:)
+        lower_bounds = array.is_a?(DimensionalArray) ? array.pg_lower_bounds : nil
+        return body if lower_bounds.nil? || array.empty?
+
+        "#{format_dimension_prefix(array, lower_bounds)}#{body}"
+      rescue RangeError
+        raise RangeError.new(type_name:, field:), cause: nil
+      rescue CastError
+        raise CastError.new(type_name:, field:), cause: nil
+      end
+
+      def encode_elements(array, field:, pg_depth:)
         elements = array.map do |item|
           if item.is_a?(Array) && (pg_depth.nil? || pg_depth > 1)
-            encode_array(item, field:, pg_depth: pg_depth ? pg_depth - 1 : nil)
+            encode_elements(item, field:, pg_depth: pg_depth ? pg_depth - 1 : nil)
           elsif item.nil?
             "NULL"
           else
@@ -257,10 +284,16 @@ module ValueRecord
         end
 
         "{#{elements.join(",")}}"
-      rescue RangeError
-        raise RangeError.new(type_name:, field:), cause: nil
-      rescue CastError
-        raise CastError.new(type_name:, field:), cause: nil
+      end
+
+      def format_dimension_prefix(array, lower_bounds)
+        current = array
+        parts = lower_bounds.map do |low|
+          high = low + current.length - 1
+          current = current.first
+          "[#{low}:#{high}]"
+        end
+        "#{parts.join}="
       end
 
       def quote_element(encoded)
@@ -273,7 +306,7 @@ module ValueRecord
       end
 
       def validate_rectangular!(array, field:)
-        return if array.empty?
+        return [] if array.empty?
 
         measure_shape(array, field:, visiting: {}.compare_by_identity, memo: {}.compare_by_identity)
       end
@@ -318,6 +351,10 @@ module ValueRecord
       class Parser
         WHITESPACE = /[ \t\n\r\v\f]+/
         DIMENSION_PREFIX = /(?:\[[+-]?\d+:[+-]?\d+\])+[ \t\n\r\v\f]*=/
+        BOUND_PAIR = /\[([+-]?\d+):([+-]?\d+)\]/
+        PG_INT32_MIN = -2_147_483_648
+        PG_INT32_MAX = 2_147_483_647
+        MAX_BOUND_DIGITS = 100
         QUOTED_RUN = /[^"\\]+/
         UNQUOTED_RUN = /[^,}"{\\ \t\n\r\v\f]+/
 
@@ -329,17 +366,61 @@ module ValueRecord
 
         def parse
           skip_whitespace
-          if @scanner.skip(DIMENSION_PREFIX)
-            skip_whitespace
-          end
+          bounds = parse_dimension_prefix
+          skip_whitespace if bounds
           fail_parse! unless @scanner.peek(1) == "{"
           result = parse_array(depth: 1)
           skip_whitespace
           fail_parse! unless @scanner.eos?
-          all_empty_arrays?(result) ? [] : result
+          if all_empty_arrays?(result)
+            fail_parse! if bounds
+            return [[], nil]
+          end
+
+          lower_bounds = validate_bounds!(result, bounds)
+          [result, lower_bounds]
         end
 
         private
+
+        def parse_dimension_prefix
+          prefix = @scanner.scan(DIMENSION_PREFIX)
+          return nil unless prefix
+
+          prefix.scan(BOUND_PAIR).map do |low_str, high_str|
+            fail_parse! if low_str.bytesize > MAX_BOUND_DIGITS || high_str.bytesize > MAX_BOUND_DIGITS
+
+            low = low_str.to_i
+            high = high_str.to_i
+            unless low.between?(PG_INT32_MIN, PG_INT32_MAX) && high.between?(PG_INT32_MIN, PG_INT32_MAX)
+              fail_parse!
+            end
+            [low, high]
+          end
+        end
+
+        def validate_bounds!(result, bounds)
+          return nil unless bounds
+
+          shape = []
+          current = result
+          while current.is_a?(Array)
+            shape << current.length
+            break if current.empty?
+
+            current = current.first
+          end
+
+          fail_parse! unless bounds.length == shape.length
+
+          lower_bounds = []
+          bounds.each_with_index do |(low, high), index|
+            fail_parse! unless high - low + 1 == shape[index]
+            lower_bounds << low
+          end
+
+          lower_bounds.freeze if lower_bounds.any? { |low| low != 1 }
+        end
 
         def all_empty_arrays?(value)
           return false unless value.is_a?(Array)
