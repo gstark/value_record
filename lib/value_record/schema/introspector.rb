@@ -36,12 +36,19 @@ module ValueRecord
                    FROM pg_catalog.pg_index idx
                    WHERE idx.indrelid = c.oid
                      AND idx.indisunique
+                     AND idx.indimmediate
                      AND idx.indisvalid
                      AND idx.indisready
                      AND idx.indpred IS NULL
                      AND idx.indexprs IS NULL
                      AND idx.indnkeyatts = 1
                      AND idx.indkey[0] = a.attnum
+                     AND (idx.indcollation[0] = 0 OR idx.indcollation[0] = a.attcollation)
+                     AND EXISTS (
+                       SELECT 1
+                       FROM pg_catalog.pg_opclass opc
+                       WHERE opc.oid = idx.indclass[0] AND opc.opcdefault
+                     )
                  )
                ) AS is_unique
         FROM pg_catalog.pg_class c

@@ -82,11 +82,13 @@ module ValueRecord
       end
 
       def with_single_row_guard(&block)
-        if primary_key_not_unique? && adapter.respond_to?(:transaction)
-          adapter.transaction(requires_new: true, &block)
-        else
-          yield
+        return yield unless primary_key_not_unique?
+
+        unless adapter.respond_to?(:transaction)
+          raise ConfigurationError, "Single-row writes on a non-unique primary key require an adapter supporting #transaction"
         end
+
+        adapter.transaction(requires_new: true, &block)
       end
 
       def snapshot_conditions

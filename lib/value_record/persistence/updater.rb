@@ -40,12 +40,14 @@ module ValueRecord
         raise MissingPrimaryKeyError, "Primary key is not defined for #{@model}" unless @model.primary_key
 
         target = InsertTarget.new(@model, snapshot: record)
+        reject_primary_key_edit!(record_changes, target.primary_key!)
         where = target.snapshot_conditions
         assignments = record_changes.to_h do |name, (_, value)|
           [name, target.bind(name, value)]
         end
         if (column = target.locking_column)
-          assignments[column] = target.bind(column, where.fetch(column).value + 1)
+          version = Integer(where.fetch(column).value_for_database.to_s, 10)
+          assignments[column] = target.bind(column, version + 1)
         end
         compiled = Arel::WriteCompiler.compile_update(
           table: target.table_name,
@@ -76,9 +78,7 @@ module ValueRecord
 
         target = InsertTarget.new(@model)
         pk = target.primary_key!
-        if normalized.key?(pk)
-          raise ImmutablePrimaryKeyError, "cannot change primary key #{pk.inspect} on #{@model}"
-        end
+        reject_primary_key_edit!(normalized, pk)
 
         pk_bind = target.bind(pk, id, assignment: false)
         raise ArgumentError, "Primary key cannot be nil for #{@model}" if pk_bind.value.nil?
@@ -118,6 +118,12 @@ module ValueRecord
         manager.ast.values << Arel.sql("#{version} = #{source}.#{version} + 1")
         manager.where(table[pk].eq(Arel::Nodes::BindParam.new(pk_bind)))
         Arel::Compiler.compile(manager.returning(STAR))
+      end
+
+      def reject_primary_key_edit!(attributes, pk)
+        if attributes.key?(pk)
+          raise ImmutablePrimaryKeyError, "cannot change primary key #{pk.inspect} on #{@model}"
+        end
       end
 
       def reject_version_edit!(attributes)
