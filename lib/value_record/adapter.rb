@@ -546,6 +546,13 @@ module ValueRecord
         raise ConnectionClosedError, "Connection is closed"
       end
 
+      # A dead socket would make COMMIT a silent no-op, and the server has
+      # already rolled the work back, so success must never be reported.
+      if connection_disconnected?(connection)
+        mark_vr_transaction_state(connection, nil) unless savepoint
+        raise ConnectionClosedError, "Connection closed before transaction could commit"
+      end
+
       if transaction_aborted_on_connection?(connection)
         if savepoint
           execute_transaction_control_on(connection, "ROLLBACK TO SAVEPOINT #{savepoint}")
@@ -600,10 +607,10 @@ module ValueRecord
 
     def rollback_transaction(stack, connection, savepoint, preserve_error:)
       if savepoint
-        execute_transaction_control_on(connection, "ROLLBACK TO SAVEPOINT #{savepoint}")
-        execute_transaction_control_on(connection, "RELEASE SAVEPOINT #{savepoint}")
+        execute_transaction_control_on(connection, "ROLLBACK TO SAVEPOINT #{savepoint}", allow_disconnected: true)
+        execute_transaction_control_on(connection, "RELEASE SAVEPOINT #{savepoint}", allow_disconnected: true)
       else
-        execute_transaction_control_on(connection, "ROLLBACK")
+        execute_transaction_control_on(connection, "ROLLBACK", allow_disconnected: true)
       end
     rescue
       if savepoint && (parent = stack.last)
@@ -626,8 +633,14 @@ module ValueRecord
       end
     end
 
-    def execute_transaction_control_on(connection, sql)
-      return nil if connection.respond_to?(:finished?) && connection.finished?
+    # PostgreSQL rolls back on disconnect, so only a rollback can treat a
+    # closed connection as done; anything else would hide lost work.
+    def execute_transaction_control_on(connection, sql, allow_disconnected: false)
+      if connection_disconnected?(connection)
+        return nil if allow_disconnected
+
+        raise ConnectionClosedError, "Connection is closed"
+      end
 
       if @instrumentation.has_subscribers? && !closed?
         return execute_raw(sql, category: :transaction) do |result|
@@ -645,6 +658,11 @@ module ValueRecord
     ensure
       result&.clear
       diagnostics&.clear unless diagnostics.equal?(result)
+    end
+
+    def connection_disconnected?(connection)
+      (connection.respond_to?(:finished?) && connection.finished?) ||
+        (connection.respond_to?(:closed?) && connection.closed?)
     end
 
     def extract_result(result)
