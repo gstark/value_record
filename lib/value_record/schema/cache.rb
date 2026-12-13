@@ -8,12 +8,73 @@ module ValueRecord
       Flight = Struct.new(:condition, :generation, :done, :completed, :value, :error, :owner_id, :owner_ref)
       private_constant :Flight
 
-      def self.for_adapter(adapter, default_schema: nil)
-        new(Introspector.new(adapter, default_schema:), default_schema:)
+      # Per-transaction-frame overlay so uncommitted DDL metadata is isolated to the
+      # active transaction/savepoint and never leaks into the process-wide cache.
+      class TxOverlay
+        attr_reader :entries, :invalidations, :cleared
+
+        def initialize
+          @entries = {}
+          @invalidations = []
+          @cleared = false
+        end
+
+        def store(key, metadata)
+          @entries[key] = metadata
+        end
+
+        def invalidate(target_schema, target_name, all_primary_keys, target_pk)
+          @entries.delete_if do |key, metadata|
+            Cache.key_matches?(key, target_schema, target_name, all_primary_keys, target_pk, resolved_schema: metadata.schema)
+          end
+          @invalidations << [target_schema, target_name, all_primary_keys, target_pk]
+        end
+
+        def clear!
+          @entries.clear
+          @invalidations.clear
+          @cleared = true
+        end
+
+        def invalidated?(key, resolved_schema: nil)
+          return true if @cleared
+
+          @invalidations.any? do |target_schema, target_name, all_primary_keys, target_pk|
+            Cache.key_matches?(key, target_schema, target_name, all_primary_keys, target_pk, resolved_schema:)
+          end
+        end
+
+        def merge_from!(child)
+          if child.cleared
+            clear!
+          else
+            child.invalidations.each do |target_schema, target_name, all_primary_keys, target_pk|
+              invalidate(target_schema, target_name, all_primary_keys, target_pk)
+            end
+          end
+          @entries.merge!(child.entries)
+        end
+      end
+      private_constant :TxOverlay
+
+      def self.key_matches?(key, target_schema, target_name, all_primary_keys, target_pk, resolved_schema: nil)
+        key_schema, key_name, key_pk = key
+        return false unless key_name == target_name
+        return false unless all_primary_keys || key_pk == target_pk
+        key_schema = nil if key_schema.is_a?(Array) && key_schema.first == :search_path
+        return true if key_schema == target_schema
+        return false unless key_schema.nil? && !target_schema.nil?
+
+        resolved_schema.nil? || resolved_schema == target_schema
       end
 
-      def initialize(introspector, default_schema: nil)
+      def self.for_adapter(adapter, default_schema: nil)
+        new(Introspector.new(adapter, default_schema:), default_schema:, adapter:)
+      end
+
+      def initialize(introspector, default_schema: nil, adapter: nil)
         @introspector = introspector
+        @adapter = adapter || (introspector.instance_variable_get(:@adapter) if introspector.instance_variable_defined?(:@adapter))
         @default_schema = -default_schema.to_s unless default_schema.nil?
         @entries = {}
         @fast_entries = {}
@@ -25,7 +86,8 @@ module ValueRecord
 
       def fetch(table_name, schema: nil, primary_key: nil)
         sp_key = current_search_path_key(table_name, schema)
-        if sp_key.nil? && schema.nil? && primary_key.nil?
+        tx_stack = active_transaction_stack
+        if tx_stack.nil? && sp_key.nil? && schema.nil? && primary_key.nil?
           fast_key = table_name.is_a?(Symbol) ? table_name.name : table_name
           if fast_key.is_a?(String)
             hit = @mutex.synchronize do
@@ -37,6 +99,8 @@ module ValueRecord
         end
 
         key = normalize_key(table_name, schema, primary_key, sp_key)
+        return fetch_in_transaction(tx_stack, key, sp_key) if tx_stack
+
         hit = @mutex.synchronize do
           reset_on_fork!
           @entries[key]
@@ -105,9 +169,19 @@ module ValueRecord
       end
 
       def cached?(table_name, schema: nil, primary_key: nil)
-        return false if @mutex.synchronize { @entries.empty? }
+        tx_stack = active_transaction_stack
+        if tx_stack.nil?
+          return false if @mutex.synchronize { @entries.empty? }
+
+          key = normalize_key(table_name, schema, primary_key, current_search_path_key(table_name, schema))
+          return @mutex.synchronize { @entries.key?(key) }
+        end
 
         key = normalize_key(table_name, schema, primary_key, current_search_path_key(table_name, schema))
+        tx_hit, tx_invalidated = lookup_in_transaction(tx_stack, key)
+        return true if tx_hit
+        return false if tx_invalidated
+
         @mutex.synchronize { @entries.key?(key) }
       end
 
@@ -116,10 +190,14 @@ module ValueRecord
         all_primary_keys = primary_key.equal?(:all)
         target_pk = normalize_primary_key(primary_key) unless all_primary_keys
 
+        if (tx_stack = active_transaction_stack)
+          overlay_for(tx_stack.last).invalidate(target_schema, target_name, all_primary_keys, target_pk)
+        end
+
         @mutex.synchronize do
           @generation += 1
           @entries.delete_if do |key, metadata|
-            if key_matches?(key, target_schema, target_name, all_primary_keys, target_pk, resolved_schema: metadata.schema)
+            if self.class.key_matches?(key, target_schema, target_name, all_primary_keys, target_pk, resolved_schema: metadata.schema)
               key_schema, key_name, key_pk = key
               @fast_entries.delete(key_name) if key_pk.nil? && key_schema == @default_schema
               true
@@ -128,7 +206,7 @@ module ValueRecord
             end
           end
           @in_flight.delete_if do |key, _|
-            key_matches?(key, target_schema, target_name, all_primary_keys, target_pk)
+            self.class.key_matches?(key, target_schema, target_name, all_primary_keys, target_pk)
           end
         end
 
@@ -141,6 +219,10 @@ module ValueRecord
       end
 
       def clear!
+        if (tx_stack = active_transaction_stack)
+          overlay_for(tx_stack.last).clear!
+        end
+
         @mutex.synchronize do
           @entries.clear
           @fast_entries.clear
@@ -156,6 +238,51 @@ module ValueRecord
       end
 
       private
+
+      def active_transaction_stack
+        return nil unless defined?(ValueRecord::Adapter) && @adapter.is_a?(ValueRecord::Adapter)
+
+        @adapter.transaction_schema_cache_stack
+      end
+
+      def overlay_for(frame)
+        overlays = (frame.schema_cache_entries ||= {})
+        overlays[object_id] ||= TxOverlay.new
+      end
+
+      def lookup_in_transaction(tx_stack, key)
+        cache_id = object_id
+        tx_stack.reverse_each do |frame|
+          overlays = frame.schema_cache_entries
+          next unless overlays
+
+          overlay = overlays[cache_id]
+          next unless overlay
+
+          return [overlay.entries[key], false] if overlay.entries.key?(key)
+          return [nil, true] if overlay.invalidated?(key)
+        end
+        [nil, false]
+      end
+
+      def fetch_in_transaction(tx_stack, key, sp_key)
+        tx_hit, tx_invalidated = lookup_in_transaction(tx_stack, key)
+        return tx_hit if tx_hit
+
+        unless tx_invalidated
+          hit = @mutex.synchronize do
+            reset_on_fork!
+            @entries[key]
+          end
+          return hit if hit
+        end
+
+        resolved_schema, name, normalized_pk = key
+        resolved_schema = nil if sp_key
+        metadata = @introspector.inspect_table(name, schema: resolved_schema, primary_key: normalized_pk)
+        overlay_for(tx_stack.last).store(key, metadata)
+        metadata
+      end
 
       def reset_on_fork!
         return if @pid == Process.pid
@@ -209,17 +336,6 @@ module ValueRecord
             flight.condition.broadcast
           end
         end
-      end
-
-      def key_matches?(key, target_schema, target_name, all_primary_keys, target_pk, resolved_schema: nil)
-        key_schema, key_name, key_pk = key
-        return false unless key_name == target_name
-        return false unless all_primary_keys || key_pk == target_pk
-        key_schema = nil if key_schema.is_a?(Array) && key_schema.first == :search_path
-        return true if key_schema == target_schema
-        return false unless key_schema.nil? && !target_schema.nil?
-
-        resolved_schema.nil? || resolved_schema == target_schema
       end
 
       def current_search_path_key(table_name, schema)

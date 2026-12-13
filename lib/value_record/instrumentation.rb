@@ -76,11 +76,14 @@ module ValueRecord
 
       def instrument(sql, bind_count, category)
         started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        completed = false
         result = yield
+        completed = true
+        result
       ensure
         duration_ms = (Process.clock_gettime(Process::CLOCK_MONOTONIC) - started) * 1000
         # A successful ROLLBACK can run while the original exception is still active.
-        error = $! unless result
+        error = $! unless completed
         emit_query_event(sql, bind_count, category, duration_ms, result&.affected_rows, error)
       end
 

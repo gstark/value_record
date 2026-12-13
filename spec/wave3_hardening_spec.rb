@@ -62,19 +62,17 @@ RSpec.describe "Wave 3 council audit hardening regressions" do
       adapter1.transaction do
         m1.create!(label: "from_a1_before")
 
-        build_abandoned = lambda do
-          enum = Enumerator.new do |y|
-            adapter2.provider.with_connection do
-              y << :held_by_a2
-            end
+        # Under shared per-connection BorrowedLock + strict Fiber isolation, a child Fiber
+        # using a second adapter on the same PG::Connection is rejected immediately rather
+        # than entering concurrently or rolling back adapter1's live transaction.
+        enum = Enumerator.new do |y|
+          adapter2.provider.with_connection do
+            y << :held_by_a2
           end
-          expect(enum.next).to eq(:held_by_a2)
-          nil
         end
-        build_abandoned.call
-        5.times { GC.start }
+        expect { enum.next }.to raise_error(ValueRecord::ConnectionError)
 
-        # Reaping adapter2's dead Fiber must NOT rollback adapter1's live transaction!
+        # Same-Fiber access via adapter2 still works cleanly inside adapter1's live transaction.
         m2.where(label: "from_a1_before").count
         m1.create!(label: "from_a1_after")
       end

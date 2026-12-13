@@ -8,8 +8,9 @@ module ValueRecord
     EMPTY_BINDS = [].freeze
     SPECIAL_FLOATS = {"Infinity" => Float::INFINITY, "-Infinity" => -Float::INFINITY, "NaN" => Float::NAN}.freeze
     SEARCH_PATH_SQL_PATTERN = /\b(?:search_path|reset\s+all|discard\s+all)\b/i
-    Transaction = Struct.new(:rollback_only, :savepoint_count, :connection, :pid, :thread, :search_path_touched)
-    TxMarker = Data.define(:frame_ref, :provider_id)
+    Transaction = Struct.new(:rollback_only, :savepoint_count, :connection, :pid, :thread, :search_path_touched,
+      :backend_pid, :schema_cache_entries)
+    TxMarker = Data.define(:frame_ref, :provider_id, :poisoned)
     private_constant :TxMarker
     SAVEPOINT_MUTEX = Mutex.new
     @next_savepoint_id = 0
@@ -275,6 +276,10 @@ module ValueRecord
       transaction_stack&.size || 0
     end
 
+    def transaction_schema_cache_stack
+      transaction_stack
+    end
+
     # Joined blocks share a rollback decision. A joined Rollback returns nil
     # immediately, but the enclosing transaction rolls back when it exits.
     def transaction(requires_new: false, isolation: nil, &block)
@@ -482,7 +487,7 @@ module ValueRecord
 
       if !connection.frozen? && connection.instance_variable_defined?(:@vr_tx_marker)
         marker = connection.instance_variable_get(:@vr_tx_marker)
-        if marker && !marker.frame_ref.weakref_alive?
+        if marker && (marker.poisoned || !marker.frame_ref&.weakref_alive?)
           rollback_leaked_vr_transaction!(connection)
           return false
         end
@@ -494,19 +499,83 @@ module ValueRecord
     def mark_vr_transaction_state(connection, frame)
       return if connection.nil? || connection.frozen?
 
-      marker = frame ? TxMarker.new(frame_ref: WeakRef.new(frame), provider_id: @provider.object_id) : nil
+      marker = frame ? TxMarker.new(frame_ref: WeakRef.new(frame), provider_id: @provider.object_id, poisoned: false) : nil
       connection.instance_variable_set(:@vr_tx_marker, marker)
     end
 
-    def rollback_leaked_vr_transaction!(connection)
+    def mark_vr_transaction_poisoned(connection)
+      return if connection.nil? || connection.frozen?
+
+      marker = TxMarker.new(frame_ref: nil, provider_id: @provider.object_id, poisoned: true)
+      connection.instance_variable_set(:@vr_tx_marker, marker)
+    end
+
+    def clear_or_poison_vr_transaction_state(connection)
+      if connection_in_transaction?(connection)
+        mark_vr_transaction_poisoned(connection)
+      else
+        mark_vr_transaction_state(connection, nil)
+      end
+    end
+
+    def connection_in_transaction?(connection)
+      return false unless defined?(::PG::PQTRANS_INTRANS) && defined?(::PG::PQTRANS_INERROR)
+      return false if connection_disconnected?(connection)
+      return false unless connection.respond_to?(:transaction_status)
+
       status = connection.transaction_status
-      if status == ::PG::PQTRANS_INTRANS || status == ::PG::PQTRANS_INERROR
+      status == ::PG::PQTRANS_INTRANS || status == ::PG::PQTRANS_INERROR
+    rescue ::PG::Error
+      false
+    end
+
+    def connection_backend_pid(connection)
+      return nil unless defined?(::PG::Connection) && connection.instance_of?(::PG::Connection)
+      return nil if connection_disconnected?(connection)
+
+      connection.backend_pid
+    rescue ::PG::Error
+      nil
+    end
+
+    def transaction_lost_on_connection?(connection, frame)
+      return false if connection_disconnected?(connection)
+
+      if defined?(::PG::PQTRANS_IDLE) && connection.respond_to?(:transaction_status) &&
+          connection.transaction_status == ::PG::PQTRANS_IDLE
+        return true
+      end
+
+      if frame&.backend_pid && defined?(::PG::Connection) && connection.instance_of?(::PG::Connection)
+        return connection.backend_pid != frame.backend_pid
+      end
+
+      false
+    rescue ::PG::Error
+      false
+    end
+
+    def rollback_leaked_vr_transaction!(connection)
+      if connection_in_transaction?(connection)
         connection.exec("ROLLBACK")&.clear
       end
     rescue ::PG::Error
-      nil
+      raise TransactionError, "Previous PostgreSQL transaction could not be rolled back"
     ensure
-      mark_vr_transaction_state(connection, nil)
+      clear_or_poison_vr_transaction_state(connection)
+    end
+
+    def merge_savepoint_schema_cache(frame, parent)
+      return unless parent && frame.schema_cache_entries
+
+      parent_entries = (parent.schema_cache_entries ||= {})
+      frame.schema_cache_entries.each do |cache_id, child_overlay|
+        if (parent_overlay = parent_entries[cache_id])
+          parent_overlay.merge_from!(child_overlay)
+        else
+          parent_entries[cache_id] = child_overlay
+        end
+      end
     end
 
     def join_transaction(stack)
@@ -523,20 +592,29 @@ module ValueRecord
 
     def run_transaction(stack, connection:, savepoint: nil, isolation: nil)
       tx_pid = Process.pid
-      execute_transaction_control(savepoint ? "SAVEPOINT #{savepoint}" : BEGIN_SQL.fetch(isolation))
-      frame = Transaction.new(false, 0, connection, tx_pid, Thread.current, false)
-      mark_vr_transaction_state(connection, frame) unless savepoint
-      stack.push(frame)
+      ensure_float_precision(connection) unless savepoint
+      started = false
+      pushed = false
+      frame = nil
+      commit = nil
       begin
+        execute_transaction_control(savepoint ? "SAVEPOINT #{savepoint}" : BEGIN_SQL.fetch(isolation)) do
+          started = true
+          backend_pid = connection_backend_pid(connection)
+          frame = Transaction.new(false, 0, connection, tx_pid, Thread.current, false, backend_pid, nil)
+          mark_vr_transaction_state(connection, frame) unless savepoint
+          stack.push(frame)
+          pushed = true
+        end
         value = yield
         commit = !frame.rollback_only
       rescue Rollback
         commit = false
       ensure
-        stack.pop
+        stack.pop if pushed
         # Only normal completion can commit. Exceptions and nonlocal exits
         # must also unwind savepoints and borrowed connections.
-        unless commit
+        if started && !commit
           if tx_pid == Process.pid
             rollback_transaction(stack, connection, savepoint, preserve_error: commit.nil? && $!)
             flush_prepared_deallocations(connection) unless savepoint
@@ -562,6 +640,12 @@ module ValueRecord
         raise ConnectionClosedError, "Connection closed before transaction could commit"
       end
 
+      if transaction_lost_on_connection?(connection, frame)
+        mark_vr_transaction_state(connection, nil) unless savepoint
+        raise TransactionError,
+          savepoint ? "PostgreSQL transaction was lost before RELEASE SAVEPOINT" : "PostgreSQL transaction was lost before COMMIT"
+      end
+
       if transaction_aborted_on_connection?(connection)
         if savepoint
           execute_transaction_control_on(connection, "ROLLBACK TO SAVEPOINT #{savepoint}")
@@ -569,8 +653,11 @@ module ValueRecord
           raise TransactionError, "PostgreSQL savepoint was aborted and rolled back"
         end
 
-        execute_transaction_control_on(connection, "ROLLBACK")
-        mark_vr_transaction_state(connection, nil)
+        begin
+          execute_transaction_control_on(connection, "ROLLBACK")
+        ensure
+          clear_or_poison_vr_transaction_state(connection)
+        end
         flush_prepared_deallocations(connection)
         raise TransactionError, "PostgreSQL transaction was aborted and rolled back"
       end
@@ -581,12 +668,17 @@ module ValueRecord
         safe = error.class.new(error.message, sqlstate: error.sqlstate, constraint_name: error.constraint_name)
         raise safe, cause: nil
       ensure
-        mark_vr_transaction_state(connection, nil) unless savepoint
+        clear_or_poison_vr_transaction_state(connection) unless savepoint
       end
       flush_prepared_deallocations(connection) unless savepoint
-      if !savepoint && cmd_status == "ROLLBACK"
-        raise TransactionError, "PostgreSQL transaction was aborted and rolled back"
+      if !savepoint && !cmd_status.nil? && cmd_status != "COMMIT"
+        if cmd_status == "ROLLBACK"
+          raise TransactionError, "PostgreSQL transaction was aborted and rolled back"
+        end
+
+        raise TransactionError, "PostgreSQL transaction was lost before COMMIT"
       end
+      merge_savepoint_schema_cache(frame, stack.last) if savepoint && frame.schema_cache_entries
 
       value
     ensure
@@ -627,24 +719,25 @@ module ValueRecord
       end
       raise unless preserve_error
     ensure
-      mark_vr_transaction_state(connection, nil) unless savepoint
+      clear_or_poison_vr_transaction_state(connection) unless savepoint
     end
 
-    def execute_transaction_control(sql)
+    def execute_transaction_control(sql, &on_executed)
       if @instrumentation.has_subscribers?
         return execute_raw(sql, category: :transaction) do |result|
+          on_executed&.call
           result.respond_to?(:cmd_status) ? result.cmd_status : nil
         end
       end
 
       with_connection do |connection|
-        execute_transaction_control_on(connection, sql)
+        execute_transaction_control_on(connection, sql, &on_executed)
       end
     end
 
     # PostgreSQL rolls back on disconnect, so only a rollback can treat a
     # closed connection as done; anything else would hide lost work.
-    def execute_transaction_control_on(connection, sql, allow_disconnected: false)
+    def execute_transaction_control_on(connection, sql, allow_disconnected: false, &on_executed)
       if connection_disconnected?(connection)
         return nil if allow_disconnected
 
@@ -653,11 +746,13 @@ module ValueRecord
 
       if @instrumentation.has_subscribers? && !closed?
         return execute_raw(sql, category: :transaction) do |result|
+          on_executed&.call
           result.respond_to?(:cmd_status) ? result.cmd_status : nil
         end
       end
 
       result = connection.exec_params(sql, EMPTY_BINDS)
+      on_executed&.call
       result.respond_to?(:cmd_status) ? result.cmd_status : nil
     rescue => error
       raise unless defined?(PG::Error) && error.is_a?(PG::Error)
@@ -760,13 +855,21 @@ module ValueRecord
       when nil then return nil
       when true then "t"
       when false then "f"
-      when Complex
-        raise TypeError, "cannot encode Complex value"
+      when String then value.to_s
+      when Integer, Float then value.to_s
       when Rational
         encode_rational(value)
       when Time
         value.getutc.strftime("%Y-%m-%dT%H:%M:%S.%6NZ")
-      else value.to_s
+      else
+        if defined?(::BigDecimal) && ::BigDecimal === value
+          value.to_s
+        elsif defined?(::Date) && ::Date === value
+          value.to_s
+        else
+          klass = Kernel.instance_method(:class).bind_call(value)
+          raise TypeError, "cannot encode #{klass} value"
+        end
       end
       return encoded unless wire_encoding && !encoded.ascii_only?
 
