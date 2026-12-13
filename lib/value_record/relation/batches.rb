@@ -14,7 +14,7 @@ module ValueRecord
     # (PostgreSQL REPEATABLE READ).
     module Batches
       KEY_TYPES = %w[int2 int4 int8 smallint integer bigint numeric decimal float4 float8
-        text varchar bpchar uuid date timestamp timestamptz].freeze
+        text varchar bpchar citext name uuid date timestamp timestamptz].freeze
       private_constant :KEY_TYPES
 
       def find_each(start: nil, finish: nil, batch_size: 1000, order: :asc, &block)

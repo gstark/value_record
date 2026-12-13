@@ -13,7 +13,15 @@ module ValueRecord
       # Keep the relation, columns and constraint in a single PostgreSQL snapshot.
       CATALOG_SQL = <<~SQL
         SELECT n.nspname, c.relname, c.relkind, c.oid::bigint AS table_oid, a.attname, a.attnum,
-               a.atttypid::bigint AS oid, a.atttypmod, a.attndims, t.typname,
+               COALESCE(base_t.oid, a.atttypid)::bigint AS oid,
+               COALESCE(
+                 NULLIF(a.atttypmod, -1),
+                 NULLIF(base_t.domain_typmod, -1),
+                 NULLIF(elem_t.domain_typmod, -1),
+                 -1
+               ) AS atttypmod,
+               GREATEST(a.attndims, COALESCE(base_t.domain_ndims, 0)) AS attndims,
+               COALESCE(elem_arr.typname, base_t.typname, t.typname) AS typname,
                pg_catalog.format_type(a.atttypid, a.atttypmod) AS sql_type,
                pg_catalog.format_type(a.atttypid, -1) AS base_sql_type,
                NOT a.attnotnull AS nullable, a.attidentity, a.attgenerated,
@@ -56,6 +64,46 @@ module ValueRecord
         LEFT JOIN pg_catalog.pg_attribute a
           ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped
         LEFT JOIN pg_catalog.pg_type t ON t.oid = a.atttypid
+        LEFT JOIN LATERAL (
+          WITH RECURSIVE domain_chain AS (
+            SELECT t.oid, t.typname, t.typbasetype, t.typelem,
+                   t.typtypmod AS domain_typmod, t.typndims AS domain_ndims
+            WHERE t.oid IS NOT NULL
+            UNION ALL
+            SELECT pt.oid, pt.typname, pt.typbasetype, pt.typelem,
+                   CASE WHEN domain_chain.domain_typmod <> -1 THEN domain_chain.domain_typmod ELSE pt.typtypmod END,
+                   CASE WHEN domain_chain.domain_ndims > 0 THEN domain_chain.domain_ndims ELSE pt.typndims END
+            FROM domain_chain
+            JOIN pg_catalog.pg_type pt ON pt.oid = domain_chain.typbasetype
+            WHERE domain_chain.typbasetype <> 0
+          )
+          SELECT oid, typname, typelem, domain_typmod, domain_ndims
+          FROM domain_chain
+          WHERE typbasetype = 0
+          LIMIT 1
+        ) base_t ON TRUE
+        LEFT JOIN pg_catalog.pg_type raw_elem
+          ON base_t.typelem <> 0 AND raw_elem.oid = base_t.typelem
+          AND raw_elem.typtype = 'd' AND raw_elem.typarray = base_t.oid
+        LEFT JOIN LATERAL (
+          WITH RECURSIVE elem_chain AS (
+            SELECT raw_elem.oid, raw_elem.typbasetype, raw_elem.typarray,
+                   raw_elem.typtypmod AS domain_typmod
+            WHERE raw_elem.oid IS NOT NULL
+            UNION ALL
+            SELECT pt.oid, pt.typbasetype, pt.typarray,
+                   CASE WHEN elem_chain.domain_typmod <> -1 THEN elem_chain.domain_typmod ELSE pt.typtypmod END
+            FROM elem_chain
+            JOIN pg_catalog.pg_type pt ON pt.oid = elem_chain.typbasetype
+            WHERE elem_chain.typbasetype <> 0
+          )
+          SELECT typarray, domain_typmod
+          FROM elem_chain
+          WHERE typbasetype = 0
+          LIMIT 1
+        ) elem_t ON TRUE
+        LEFT JOIN pg_catalog.pg_type elem_arr
+          ON elem_t.typarray <> 0 AND elem_arr.oid = elem_t.typarray
         LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid = c.oid AND d.adnum = a.attnum
         LEFT JOIN pg_catalog.pg_constraint k ON k.conrelid = c.oid AND k.contype = 'p'
         LEFT JOIN pg_catalog.unnest(k.conkey) WITH ORDINALITY AS pk(attnum, ordinality) ON pk.attnum = a.attnum
