@@ -11,13 +11,18 @@ module ValueRecord
       include BulkMutations
 
       SQL_FRAGMENT_PATTERN = /[=<>()!;`]|--|\*\/|\/\*|\s+(?:AND|OR|IS|NOT|IN|LIKE|ILIKE|BETWEEN|EXISTS|SELECT|UNION)\s+/i
-      private_constant :SQL_FRAGMENT_PATTERN
+      NAN_KEY_SENTINEL = Object.new.freeze
+      private_constant :SQL_FRAGMENT_PATTERN, :NAN_KEY_SENTINEL
 
       def find(*ids)
         raise_missing_primary_key! if explicitly_keyless_model?
 
         if ids.length == 1
           id = ids[0]
+          case id
+          when Range, Relation, Hash, Arel::SelectManager, Arel::Nodes::Node, Arel::Nodes::SqlLiteral
+            raise ArgumentError, "find expects a scalar primary key or a list of keys"
+          end
           if !id.nil? && !id.is_a?(Array) && !(defined?(ValueRecord::Record) && id.is_a?(ValueRecord::Record)) &&
               point_template_eligible?(check_predicate_builder: true)
             record = @executor.execute_find_by_pk(self, id)
@@ -76,7 +81,12 @@ module ValueRecord
         return find_many(pk, ids) if many
 
         id = ids.first
-        record = where(pk => id).take
+        scope = begin
+          where(pk => id)
+        rescue Types::RangeError
+          nil
+        end
+        record = scope&.take
         return record unless record.nil?
 
         raise RecordNotFound.new(
@@ -163,7 +173,7 @@ module ValueRecord
         when Array, Range, Relation, Arel::Nodes::Node, Arel::Nodes::SqlLiteral
           raise ArgumentError, "exists? expects a scalar key, a Hash or a bound SQL expression"
         when String
-          if SQL_FRAGMENT_PATTERN.match?(conditions)
+          if SQL_FRAGMENT_PATTERN.match?(conditions) && !text_key_condition?(conditions)
             raise ArgumentError, "exists? expects a scalar key, a Hash or a bound SQL expression"
           end
 
@@ -201,14 +211,23 @@ module ValueRecord
           (@predicate_builder.respond_to?(:standard_predicate_builder?) && @predicate_builder.standard_predicate_builder?)
       end
 
+      def text_key_condition?(conditions)
+        # Reject obvious numeric comparisons without a schema query on a cold model.
+        return false if /\A\s*\w+\s+(?:=|<>|!=|[<>]=?)\s+\d+\s*\z/.match?(conditions) && !batch_schema_cached?
+
+        metadata = resolve_table_metadata
+        metadata&.primary_key && %w[text varchar bpchar citext].include?(metadata.column(metadata.primary_key).type_name)
+      end
+
       def exists_in_scope?
         return !limit(1).to_a.empty? unless @executor.is_a?(Executor)
 
         scope = offset_value ? self : except(:order, :distinct)
         manager = Executor.build_select_manager(scope.limit(1))
-        if offset_value && distinct_value
-          # Replacing the distinct columns with a constant would collapse all rows.
-          manager = Arel::SelectManager.new(manager.as("distinct_rows"))
+        # An expression can contain an ungrouped aggregate that returns a row even on empty input.
+        preserve_projection = group_values.empty? && select_values.any? { |node| !node.is_a?(Arel::Attributes::Attribute) }
+        if preserve_projection || (offset_value && distinct_value)
+          manager = Arel::SelectManager.new(manager.as("existing_rows"))
         end
         manager.projections = [Arel.sql("1 AS one")]
         compiled = if @executor.respond_to?(:compile_manager)
@@ -231,19 +250,23 @@ module ValueRecord
 
       def find_many(pk, ids)
         pk_type = resolve_table_metadata&.column(pk)&.type_name
-        binds = ids.map { |id| finder_bind(pk, id) }.uniq { |bind| normalize_pk_lookup(bind.value_before_type_cast, pk_type) }
+        binds = ids.map { |id| finder_bind(pk, id, pk_type) }.uniq { |bind| normalize_pk_lookup(bind.value_before_type_cast, pk_type) }
         offset = offset_value || 0
         remaining = [binds.size - offset, 0].max
         expected_size = limit_value ? [limit_value, remaining].min : remaining
         return EMPTY_RESULT if expected_size.zero?
 
-        relation = where(@table[pk].in(binds))
         records = if order_values.empty?
-          ordered = find_in_request_order(relation.except(:limit, :offset), binds, pk, pk_type)
-          ordered.slice(offset, expected_size) || EMPTY_RESULT
+          # Existing filters must run before pagination. Otherwise a missing key
+          # must not pull a later key into the requested window.
+          filtered = !where_clause.empty? || !joins_values.empty? || !having_clause.empty?
+          requested = filtered ? binds : binds.slice(offset, expected_size)
+          relation = except(:limit, :offset).where(@table[pk].in(requested))
+          ordered = find_in_request_order(relation, requested, pk, pk_type)
+          filtered ? ordered.slice(offset, expected_size) || EMPTY_RESULT : ordered
         else
           # A SQL limit counts joined rows, including repeated primary keys.
-          relation.to_a
+          where(@table[pk].in(binds)).to_a
         end
         if records.size != expected_size
           raise RecordNotFound.new(
@@ -282,6 +305,7 @@ module ValueRecord
       end
 
       def normalize_pk_lookup(value, pk_type)
+        return NAN_KEY_SENTINEL if ValueEquality.nan?(value) || (pk_type == "numeric" && value == "NaN")
         return [value].pack("g").unpack1("g") if pk_type == "float4" && value.is_a?(Float)
         return value unless value.is_a?(String)
 
@@ -292,7 +316,11 @@ module ValueRecord
         end
       end
 
-      def finder_bind(pk, id)
+      def finder_bind(pk, id, pk_type = nil)
+        # DecimalCodec accepts only finite inputs. PostgreSQL can bind NaN as text.
+        if pk_type == "numeric" && (ValueEquality.nan?(id) || id == "NaN")
+          return Arel::Nodes::BindParam.new(Arel::BindValue.new(name: pk, value: "NaN"))
+        end
         return @predicate_builder.build_bind_attribute(pk, id) if @predicate_builder.respond_to?(:build_bind_attribute)
 
         Arel::Nodes::BindParam.new(Arel::BindValue.new(name: pk, value: id))

@@ -229,7 +229,18 @@ module ValueRecord
         return :missing_pk unless resolved
 
         pk, pk_codec, find_sql, mapper = resolved
-        bound = Types.serialize_once(pk_codec, id, field: pk)
+        bound = begin
+          if pk_codec.respond_to?(:unboundable?)
+            cast, type = Types.prepare_bind(pk_codec, id, field: pk)
+            return nil if pk_codec.unboundable?(cast)
+
+            Arel::BindValue.serialize_value(type, cast, pk)
+          else
+            Types.serialize_once(pk_codec, id, field: pk)
+          end
+        rescue Types::RangeError
+          return nil
+        end
         return :fallback if bound.nil?
 
         execute_mapped(find_sql, [bound], mapper, preparable: true, relation:, metadata:).first
