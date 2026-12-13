@@ -92,8 +92,10 @@ RSpec.describe ValueRecord::Relation::FinderMethods do
     expect(queries).to eq(0)
   end
 
-  it "includes the key in partial projections so results can be matched to requests" do
-    expect(users.select(:email).find([44, 42]).map(&:id)).to eq([44, 42])
+  it "matches partial projections to request order without exposing unselected keys" do
+    rows = users.select(:email).find([44, 42])
+    expect(rows).to eq([users.select(:email).find(44), users.select(:email).find(42)])
+    expect(rows.map { |row| row.to_h.keys }).to eq([[:email], [:email]])
     expect(users.select(:id).order(:id).find(44, 42).map(&:id)).to eq([42, 44])
   end
 

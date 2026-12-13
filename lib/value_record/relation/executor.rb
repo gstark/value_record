@@ -194,7 +194,7 @@ module ValueRecord
         validate_static_eager_load_projection!(relation) unless eager_loads.empty?
 
         compiled = compile(relation)
-        metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
+        metadata = table_metadata(relation)
         validate_eager_load_columns!(relation, metadata) unless eager_loads.empty?
 
         mode = projection_mode(relation)
@@ -223,7 +223,7 @@ module ValueRecord
       end
 
       def execute_find_by_pk(relation, id)
-        metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
+        metadata = table_metadata(relation)
         target_model = relation.model || @model
         resolved = @point_templates.resolve_find(target_model, relation.table, metadata, @type_registry, @compiler)
         return :missing_pk unless resolved
@@ -236,7 +236,7 @@ module ValueRecord
       end
 
       def execute_first(relation)
-        metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
+        metadata = table_metadata(relation)
         target_model = relation.model || @model
         resolved = @point_templates.resolve_first(target_model, relation.table, metadata, @type_registry, @compiler)
         return :missing_pk unless resolved
@@ -246,13 +246,17 @@ module ValueRecord
       end
 
       def execute_take(relation)
-        metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
+        metadata = table_metadata(relation)
         target_model = relation.model || @model
         take_sql, mapper = @point_templates.resolve_take(target_model, relation.table, metadata, @type_registry, @compiler)
         execute_mapped(take_sql, EMPTY_BINDS, mapper, preparable: true, relation:, metadata:).first
       end
 
       private
+
+      def table_metadata(relation)
+        @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
+      end
 
       def execute_mapped(sql, binds, mapper, relation:, metadata:, preparable: false, mode: :record)
         reload_table = relation.table.name if mode == :record

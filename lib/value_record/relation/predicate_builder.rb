@@ -64,6 +64,10 @@ module ValueRecord
         register_default_handlers
       end
 
+      def custom_handlers?
+        @custom_handlers
+      end
+
       def register_handler(klass, handler)
         @custom_handlers = true
         @handlers.unshift([klass, handler])

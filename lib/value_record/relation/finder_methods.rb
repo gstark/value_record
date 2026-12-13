@@ -194,6 +194,7 @@ module ValueRecord
       def point_template_eligible?(check_predicate_builder: false)
         return false unless @state.equal?(QueryState.empty) && @executor.is_a?(Executor)
         return true unless check_predicate_builder
+        return false if @predicate_builder.respond_to?(:custom_handlers?) && @predicate_builder.custom_handlers?
 
         @predicate_builder.nil? ||
           @predicate_builder.instance_of?(PredicateBuilder) ||
@@ -236,20 +237,13 @@ module ValueRecord
         expected_size = limit_value ? [limit_value, remaining].min : remaining
         return EMPTY_RESULT if expected_size.zero?
 
-        relation = if order_values.empty?
-          except(:limit, :offset).where(@table[pk].in(binds))
-        else
-          where(@table[pk].in(binds))
-        end
-        unless select_values.empty? || select_values.include?(@table[pk]) || select_values.include?(@table[Arel.star])
-          relation = relation.select(pk)
-        end
-        by_id = relation.to_a.to_h { |record| [normalize_pk_lookup(record.to_h.fetch(pk), pk_type), record] }
+        relation = where(@table[pk].in(binds))
         records = if order_values.empty?
-          ordered = binds.filter_map { |bind| by_id[normalize_pk_lookup(bind.value_before_type_cast, pk_type)] }
+          ordered = find_in_request_order(relation.except(:limit, :offset), binds, pk, pk_type)
           ordered.slice(offset, expected_size) || EMPTY_RESULT
         else
-          by_id.values
+          # A SQL limit counts joined rows, including repeated primary keys.
+          relation.to_a
         end
         if records.size != expected_size
           raise RecordNotFound.new(
@@ -262,7 +256,33 @@ module ValueRecord
         records.freeze
       end
 
+      def find_in_request_order(relation, binds, pk, pk_type)
+        key_alias = finder_key_alias(pk)
+        relation = relation.select(pk => key_alias) if key_alias
+        by_id = relation.to_a.to_h do |record|
+          attributes = record.to_h
+          key = normalize_pk_lookup(attributes.fetch(key_alias || pk), pk_type)
+          [key, key_alias ? Projection.new(attributes.except(key_alias)) : record]
+        end
+        binds.filter_map { |bind| by_id[normalize_pk_lookup(bind.value_before_type_cast, pk_type)] }
+      end
+
+      def finder_key_alias(pk)
+        return if select_values.empty? || select_values.include?(@table[pk]) || select_values.include?(@table[Arel.star])
+
+        names = select_values.filter_map do |node|
+          case node
+          when Arel::Nodes::As then extract_select_alias(node.right)
+          when Arel::Attributes::Attribute then node.name.to_s
+          end
+        end
+        name = "__vr_find_pk"
+        name = name.succ while names.include?(name)
+        name.to_sym
+      end
+
       def normalize_pk_lookup(value, pk_type)
+        return [value].pack("g").unpack1("g") if pk_type == "float4" && value.is_a?(Float)
         return value unless value.is_a?(String)
 
         case pk_type
@@ -317,17 +337,17 @@ module ValueRecord
       end
 
       def resolve_table_metadata
+        if @executor.respond_to?(:schema_cache) && !@executor.schema_cache.nil?
+          pk_override = @executor.respond_to?(:primary_key) ? @executor.primary_key : nil
+          return @executor.schema_cache.fetch(@table.name, primary_key: pk_override)
+        end
+
         if @model.respond_to?(:schema_cache) && !@model.schema_cache.nil?
           if @model.respond_to?(:table_metadata) && @model.respond_to?(:table_name) && @table.name == @model.table_name
             return @model.table_metadata
           end
 
           return @model.schema_cache.fetch(@table.name)
-        end
-
-        if @executor.respond_to?(:schema_cache) && !@executor.schema_cache.nil?
-          pk_override = @executor.respond_to?(:primary_key) ? @executor.primary_key : nil
-          return @executor.schema_cache.fetch(@table.name, primary_key: pk_override)
         end
 
         nil
