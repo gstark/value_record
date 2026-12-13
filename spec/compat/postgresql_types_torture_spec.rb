@@ -525,14 +525,16 @@ RSpec.describe "PostgreSQL 17 Active Record 8.1.4.1 type compatibility torture s
         expect(model.where(amount: -Float::INFINITY..BigDecimal("10.0")).order(:id).pluck(:id)).to eq([r_low.id, r_mid.id])
         expect(model.where(amount: -Float::INFINITY..Float::INFINITY).count).to eq(5)
 
-        # Timestamp column infinite and open-ended ranges
-        expect(model.where(instant: -Float::INFINITY..Float::INFINITY).count).to eq(5)
+        # Timestamp column infinite and open-ended ranges (excludes NULL rows r_inf/r_ninf)
+        expect(model.where(instant: -Float::INFINITY..Float::INFINITY).count).to eq(3)
+        expect(model.where(instant: nil..nil).count).to eq(5)
         expect(model.where(instant: Time.utc(2025, 1, 1)..).order(:id).pluck(:id)).to eq([r_mid.id, r_high.id])
         expect(model.where(instant: ..Time.utc(2025, 6, 15, 12, 34, 56, 123456)).order(:id).pluck(:id)).to eq([r_low.id, r_mid.id])
         expect(model.where(instant: ...Time.utc(2025, 6, 15, 12, 34, 56, 123456)).order(:id).pluck(:id)).to eq([r_low.id])
 
-        # Date column infinite and open-ended ranges
-        expect(model.where(born: -Float::INFINITY..Float::INFINITY).count).to eq(5)
+        # Date column infinite and open-ended ranges (excludes NULL rows r_inf/r_ninf)
+        expect(model.where(born: -Float::INFINITY..Float::INFINITY).count).to eq(3)
+        expect(model.where(born: nil..nil).count).to eq(5)
         expect(model.where(born: Date.new(2024, 2, 29)..).order(:id).pluck(:id)).to eq([r_mid.id, r_high.id])
         expect(model.where(born: ..Date.new(2024, 2, 29)).order(:id).pluck(:id)).to eq([r_low.id, r_mid.id])
         expect(model.where(born: Date.new(2024, 2, 29)..Date::Infinity.new).order(:id).pluck(:id)).to eq([r_mid.id, r_high.id])

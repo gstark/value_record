@@ -11,13 +11,21 @@ module ValueRecord
       MAX_STRING_BYTES = 150_000
       MAX_NUMERATOR_BITS = 440_000
       MAX_DENOMINATOR_BITS = 55_000
+      DECODED_NAN = BigDecimal("NaN").freeze
+      DECODED_INFINITY = BigDecimal("Infinity").freeze
+      DECODED_NEG_INFINITY = BigDecimal("-Infinity").freeze
       SPECIAL_DESERIALIZE = {
-        "NaN" => BigDecimal("NaN").freeze,
-        "Infinity" => BigDecimal::INFINITY,
-        "-Infinity" => -BigDecimal::INFINITY
+        "NaN" => DECODED_NAN,
+        "Infinity" => DECODED_INFINITY,
+        "-Infinity" => DECODED_NEG_INFINITY
       }.freeze
+      SPECIAL_SERIALIZE = {
+        DECODED_NAN => "NaN",
+        DECODED_INFINITY => "Infinity",
+        DECODED_NEG_INFINITY => "-Infinity"
+      }.compare_by_identity.freeze
       private_constant :MAX_EXPONENT, :MAX_SCALE, :MAX_STRING_BYTES, :MAX_NUMERATOR_BITS, :MAX_DENOMINATOR_BITS,
-        :SPECIAL_DESERIALIZE
+        :DECODED_NAN, :DECODED_INFINITY, :DECODED_NEG_INFINITY, :SPECIAL_DESERIALIZE, :SPECIAL_SERIALIZE
 
       def deserialize(value, field: nil)
         return nil if value.nil?
@@ -32,6 +40,8 @@ module ValueRecord
       private
 
       def convert(value)
+        return value if SPECIAL_SERIALIZE.key?(value)
+
         decimal = case value
         when BigDecimal then value
         when Integer
@@ -95,7 +105,7 @@ module ValueRecord
       end
 
       def encode(value)
-        value.to_s("F")
+        SPECIAL_SERIALIZE.fetch(value) { value.to_s("F") }
       end
     end
   end

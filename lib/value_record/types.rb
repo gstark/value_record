@@ -203,6 +203,14 @@ module ValueRecord
       end
       if codec.instance_of?(AttributeTypeOverrideCodec)
         inner = codec.codec
+        if inner.respond_to?(:unboundable?)
+          return [ValueFreezer.freeze_copy(value), codec] if inner.unboundable?(value)
+
+          if inner.respond_to?(:cast)
+            casted = call_codec_method(inner, :cast, value, field:)
+            return [ValueFreezer.freeze_copy(casted), codec] if inner.unboundable?(casted)
+          end
+        end
         encoded = call_codec_method(inner, :serialize, value, field:)
         frozen_encoded = ValueFreezer.freeze_copy(encoded)
         coerced = if encoded.nil?

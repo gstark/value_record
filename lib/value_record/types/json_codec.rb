@@ -83,7 +83,7 @@ module ValueRecord
         raise CastError.new(type_name:, field:) unless text.valid_encoding?
 
         JSON.parse(text, decimal_class: DecimalParser)
-      rescue JSON::JSONError, EncodingError, ArgumentError
+      rescue JSON::JSONError, EncodingError, ArgumentError, ::RangeError
         # Parser exceptions can echo raw JSON payloads.
         raise CastError.new(type_name:, field:), cause: nil
       end

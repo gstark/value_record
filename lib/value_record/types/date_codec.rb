@@ -6,13 +6,15 @@ require "value_record/types/codec"
 module ValueRecord
   module Types
     class DateCodec < Codec
+      MIN_YEAR = -4712
+      MAX_YEAR = 5_874_897
       PG_DATE = /\A(\d{4,})-(\d{2})-(\d{2})(?:\s+(BC))?\z/i
       GERMAN_DATE = /\A(\d{2})\.(\d{2})\.(\d{4,})(?:\s+(BC))?\z/i
       SPECIAL_DATES = {
         "infinity" => Float::INFINITY,
         "-infinity" => -Float::INFINITY
       }.freeze
-      private_constant :PG_DATE, :GERMAN_DATE, :SPECIAL_DATES
+      private_constant :MIN_YEAR, :MAX_YEAR, :PG_DATE, :GERMAN_DATE, :SPECIAL_DATES
 
       def deserialize(value, field: nil)
         return nil if value.nil?
@@ -45,9 +47,16 @@ module ValueRecord
       def convert(value)
         if value.instance_of?(Date)
           gregorian = value.gregorian
-          return nil unless gregorian.year.between?(1, 9999)
+          return nil unless gregorian.year.between?(MIN_YEAR, MAX_YEAR)
 
           gregorian
+        elsif value.is_a?(Float)
+          value if value.infinite?
+        elsif value.is_a?(Date::Infinity)
+          direction = value.infinite?
+          return nil unless direction
+
+          direction.positive? ? Float::INFINITY : -Float::INFINITY
         elsif value.is_a?(String) && /\A\d{4}-\d{2}-\d{2}\z/.match?(value)
           parsed = Date.iso8601(value, Date::GREGORIAN)
           parsed.year.between?(1, 9999) ? parsed : nil
@@ -55,7 +64,18 @@ module ValueRecord
       end
 
       def encode(value)
-        value.gregorian.iso8601
+        return "infinity" if value == Float::INFINITY
+        return "-infinity" if value == -Float::INFINITY
+
+        gregorian = value.gregorian
+        year = gregorian.year
+        if year <= 0
+          format("%04d-%02d-%02d BC", 1 - year, gregorian.month, gregorian.day)
+        elsif year > 9999
+          format("%04d-%02d-%02d", year, gregorian.month, gregorian.day)
+        else
+          gregorian.iso8601
+        end
       end
     end
   end

@@ -25,11 +25,13 @@ module ValueRecord
         (?:\s+(BC))?
       \z/ix
 
+      MIN_YEAR = -4712
+      MAX_YEAR = 294_276
       SPECIAL_TIMESTAMPS = {
         "infinity" => Float::INFINITY,
         "-infinity" => -Float::INFINITY
       }.freeze
-      private_constant :GERMAN_TIMESTAMP, :SPECIAL_TIMESTAMPS
+      private_constant :MIN_YEAR, :MAX_YEAR, :GERMAN_TIMESTAMP, :SPECIAL_TIMESTAMPS
 
       def deserialize(value, field: nil)
         return nil if value.nil?
@@ -50,23 +52,30 @@ module ValueRecord
 
       def convert(value)
         case value
+        when Float
+          value if value.infinite?
         when Time
-          utc = if value.instance_of?(Time) && value.utc? && (value.nsec % 1000 == 0)
+          utc = if value.instance_of?(Time) && value.utc? && microsecond_precision?(value)
             value.frozen? ? value : value.dup
           else
             value.getutc.floor(6)
           end
-          return nil unless utc.year.between?(1, 9999)
+          return nil unless utc.year.between?(MIN_YEAR, MAX_YEAR)
 
           utc
         when DateTime
           utc = value.to_time.getutc.floor(6)
-          return nil unless utc.year.between?(1, 9999)
+          return nil unless utc.year.between?(MIN_YEAR, MAX_YEAR)
 
           utc
         when String
           parse(value)
         end
+      end
+
+      def microsecond_precision?(value)
+        subsec = value.subsec
+        subsec == 0 || (subsec * 1_000_000).denominator == 1
       end
 
       def parse_german(value)
@@ -161,7 +170,23 @@ module ValueRecord
       end
 
       def encode(value)
-        value.iso8601(6)
+        return "infinity" if value == Float::INFINITY
+        return "-infinity" if value == -Float::INFINITY
+
+        year = value.year
+        if year <= 0
+          format(
+            "%04d-%02d-%02d %02d:%02d:%02d.%06d+00 BC",
+            1 - year, value.month, value.day, value.hour, value.min, value.sec, value.usec
+          )
+        elsif year > 9999
+          format(
+            "%04d-%02d-%02dT%02d:%02d:%02d.%06dZ",
+            year, value.month, value.day, value.hour, value.min, value.sec, value.usec
+          )
+        else
+          value.iso8601(6)
+        end
       end
     end
   end
