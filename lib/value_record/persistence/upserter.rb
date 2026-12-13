@@ -6,6 +6,7 @@ module ValueRecord
       MAX_PARAMETERS = BulkInserter::MAX_PARAMETERS
       INTEGER_TYPE_NAMES = %w[int2 int4 int8].freeze
       STALE_INDEX_SENTINEL = "__vr_stale_index"
+      POSTGRES_EPOCH = Time.utc(2000).to_i
       NAN_KEY_SENTINEL = Object.new.freeze
 
       IndexInfo = Data.define(
@@ -133,7 +134,7 @@ module ValueRecord
         private_class_method :introspect
       end
 
-      private_constant :MAX_PARAMETERS, :INTEGER_TYPE_NAMES, :STALE_INDEX_SENTINEL, :NAN_KEY_SENTINEL,
+      private_constant :MAX_PARAMETERS, :POSTGRES_EPOCH, :INTEGER_TYPE_NAMES, :STALE_INDEX_SENTINEL, :NAN_KEY_SENTINEL,
         :IndexInfo, :ConflictTarget, :IndexCatalog
 
       def initialize(model)
@@ -446,9 +447,14 @@ module ValueRecord
       end
 
       def validate_unique_conflict_keys!(values)
-        return unless @conflict_target.columns.all? { |col| @columns.include?(col) }
+        omitted = @conflict_target.columns - @columns
+        unless omitted.empty?
+          return unless @conflict_target.nulls_not_distinct
+          return unless omitted.all? { |col| implicit_null?(col) }
+        end
 
-        key_specs = @conflict_target.columns.map do |col|
+        # Implicit NULLs are identical across rows. Compare the supplied columns.
+        key_specs = (@conflict_target.columns - omitted).map do |col|
           column = @target.table.column(col)
           [@columns.index(col), column&.type_name, column&.type_modifier]
         end
@@ -466,18 +472,71 @@ module ValueRecord
         end
       end
 
+      def implicit_null?(name)
+        column = @target.table.column(name)
+        column&.nullable? && !column.has_default?
+      end
+
       def normalize_conflict_key_value(value, type_name, type_modifier = nil)
         return nil if value.nil?
 
         case type_name
         when "citext"
           value.is_a?(String) ? value.downcase : value
+        when "varchar"
+          return value unless type_modifier && type_modifier > 4
+
+          limit = type_modifier - 4
+          (value.length > limit && /\A +\z/.match?(value[limit..])) ? value[0, limit] : value
+        when "name"
+          (value.bytesize > 63) ? value.byteslice(0, 63).scrub("") : value
         when "bpchar"
           value.is_a?(String) ? value.sub(/ +\z/, "") : value
+        when "timestamp", "timestamptz"
+          return value unless (0..5).cover?(type_modifier)
+          return value if value == "infinity" || value == "-infinity"
+
+          # PostgreSQL rounds ties away from its epoch, including dates before 2000.
+          begin
+            (Time.iso8601(value).to_r - POSTGRES_EPOCH).round(type_modifier)
+          rescue ArgumentError
+            value
+          end
+        when "jsonb"
+          # Keep JSON arrays distinct from PostgreSQL array dimensions.
+          [:jsonb, normalize_jsonb_key(JSON.parse(value, decimal_class: BigDecimal))]
         when "numeric", "decimal"
           normalize_numeric_conflict_key(value, type_modifier)
+        when "_float4", "_float8", "_jsonb"
+          # Decode as text so each serialized leaf uses the scalar comparison rules.
+          array = Types::DEFAULT_REGISTRY.resolve!(:_text).deserialize(value)
+          [Types::ArrayCodec.pg_lower_bounds(array), normalize_array_key(array, type_name.delete_prefix("_"))]
         when "float4", "float8"
-          normalize_float_conflict_key(value)
+          normalize_float_conflict_key(value, type_name)
+        else
+          value
+        end
+      end
+
+      def normalize_array_key(array, element_type)
+        array.map do |item|
+          if item.is_a?(Array)
+            normalize_array_key(item, element_type)
+          else
+            normalize_conflict_key_value(item, element_type)
+          end
+        end
+      end
+
+      def normalize_jsonb_key(value)
+        case value
+        when Hash
+          # Ruby hashes already compare keys independently of insertion order.
+          value.transform_values { |item| normalize_jsonb_key(item) }
+        when Array
+          value.map { |item| normalize_jsonb_key(item) }
+        when Integer, BigDecimal
+          value.zero? ? BigDecimal(0) : BigDecimal(value)
         else
           value
         end
@@ -499,13 +558,14 @@ module ValueRecord
         value
       end
 
-      def normalize_float_conflict_key(value)
+      def normalize_float_conflict_key(value, type_name)
         str = value.to_s.strip
         return NAN_KEY_SENTINEL if str.casecmp?("nan")
         return Float::INFINITY if str.casecmp?("infinity") || str.casecmp?("+infinity")
         return -Float::INFINITY if str.casecmp?("-infinity")
 
         num = Float(str)
+        num = [num].pack("g").unpack1("g") if type_name == "float4"
         (num == 0.0) ? 0.0 : num
       rescue ArgumentError
         value
