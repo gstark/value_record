@@ -8,6 +8,9 @@ module ValueRecord
     EMPTY_BINDS = [].freeze
     SPECIAL_FLOATS = {"Infinity" => Float::INFINITY, "-Infinity" => -Float::INFINITY, "NaN" => Float::NAN}.freeze
     SEARCH_PATH_SQL_PATTERN = /\b(?:search_path|reset\s+all|discard\s+all)\b/i
+    CACHED_PLAN_ERROR_PATTERN = /cached plan must not change result type/i
+    RETRYABLE_PREPARED_CATEGORIES = %i[select schema].freeze
+    SELECT_SQL_PATTERN = /\A\s*SELECT\b/i
     Transaction = Struct.new(:rollback_only, :savepoint_count, :connection, :pid, :thread, :search_path_touched,
       :backend_pid, :schema_cache_entries)
     TxMarker = Data.define(:frame_ref, :provider_id, :poisoned)
@@ -142,7 +145,8 @@ module ValueRecord
       end
     end
     private_constant :DEFAULT_PREPARED_STATEMENT_LIMIT, :EMPTY_BINDS, :SPECIAL_FLOATS, :Transaction, :BEGIN_SQL,
-      :PreparedStatementCache, :SAVEPOINT_MUTEX, :PgTypeMaps
+      :PreparedStatementCache, :SAVEPOINT_MUTEX, :PgTypeMaps, :CACHED_PLAN_ERROR_PATTERN,
+      :RETRYABLE_PREPARED_CATEGORIES, :SELECT_SQL_PATTERN
 
     def self.from_config(config, connector: nil, subscriber: nil, prepared_statements: nil, prepared_statement_limit: nil)
       resolved = config.is_a?(Hash) ? Config.new(**config) : config
@@ -352,20 +356,20 @@ module ValueRecord
     end
 
     def execute(sql, binds = EMPTY_BINDS, category: nil, schema: false, preparable: false)
-      return execute_statement(sql, binds, preparable:) unless @instrumentation.has_subscribers?
-
       category = :schema if schema
-      @instrumentation.instrument(sql, binds.length, category) { execute_statement(sql, binds, preparable:) }
+      return execute_statement(sql, binds, category:, preparable:) unless @instrumentation.has_subscribers?
+
+      @instrumentation.instrument(sql, binds.length, category) { execute_statement(sql, binds, category:, preparable:) }
     end
 
     def execute_raw(sql, binds = EMPTY_BINDS, category: nil, schema: false, preparable: false, &block)
       raise ArgumentError, "A block is required" unless block
 
-      return execute_raw_statement(sql, binds, preparable:, &block) unless @instrumentation.has_subscribers?
-
       category = :schema if schema
+      return execute_raw_statement(sql, binds, category:, preparable:, &block) unless @instrumentation.has_subscribers?
+
       @instrumentation.instrument_raw(sql, binds.length, category) do |record_affected_rows|
-        execute_raw_statement(sql, binds, preparable:, on_affected_rows: record_affected_rows, &block)
+        execute_raw_statement(sql, binds, category:, preparable:, on_affected_rows: record_affected_rows, &block)
       end
     end
 
@@ -383,11 +387,11 @@ module ValueRecord
 
     private
 
-    def execute_statement(sql, binds, preparable: false)
-      execute_raw_statement(sql, binds, preparable:) { |result| extract_result(result) }
+    def execute_statement(sql, binds, category: nil, preparable: false)
+      execute_raw_statement(sql, binds, category:, preparable:) { |result| extract_result(result) }
     end
 
-    def execute_raw_statement(sql, binds, preparable: false, on_affected_rows: nil)
+    def execute_raw_statement(sql, binds, category: nil, preparable: false, on_affected_rows: nil)
       with_connection do |connection|
         ensure_float_precision(connection)
         wire_encoding = connection_wire_encoding(connection)
@@ -397,7 +401,7 @@ module ValueRecord
           binds.map { |value| encode(value, wire_encoding:) }
         end
         result = if preparable && @prepared_statements && defined?(::PG::Connection) && connection.instance_of?(::PG::Connection)
-          exec_prepared_statement(connection, sql, encoded)
+          exec_prepared_statement(connection, sql, encoded, category:)
         else
           connection.exec_params(sql, encoded)
         end
@@ -416,7 +420,7 @@ module ValueRecord
       end
     end
 
-    def exec_prepared_statement(connection, sql, encoded)
+    def exec_prepared_statement(connection, sql, encoded, category: nil)
       cache = prepared_cache_for(connection)
       retried = false
       begin
@@ -425,9 +429,12 @@ module ValueRecord
       rescue ::PG::Error => error
         diagnostics = error.result if error.respond_to?(:result)
         sqlstate = diagnostics&.error_field(::PG::PG_DIAG_SQLSTATE)
-        if !retried && (sqlstate == "0A000" || sqlstate == "26000")
+        if prepared_statement_invalidated?(sqlstate, diagnostics, error)
           cache.invalidate(connection, sql)
-          if !connection.finished? && connection.transaction_status == ::PG::PQTRANS_IDLE && !in_transaction?
+          if !retried && retryable_prepared_statement?(sql, category) &&
+              !connection.finished? &&
+              connection.transaction_status == ::PG::PQTRANS_IDLE &&
+              !in_transaction?
             diagnostics&.clear
             retried = true
             retry
@@ -435,6 +442,20 @@ module ValueRecord
         end
         raise
       end
+    end
+
+    def prepared_statement_invalidated?(sqlstate, diagnostics, error)
+      return true if sqlstate == "26000"
+      return false unless sqlstate == "0A000"
+
+      message = diagnostics&.error_field(::PG::PG_DIAG_MESSAGE_PRIMARY) || error.message
+      CACHED_PLAN_ERROR_PATTERN.match?(message)
+    end
+
+    def retryable_prepared_statement?(sql, category)
+      return RETRYABLE_PREPARED_CATEGORIES.include?(category) unless category.nil?
+
+      sql.is_a?(String) && SELECT_SQL_PATTERN.match?(sql.b)
     end
 
     def prepared_cache_for(connection)
@@ -864,6 +885,8 @@ module ValueRecord
       else
         if defined?(::BigDecimal) && ::BigDecimal === value
           value.to_s
+        elsif defined?(::DateTime) && ::DateTime === value
+          value.new_offset(0).strftime("%Y-%m-%dT%H:%M:%S.%6NZ")
         elsif defined?(::Date) && ::Date === value
           value.to_s
         else

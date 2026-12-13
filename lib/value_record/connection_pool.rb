@@ -13,7 +13,7 @@ module ValueRecord
       @config = config
       @connector = connector || method(:connect)
       @mutex = Mutex.new
-      @available = ConditionVariable.new
+      @waiters = []
       @idle = []
       @owners = {}
       @owner_refs = {}
@@ -92,7 +92,7 @@ module ValueRecord
         reset_on_fork!
         abandoned = collect_abandoned_connections!
         @closed = true
-        @available.broadcast
+        @waiters.each(&:signal)
         @idle.shift(@idle.size) + abandoned
       end
       to_discard.each { |connection| discard(connection) }
@@ -140,6 +140,7 @@ module ValueRecord
     # Without a scheduler, a Fiber blocked here also blocks every Fiber that could check a connection back in.
     def held_by_sibling_fibers?
       return false unless Fiber.scheduler.nil?
+      return false if @owners.size < @config.pool_size
       return false unless @owner_refs.size == @owners.size
 
       @owner_refs.each_value.all? do |ref|
@@ -153,15 +154,27 @@ module ValueRecord
       return [] if @owner_refs.empty?
 
       abandoned = []
+      reaped = false
       @owner_refs.delete_if do |owner_id, ref|
         next false if ref.weakref_alive?
 
+        reaped = true
         conn = @owners.delete(owner_id)
         abandoned << conn if conn
         true
       end
-      @available.broadcast unless abandoned.empty?
+      signal_next_waiter! if reaped
       abandoned
+    end
+
+    def can_acquire?(waiter)
+      return false unless @owners.size < @config.pool_size
+
+      @waiters.empty? || @waiters.first.equal?(waiter)
+    end
+
+    def signal_next_waiter!
+      @waiters.first&.signal if @owners.size < @config.pool_size
     end
 
     def reset_on_fork!
@@ -173,7 +186,7 @@ module ValueRecord
       @owners.clear
       @owner_refs.clear
       @fiber_owners = ObjectSpace::WeakKeyMap.new
-      @available = ConditionVariable.new
+      @waiters.clear
     end
 
     def reserve(owner_id, owner_token)
@@ -183,28 +196,43 @@ module ValueRecord
           reset_on_fork!
           abandoned.concat(collect_abandoned_connections!)
           deadline = monotonic_time + @config.checkout_timeout
-          loop do
-            ensure_open!
-            break if @owners.size < @config.pool_size
+          waiter = nil
+          begin
+            loop do
+              ensure_open!
+              break if can_acquire?(waiter)
 
-            abandoned.concat(collect_abandoned_connections!)
-            break if @owners.size < @config.pool_size
-            if held_by_sibling_fibers?
-              raise ConnectionError, "All pooled connections are held by other Fibers on the current thread"
+              abandoned.concat(collect_abandoned_connections!)
+              break if can_acquire?(waiter)
+              if held_by_sibling_fibers?
+                raise ConnectionError, "All pooled connections are held by other Fibers on the current thread"
+              end
+
+              remaining = deadline - monotonic_time
+              raise ConnectionTimeoutError, "Connection checkout timed out" if remaining <= 0
+
+              unless waiter
+                waiter = ConditionVariable.new
+                @waiters << waiter
+              end
+              Thread.handle_interrupt(Object => :immediate) do
+                waiter.wait(@mutex, [remaining, 0.05].min)
+              end
+              reset_on_fork!
             end
-
-            remaining = deadline - monotonic_time
-            raise ConnectionTimeoutError, "Connection checkout timed out" if remaining <= 0
-
-            Thread.handle_interrupt(Object => :immediate) do
-              @available.wait(@mutex, [remaining, 0.05].min)
+            @waiters.shift if waiter && @waiters.first.equal?(waiter)
+            waiter = nil
+            @owners[owner_id] = nil
+            @owner_refs[owner_id] = WeakRef.new(owner_token)
+            @fiber_owners[Fiber.current] = owner_token
+            signal_next_waiter!
+            @idle.pop
+          ensure
+            if waiter
+              @waiters.delete(waiter)
+              signal_next_waiter!
             end
-            reset_on_fork!
           end
-          @owners[owner_id] = nil
-          @owner_refs[owner_id] = WeakRef.new(owner_token)
-          @fiber_owners[Fiber.current] = owner_token
-          @idle.pop
         end
       ensure
         abandoned.each { |conn| discard(conn) }
@@ -212,31 +240,45 @@ module ValueRecord
     end
 
     def checkin(connection, owner_id, checkout_pid = @pid)
-      if checkout_pid != Process.pid
-        @mutex.synchronize { reset_on_fork! }
-        return
-      end
-
-      reusable = false
-      if connection
-        Thread.handle_interrupt(Object => :immediate) do
-          reusable = usable?(connection)
-        rescue Exception # standard:disable Lint/RescueException
-          reusable = false
-        end
-      end
-      @mutex.synchronize do
-        if @pid != Process.pid || checkout_pid != Process.pid
-          reset_on_fork!
+      Thread.handle_interrupt(Object => :never) do
+        if checkout_pid != Process.pid
+          @mutex.synchronize { reset_on_fork! }
           return
         end
-        @owners.delete(owner_id)
-        @owner_refs.delete(owner_id)
-        reusable = false if @closed
-        @idle << connection if reusable
-        @available.signal
+
+        reusable = false
+        returned_to_idle = false
+        completed_check = false
+        forked = false
+        begin
+          if connection
+            Thread.handle_interrupt(Object => :immediate) do
+              reusable = usable?(connection)
+            rescue Exception # standard:disable Lint/RescueException
+              reusable = false
+            end
+          end
+          completed_check = true
+        ensure
+          reusable = false unless completed_check
+          @mutex.synchronize do
+            if @pid != Process.pid || checkout_pid != Process.pid
+              reset_on_fork!
+              forked = true
+            else
+              @owners.delete(owner_id)
+              @owner_refs.delete(owner_id)
+              reusable = false if @closed
+              if reusable && connection
+                @idle << connection
+                returned_to_idle = true
+              end
+              signal_next_waiter!
+            end
+          end
+          discard(connection) if !forked && connection && !returned_to_idle
+        end
       end
-      discard(connection) if connection && !reusable
     end
 
     def ensure_open!
