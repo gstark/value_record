@@ -13,6 +13,7 @@ require "value_record/types/registry"
 require "value_record/types/text_codec"
 require "value_record/types/timestamp_tz_codec"
 require "value_record/types/uuid_codec"
+require "value_record/value_freezer"
 
 module ValueRecord
   module Types
@@ -203,14 +204,15 @@ module ValueRecord
       if codec.instance_of?(AttributeTypeOverrideCodec)
         inner = codec.codec
         encoded = call_codec_method(inner, :serialize, value, field:)
+        frozen_encoded = ValueFreezer.freeze_copy(encoded)
         coerced = if encoded.nil?
           nil
         elsif inner.respond_to?(:deserialize)
           call_codec_method(inner, :deserialize, encoded, field:)
         else
-          encoded
+          frozen_encoded
         end
-        return [coerced, PreSerializedCodec.new(codec: inner, encoded_value: encoded)]
+        return [coerced, PreSerializedCodec.new(codec: inner, encoded_value: frozen_encoded)]
       end
 
       [call_codec_method(codec, :cast, value, field:), codec]

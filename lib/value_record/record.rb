@@ -30,24 +30,36 @@ module ValueRecord
     EMPTY_TYPES = {}.freeze
     private_constant :EMPTY_TYPES
 
+    EMPTY_MEMBERS = [].freeze
+    private_constant :EMPTY_MEMBERS
+
     Caster = Data.define(:key, :codec, :accepts_field_keyword, :trusted_frozen)
     private_constant :Caster
+
+    SchemaState = Data.define(:members, :member_index, :attribute_types, :attribute_casters, :schema_casters, :loaded)
+    private_constant :SchemaState
+
+    UNLOADED_SCHEMA_STATE = SchemaState.new(
+      members: EMPTY_MEMBERS,
+      member_index: EMPTY_TYPES,
+      attribute_types: EMPTY_TYPES,
+      attribute_casters: EMPTY_TYPES,
+      schema_casters: EMPTY_MEMBERS,
+      loaded: false
+    )
+    private_constant :UNLOADED_SCHEMA_STATE
 
     class GeneratedReaders < Module
     end
     private_constant :GeneratedReaders
 
-    @schema_members = [].freeze
-    @schema_member_index = EMPTY_TYPES
-    @schema_loaded = false
+    @schema_mutex = Mutex.new
+    @schema_state = UNLOADED_SCHEMA_STATE
     @explicit_fields = false
     @attribute_readers_module = nil
     @primary_key = :id
     @primary_key_explicit = false
-    @attribute_types = EMPTY_TYPES
     @explicit_attribute_types = EMPTY_TYPES
-    @attribute_casters = EMPTY_TYPES
-    @schema_casters = [].freeze
 
     class << self
       def inherited(subclass)
@@ -61,11 +73,11 @@ module ValueRecord
       end
 
       def members
-        @schema_members
+        @schema_state.members
       end
 
       def schema_loaded?
-        @schema_loaded
+        @schema_state.loaded
       end
 
       def primary_key(name = UNSPECIFIED)
@@ -75,8 +87,11 @@ module ValueRecord
       end
 
       def primary_key=(name)
-        @primary_key = normalize_primary_key(name)
-        @primary_key_explicit = true
+        normalized = normalize_primary_key(name)
+        @schema_mutex.synchronize do
+          @primary_key = normalized
+          @primary_key_explicit = true
+        end
       end
 
       def primary_key_explicit?
@@ -84,48 +99,42 @@ module ValueRecord
       end
 
       def attribute_types(types = UNSPECIFIED)
-        return @attribute_types if types.equal?(UNSPECIFIED)
+        return @schema_state.attribute_types if types.equal?(UNSPECIFIED)
 
         self.attribute_types = types
       end
 
       def attribute_types=(types)
         normalized = normalize_attribute_types(types)
-        @explicit_attribute_types = normalized
-        @attribute_types = normalized
-        rebuild_casters!
+        @schema_mutex.synchronize do
+          current = @schema_state
+          @explicit_attribute_types = normalized
+          @schema_state = build_schema_state(
+            members: current.members,
+            member_index: current.member_index,
+            attribute_types: normalized,
+            loaded: current.loaded
+          )
+        end
       end
 
       attr_reader :explicit_attribute_types
 
       def fields(*names, primary_key: UNSPECIFIED, types: UNSPECIFIED)
-        normalized = bind_schema(names, primary_key: primary_key, types: types)
-        @explicit_fields = true
-        @primary_key_explicit = true unless primary_key.equal?(UNSPECIFIED)
-        @explicit_attribute_types = normalize_attribute_types(types) unless types.equal?(UNSPECIFIED)
-        normalized
+        @schema_mutex.synchronize do
+          bind_schema_locked(names, primary_key: primary_key, types: types, explicit: true)
+        end
       end
 
       def bind_schema(columns, primary_key: UNSPECIFIED, types: UNSPECIFIED)
-        normalized = normalize_field_names(columns)
-        resolved_primary_key = primary_key.equal?(UNSPECIFIED) ? @primary_key : normalize_primary_key(primary_key)
-        resolved_types = if types.equal?(UNSPECIFIED)
-          @attribute_types.slice(*normalized).freeze
-        else
-          normalize_attribute_types(types)
+        @schema_mutex.synchronize do
+          bind_schema_locked(columns, primary_key: primary_key, types: types, explicit: false)
         end
-        @schema_members = normalized
-        @schema_member_index = normalized.each_with_object({}) { |col, idx| idx[col] = true }.freeze
-        @schema_loaded = true
-        @primary_key = resolved_primary_key
-        @attribute_types = resolved_types
-        rebuild_casters!
-        sync_attribute_readers(normalized)
-        normalized
       end
 
       def new(*positional, **keyword)
-        unless schema_loaded?
+        state = @schema_state
+        unless state.loaded
           label = name || inspect
           raise SchemaNotLoadedError, "schema not loaded for #{label}; bind schema or declare fields"
         end
@@ -134,45 +143,92 @@ module ValueRecord
           unless keyword.empty?
             raise ArgumentError, "cannot mix positional and keyword arguments"
           end
-          unless positional.length == @schema_members.length
-            raise ArgumentError, "wrong number of arguments (given #{positional.length}, expected #{@schema_members.length})"
+          unless positional.length == state.members.length
+            raise ArgumentError, "wrong number of arguments (given #{positional.length}, expected #{state.members.length})"
           end
 
-          attributes = build_new_positional_attributes(positional)
-          return allocate_record(attributes, baseline: nil, persisted: false, members: @schema_members)
+          attributes = build_new_positional_attributes(positional, state)
+          return allocate_record(attributes, baseline: nil, persisted: false, members: state.members)
         end
 
-        attributes = build_new_keyword_attributes(keyword)
-        allocate_record(attributes, baseline: nil, persisted: false, members: @schema_members)
+        attributes = build_new_keyword_attributes(keyword, state)
+        allocate_record(attributes, baseline: nil, persisted: false, members: state.members)
       end
 
       private
 
       def initialize_record_class_state(primary_key: :id, primary_key_explicit: false, explicit_attribute_types: EMPTY_TYPES)
-        @schema_members = [].freeze
-        @schema_member_index = EMPTY_TYPES
-        @schema_loaded = false
+        @schema_mutex = Mutex.new
         @explicit_fields = false
         @attribute_readers_module = nil
         @primary_key = primary_key
         @primary_key_explicit = primary_key_explicit
         @explicit_attribute_types = explicit_attribute_types
-        @attribute_types = explicit_attribute_types
-        @attribute_casters = EMPTY_TYPES
-        @schema_casters = [].freeze
-        rebuild_casters! unless @attribute_types.empty?
+        @schema_state = if explicit_attribute_types.empty?
+          UNLOADED_SCHEMA_STATE
+        else
+          build_schema_state(
+            members: EMPTY_MEMBERS,
+            member_index: EMPTY_TYPES,
+            attribute_types: explicit_attribute_types,
+            loaded: false
+          )
+        end
       end
 
-      def rebuild_casters!
+      def bind_schema_locked(columns, primary_key:, types:, explicit:)
+        normalized = normalize_field_names(columns)
+        resolved_primary_key = primary_key.equal?(UNSPECIFIED) ? @primary_key : normalize_primary_key(primary_key)
+        resolved_types = if types.equal?(UNSPECIFIED)
+          @schema_state.attribute_types.slice(*normalized).freeze
+        else
+          normalize_attribute_types(types)
+        end
+        member_index = normalized.each_with_object({}) { |col, idx| idx[col] = true }.freeze
+        next_state = build_schema_state(
+          members: normalized,
+          member_index: member_index,
+          attribute_types: resolved_types,
+          loaded: true
+        )
+
+        # Update readers before publishing @schema_state so lock-free readers
+        # never observe a loaded schema with missing readers or stale casters.
+        sync_attribute_readers(normalized)
+
+        @primary_key = resolved_primary_key
+        if explicit
+          @explicit_fields = true
+          @primary_key_explicit = true unless primary_key.equal?(UNSPECIFIED)
+          @explicit_attribute_types = resolved_types unless types.equal?(UNSPECIFIED)
+        end
+        @schema_state = next_state
+        normalized
+      end
+
+      def build_schema_state(members:, member_index:, attribute_types:, loaded:)
         casters_by_key = {}
-        @attribute_types.each do |key, codec|
+        attribute_types.each do |key, codec|
           casters_by_key[key] = build_caster(key, codec)
         end
-        @attribute_casters = casters_by_key.empty? ? EMPTY_TYPES : casters_by_key.freeze
+        attribute_casters = casters_by_key.empty? ? EMPTY_TYPES : casters_by_key.freeze
 
-        @schema_casters = @schema_members.map do |key|
-          @attribute_casters[key] || Caster.new(key: key, codec: nil, accepts_field_keyword: false, trusted_frozen: false)
-        end.freeze
+        schema_casters = if members.empty?
+          EMPTY_MEMBERS
+        else
+          members.map do |key|
+            attribute_casters[key] || Caster.new(key: key, codec: nil, accepts_field_keyword: false, trusted_frozen: false)
+          end.freeze
+        end
+
+        SchemaState.new(
+          members: members,
+          member_index: member_index,
+          attribute_types: attribute_types,
+          attribute_casters: attribute_casters,
+          schema_casters: schema_casters,
+          loaded: loaded
+        )
       end
 
       def build_caster(key, codec)
@@ -181,9 +237,9 @@ module ValueRecord
         Caster.new(key: key, codec: codec, accepts_field_keyword: accepts_field, trusted_frozen: trusted)
       end
 
-      def build_new_positional_attributes(positional)
+      def build_new_positional_attributes(positional, state)
         attrs = {}
-        casters = @schema_casters
+        casters = state.schema_casters
         i = 0
         len = casters.length
         while i < len
@@ -194,9 +250,9 @@ module ValueRecord
         attrs.freeze
       end
 
-      def build_new_keyword_attributes(keyword)
+      def build_new_keyword_attributes(keyword, state)
         unless keyword.empty?
-          member_index = @schema_member_index
+          member_index = state.member_index
           unknown = nil
           keyword.each_key do |key|
             next if member_index.key?(key)
@@ -209,7 +265,7 @@ module ValueRecord
         end
 
         attrs = {}
-        casters = @schema_casters
+        casters = state.schema_casters
         i = 0
         len = casters.length
         while i < len
@@ -254,28 +310,34 @@ module ValueRecord
       end
 
       def cast_attributes(attributes)
-        return attributes if @attribute_casters.empty?
+        casters = @schema_state.attribute_casters
+        return attributes if casters.empty?
 
         cast = {}
         attributes.each do |key, value|
-          cast[key] = cast_attribute_value(key, value)
+          caster = casters[key]
+          cast[key] = caster ? cast_with_caster(caster, value) : value
         end
         cast
       end
 
       def cast_attribute_value(key, value)
-        caster = @attribute_casters[key]
+        caster = @schema_state.attribute_casters[key]
         return value unless caster
 
+        cast_with_caster(caster, value)
+      end
+
+      def cast_with_caster(caster, value)
         if caster.accepts_field_keyword
-          caster.codec.cast(value, field: key)
+          caster.codec.cast(value, field: caster.key)
         else
           caster.codec.cast(value)
         end
       end
 
       def cast_and_freeze_attribute_value(key, value)
-        caster = @attribute_casters[key]
+        caster = @schema_state.attribute_casters[key]
         return ValueFreezer.freeze_copy(value) unless caster
 
         cast_and_freeze_with_caster(caster, value)
@@ -330,7 +392,7 @@ module ValueRecord
       end
 
       def hydrate_trusted(attributes, persisted: true, loaded_associations: EMPTY_ASSOCIATIONS, members: nil)
-        resolved_members = members || @schema_members
+        resolved_members = members || @schema_state.members
         baseline = persisted ? attributes : nil
         allocate_record(
           attributes,
@@ -363,7 +425,8 @@ module ValueRecord
         normalized = normalize_snapshot_attributes(attributes)
         keys = normalized.keys
         bind_inferred_schema(keys)
-        resolved_members = (@schema_members == keys) ? @schema_members : keys.freeze
+        current_members = @schema_state.members
+        resolved_members = (current_members == keys) ? current_members : keys.freeze
         allocate_record(normalized, baseline: normalized, persisted: true, members: resolved_members)
       end
 
@@ -405,7 +468,8 @@ module ValueRecord
         normalized = normalize_snapshot_attributes(attributes)
         keys = normalized.keys
         bind_inferred_schema(keys)
-        resolved_members = (@schema_members == keys) ? @schema_members : keys.freeze
+        current_members = @schema_state.members
+        resolved_members = (current_members == keys) ? current_members : keys.freeze
 
         resolved_baseline = if baseline.equal?(UNSPECIFIED) || baseline.nil?
           nil
@@ -418,9 +482,16 @@ module ValueRecord
 
       def bind_inferred_schema(columns)
         return if @explicit_fields
-        return if @schema_loaded && @schema_members == columns
+        state = @schema_state
+        return if state.loaded && state.members == columns
 
-        bind_schema(columns)
+        @schema_mutex.synchronize do
+          return if @explicit_fields
+          current = @schema_state
+          return if current.loaded && current.members == columns
+
+          bind_schema_locked(columns, primary_key: UNSPECIFIED, types: UNSPECIFIED, explicit: false)
+        end
       end
 
       def normalize_snapshot_attributes(attributes)
@@ -457,7 +528,7 @@ module ValueRecord
         existing = mod.instance_methods(false)
 
         (existing - columns).each do |removed_key|
-          mod.remove_method(removed_key)
+          mod.remove_method(removed_key) if mod.method_defined?(removed_key, false)
         end
 
         (columns - existing).each do |added_key|
@@ -587,8 +658,14 @@ module ValueRecord
     def respond_to?(method_name, include_all = false)
       if method_name.is_a?(Symbol) || method_name.is_a?(String)
         sym = method_name.to_sym
-        if self.class.method_defined?(sym) && self.class.instance_method(sym).owner.is_a?(GeneratedReaders)
-          return @attributes.key?(sym)
+        if self.class.method_defined?(sym)
+          begin
+            if self.class.instance_method(sym).owner.is_a?(GeneratedReaders)
+              return @attributes.key?(sym)
+            end
+          rescue ::NameError
+            # A concurrent schema rebind dropped the generated reader; fall through.
+          end
         end
       end
 
