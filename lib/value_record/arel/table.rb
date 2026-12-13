@@ -17,15 +17,22 @@ module ValueRecord
       include FactoryMethods
 
       attr_accessor :name
-      attr_reader :table_alias
+      attr_reader :table_alias, :type_caster
 
       def initialize(name, as: nil, type_caster: nil)
         name = name.name if name.is_a?(Symbol)
         as = as.name if as.is_a?(Symbol)
 
-        @name = name
+        # Arel builders can edit their own name until the table is frozen.
+        @name = (name.is_a?(String) && !name.frozen?) ? name.dup : name
         @type_caster = type_caster
+        as = -as if as.is_a?(String)
         @table_alias = (as.to_s == @name) ? nil : as
+      end
+
+      def freeze
+        @name = -@name if @name.is_a?(String) && !@name.frozen?
+        super
       end
 
       def alias(name = "#{self.name}_2")
@@ -88,13 +95,14 @@ module ValueRecord
 
       def hash
         # Exclude table_alias so table hashes stay stable across cyclic alias references.
-        @name.hash
+        [@name, @type_caster].hash
       end
 
       def eql?(other)
         self.class == other.class &&
           @name == other.name &&
-          @table_alias == other.table_alias
+          @table_alias == other.table_alias &&
+          @type_caster.eql?(other.type_caster)
       end
       alias_method :==, :eql?
 
@@ -109,10 +117,6 @@ module ValueRecord
       def able_to_type_cast?
         !type_caster.nil?
       end
-
-      private
-
-      attr_reader :type_caster
     end
   end
 end

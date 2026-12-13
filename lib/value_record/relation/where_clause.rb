@@ -25,8 +25,8 @@ module ValueRecord
       end
 
       def initialize(predicates = [])
-        @predicates = Array(predicates).dup.freeze
-        freeze
+        require "value_record/relation" unless defined?(NodeFreezer)
+        initialize_trusted(NodeFreezer.freeze_node(Array(predicates)))
       end
 
       def empty?
@@ -96,12 +96,12 @@ module ValueRecord
         return WhereClause.empty if nodes.empty?
 
         inverted_predicates = if nodes.size == 1
-          [invert_predicate(nodes.first)].freeze
+          [invert_predicate(nodes.first)]
         else
-          [Arel::Nodes::Not.new(ast)].freeze
+          [Arel::Nodes::Not.new(ast)]
         end
 
-        WhereClause.from_trusted(inverted_predicates)
+        WhereClause.new(inverted_predicates)
       end
 
       def ast

@@ -240,7 +240,7 @@ module ValueRecord
         when Arel::Nodes::SqlLiteral, String
           node.frozen?
         when Arel::BindValue
-          node.frozen? && deeply_frozen?(node.name) && deeply_frozen?(node.value)
+          node.frozen? && deeply_frozen?(node.name) && deeply_frozen?(node.value) && frozen_codec?(node.type)
         when Arel::Nodes::BindParam
           node.frozen? && deeply_frozen?(node.value)
         when Arel::Nodes::Casted
@@ -260,7 +260,7 @@ module ValueRecord
         when Arel::Attributes::Attribute
           node.frozen? && deeply_frozen?(node.name) && deeply_frozen?(node.relation)
         when Arel::Table
-          node.frozen? && deeply_frozen?(node.name) && deeply_frozen?(node.table_alias)
+          node.frozen? && deeply_frozen?(node.name) && deeply_frozen?(node.table_alias) && frozen_codec?(node.type_caster)
         when Arel::SelectManager
           node.frozen? && deeply_frozen?(node.ast)
         when Arel::Nodes::SelectStatement
@@ -293,6 +293,23 @@ module ValueRecord
         end
       end
 
+      def frozen_codec?(codec)
+        codec.nil? || (codec.is_a?(Types::Codec) && codec.frozen?)
+      end
+
+      def freeze_codec(codec)
+        copy = ValueFreezer.freeze_copy(codec)
+        return copy if copy.equal?(codec) || codec.singleton_methods.empty?
+
+        # ValueFreezer uses dup, which drops per-instance serialization methods.
+        result = codec.clone(freeze: false)
+        copy.each_pair { |key, value| result[key] = value } if copy.is_a?(Struct)
+        copy.instance_variables.each do |ivar|
+          result.instance_variable_set(ivar, copy.instance_variable_get(ivar))
+        end
+        result.freeze
+      end
+
       def copy_node(node)
         case node
         when Arel::Nodes::SqlLiteral
@@ -322,7 +339,7 @@ module ValueRecord
           copy = node.class.allocate
           copy.instance_variable_set(:@name, yield(node.name))
           copy.instance_variable_set(:@table_alias, node.table_alias ? yield(node.table_alias) : nil)
-          copy.instance_variable_set(:@type_caster, node.instance_variable_get(:@type_caster))
+          copy.instance_variable_set(:@type_caster, freeze_codec(node.type_caster))
           copy.freeze
         when Arel::SelectManager
           copy = node.class.allocate
@@ -358,7 +375,8 @@ module ValueRecord
         when Arel::BindValue
           node.with(
             name: ValueFreezer.freeze_copy(node.name),
-            value: ValueFreezer.freeze_copy(node.value)
+            value: ValueFreezer.freeze_copy(node.value),
+            type: freeze_codec(node.type)
           )
         when Arel::Nodes::BoundSqlLiteral, Arel::Nodes::True, Arel::Nodes::False, Arel::Nodes::Distinct
           node.dup.freeze
@@ -458,7 +476,7 @@ module ValueRecord
           raise ArgumentError, "null_relation must be true or false"
         end
 
-        @where_clause = where_clause
+        @where_clause = freeze_clause(where_clause)
         @select_values = freeze_node_array(select_values)
         @joins_values = if joins_values.empty?
           EMPTY_ARRAY
@@ -470,7 +488,7 @@ module ValueRecord
         @includes_values = frozen_includes
         @preload_values = frozen_preloads
         @group_values = freeze_node_array(group_values)
-        @having_clause = having_clause
+        @having_clause = freeze_clause(having_clause)
         @order_values = freeze_node_array(order_values)
         @limit_value = limit_value
         @offset_value = offset_value
@@ -514,7 +532,7 @@ module ValueRecord
 
       def replace_order_values(orders)
         copy_with_fields(@where_clause, @select_values, @joins_values, @includes_values, @preload_values,
-          @group_values, @having_clause, orders, @limit_value, @offset_value, @distinct_value, @null_relation)
+          @group_values, @having_clause, freeze_node_array(orders), @limit_value, @offset_value, @distinct_value, @null_relation)
       end
 
       def replace_limit_value(value)
@@ -652,6 +670,11 @@ module ValueRecord
         @distinct_value = distinct_value
         @null_relation = null_relation
         freeze
+      end
+
+      def freeze_clause(clause)
+        predicates = freeze_node_array(clause.predicates)
+        predicates.equal?(clause.predicates) ? clause : WhereClause.from_trusted(predicates)
       end
 
       def freeze_node_array(values)
@@ -1030,8 +1053,7 @@ module ValueRecord
       frozen_inverted = if predicates.size == 1 && (single = predicates.first).instance_of?(Arel::Nodes::Equality)
         [Arel::Nodes::NotEqual.new(single.left, single.right).freeze].freeze
       else
-        inverted = WhereClause.from_trusted(predicates.freeze).invert.predicates
-        inverted.map { |node| freeze_node(node) }.freeze
+        WhereClause.from_trusted(predicates.freeze).invert.predicates
       end
       existing = @state.where_clause.predicates
       combined = existing.empty? ? frozen_inverted : (existing + frozen_inverted).freeze
@@ -1086,7 +1108,7 @@ module ValueRecord
 
       seen = {}
       conditions.flat_map do |key, value|
-        target, real_table_name = value.is_a?(Hash) ? resolve_predicate_target(key) : nil
+        target, join = value.is_a?(Hash) ? resolve_predicate_target(key) : nil
         next Arel::Nodes::False.new.freeze if target && value.empty?
 
         attributes = target ? value : {key => value}
@@ -1097,17 +1119,17 @@ module ValueRecord
 
           seen[attribute] = true
         end
-        builder = (table == @table) ? @predicate_builder : joined_predicate_builder(table, real_table_name)
+        builder = join ? joined_predicate_builder(join) : @predicate_builder
         build_table_predicates(table, attributes, builder)
       end
     end
 
     def resolve_predicate_target(key)
       name = validate_column_name(key)
-      return [@table, @table.name] if name == @table.name
+      return [@table, nil] if name == @table.name
 
       join = joins_values.find { |entry| entry.table_alias == name } || joined_table(name)
-      return [join.table, join.table_name] if join
+      return [join.table, join] if join
 
       check_unjoined_eager_load!(name)
 
@@ -1139,12 +1161,18 @@ module ValueRecord
       matching.first
     end
 
-    def joined_predicate_builder(table, table_name)
+    def joined_predicate_builder(join)
       source = @executor.is_a?(Executor) ? @executor : @model
       cache = source.schema_cache if source.respond_to?(:schema_cache)
       return unless cache
 
-      PredicateBuilder.new(table, cache.fetch(table_name), type_registry: source.type_registry)
+      target = join.path.reduce(@model) { |model, name| model.reflect_on_association(name).target_class }
+      primary_key = target.send(:schema_primary_key_override) if target.respond_to?(:schema_primary_key_override, true)
+      registry = target.type_registry if target.respond_to?(:type_registry)
+      registry = source.type_registry if registry.nil? || registry.equal?(Types.default_registry)
+      attribute_types = target.explicit_attribute_types if target.respond_to?(:explicit_attribute_types)
+      metadata = cache.fetch(join.table_name, primary_key: primary_key)
+      PredicateBuilder.new(join.table, metadata, type_registry: registry, attribute_types:)
     end
 
     def build_table_predicates(table, conditions, builder)
@@ -1564,7 +1592,7 @@ module ValueRecord
         raise ArgumentError, "table must be a ValueRecord::Arel::Table"
       end
 
-      resolved.frozen? ? resolved : resolved.dup.freeze
+      freeze_node(resolved)
     end
 
     def resolve_state(state)
