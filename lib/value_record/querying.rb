@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "value_record/arel"
+require "value_record/associations/naming"
 require "value_record/errors"
 require "value_record/relation"
 require "value_record/relation/executor"
@@ -67,9 +68,7 @@ module ValueRecord
 
     def type_registry=(registry)
       valid = registry.nil? || (registry.respond_to?(:for_column) && registry.respond_to?(:resolve!))
-      unless valid
-        raise ArgumentError, "type_registry must respond to #for_column and #resolve!, or be nil"
-      end
+      raise ArgumentError, "type_registry must respond to #for_column and #resolve!, or be nil" unless valid
 
       @type_registry = registry
       reset_query_cache
@@ -179,9 +178,7 @@ module ValueRecord
       end
 
       normalized = value.to_s
-      if normalized.empty?
-        raise ArgumentError, "table_name cannot be empty"
-      end
+      raise ArgumentError, "table_name cannot be empty" if normalized.empty?
 
       @table_name = normalized.dup.freeze
       @arel_table_cache = nil
@@ -253,174 +250,50 @@ module ValueRecord
       cached_root_relation(Relation)
     end
 
-    def none
-      all.none
-    end
-
-    def joins_values
-      all.joins_values
-    end
-
-    def joins(*associations)
-      all.joins(*associations)
-    end
-
-    def left_joins(*associations)
-      all.left_joins(*associations)
-    end
+    def none = all.none
+    def joins_values = all.joins_values
+    def joins(*associations) = all.joins(*associations)
+    def left_joins(*associations) = all.left_joins(*associations)
     alias_method :left_outer_joins, :left_joins
 
-    def includes_values
-      all.includes_values
-    end
-
-    def includes(*associations)
-      all.includes(*associations)
-    end
-
-    def preload_values
-      all.preload_values
-    end
-
-    def preload(*associations)
-      all.preload(*associations)
-    end
-
-    def where(*args, **kwargs)
-      all.where(*args, **kwargs)
-    end
-
-    def select(*columns, **aliases, &block)
-      all.select(*columns, **aliases, &block)
-    end
-
-    def reselect(*columns, **aliases, &block)
-      all.reselect(*columns, **aliases, &block)
-    end
-
-    def group(*columns)
-      all.group(*columns)
-    end
-
-    def having(*args, **kwargs)
-      all.having(*args, **kwargs)
-    end
-
-    def order(*args, **kwargs)
-      all.order(*args, **kwargs)
-    end
-
-    def reorder(*args, **kwargs)
-      all.reorder(*args, **kwargs)
-    end
-
-    def reverse_order
-      all.reverse_order
-    end
-
-    def limit(value)
-      all.limit(value)
-    end
-
-    def offset(value)
-      all.offset(value)
-    end
-
-    def distinct(value = true)
-      all.distinct(value)
-    end
-
-    def find(*ids)
-      all.find(*ids)
-    end
-
-    def find_each(...)
-      all.find_each(...)
-    end
-
-    def find_in_batches(...)
-      all.find_in_batches(...)
-    end
-
-    def find_by(*args, **kwargs)
-      all.find_by(*args, **kwargs)
-    end
-
-    def find_by!(*args, **kwargs)
-      all.find_by!(*args, **kwargs)
-    end
-
-    def first(limit = nil)
-      all.first(limit)
-    end
-
-    def first!
-      all.first!
-    end
-
-    def take(...)
-      all.take(...)
-    end
-
-    def take!
-      all.take!
-    end
-
-    def last(...)
-      all.last(...)
-    end
-
-    def last!
-      all.last!
-    end
-
-    def exists?(...)
-      all.exists?(...)
-    end
-
-    def any?(&block)
-      all.any?(&block)
-    end
-
-    def none?(&block)
-      all.none?(&block)
-    end
-
-    def empty?
-      all.empty?
-    end
-
-    def count(...)
-      all.count(...)
-    end
-
-    def sum(...)
-      all.sum(...)
-    end
-
-    def minimum(...)
-      all.minimum(...)
-    end
-
-    def maximum(...)
-      all.maximum(...)
-    end
-
-    def average(...)
-      all.average(...)
-    end
-
-    def pluck(...)
-      all.pluck(...)
-    end
-
-    def pick(...)
-      all.pick(...)
-    end
-
-    def ids
-      all.ids
-    end
+    def includes_values = all.includes_values
+    def includes(*associations) = all.includes(*associations)
+    def preload_values = all.preload_values
+    def preload(*associations) = all.preload(*associations)
+    def where(*args, **kwargs) = all.where(*args, **kwargs)
+    def select(*columns, **aliases, &block) = all.select(*columns, **aliases, &block)
+    def reselect(*columns, **aliases, &block) = all.reselect(*columns, **aliases, &block)
+    def group(*columns) = all.group(*columns)
+    def having(*args, **kwargs) = all.having(*args, **kwargs)
+    def order(*args, **kwargs) = all.order(*args, **kwargs)
+    def reorder(*args, **kwargs) = all.reorder(*args, **kwargs)
+    def reverse_order = all.reverse_order
+    def limit(value) = all.limit(value)
+    def offset(value) = all.offset(value)
+    def distinct(value = true) = all.distinct(value)
+    def find(*ids) = all.find(*ids)
+    def find_each(...) = all.find_each(...)
+    def find_in_batches(...) = all.find_in_batches(...)
+    def find_by(*args, **kwargs) = all.find_by(*args, **kwargs)
+    def find_by!(*args, **kwargs) = all.find_by!(*args, **kwargs)
+    def first(limit = nil) = all.first(limit)
+    def first! = all.first!
+    def take(...) = all.take(...)
+    def take! = all.take!
+    def last(...) = all.last(...)
+    def last! = all.last!
+    def exists?(...) = all.exists?(...)
+    def any?(&block) = all.any?(&block)
+    def none?(&block) = all.none?(&block)
+    def empty? = all.empty?
+    def count(...) = all.count(...)
+    def sum(...) = all.sum(...)
+    def minimum(...) = all.minimum(...)
+    def maximum(...) = all.maximum(...)
+    def average(...) = all.average(...)
+    def pluck(...) = all.pluck(...)
+    def pick(...) = all.pick(...)
+    def ids = all.ids
 
     private
 
@@ -525,24 +398,7 @@ module ValueRecord
       end
 
       basename = class_name.split("::").last
-      pluralize_word(underscore_name(basename)).freeze
-    end
-
-    def underscore_name(basename)
-      basename
-        .gsub(/([A-Z]+)([A-Z][a-z])/, '\1_\2')
-        .gsub(/([a-z\d])([A-Z])/, '\1_\2')
-        .downcase
-    end
-
-    def pluralize_word(word)
-      if word.end_with?("s", "x", "z", "ch", "sh")
-        "#{word}es"
-      elsif /[^aeiou]y\z/.match?(word)
-        "#{word.delete_suffix("y")}ies"
-      else
-        "#{word}s"
-      end
+      Associations::Naming.pluralize(Associations::Naming.underscore(basename)).freeze
     end
   end
 end

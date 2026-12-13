@@ -342,4 +342,30 @@ module ValueRecord
       [klass, hash_value(attributes)].hash
     end
   end
+
+  module ValueMethods
+    def to_h(&block)
+      return ValueFreezer.freeze_copy(@attributes.to_h(&block)) if block
+
+      @attributes
+    end
+
+    def deconstruct
+      @attributes.values.freeze
+    end
+
+    def deconstruct_keys(keys)
+      return @attributes if keys.nil?
+      unless keys.is_a?(Array)
+        ::Kernel.raise ::TypeError, "wrong argument type #{keys.class} (expected Array or nil)"
+      end
+
+      @attributes.slice(*keys).freeze
+    end
+
+    def hash
+      ValueEquality.attributes_hash(self.class, @attributes)
+    end
+  end
+  private_constant :ValueMethods
 end

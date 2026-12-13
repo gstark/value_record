@@ -337,29 +337,13 @@ module ValueRecord
           end
         end
 
-        def visit_Arel_Nodes_GreaterThanOrEqual(o, collector)
-          visit_ordered_comparison(o, collector, " >= ", "1=0", "1=1")
-        end
+        def visit_Arel_Nodes_GreaterThanOrEqual(o, collector) = visit_ordered_comparison(o, collector, " >= ", "1=0", "1=1")
+        def visit_Arel_Nodes_GreaterThan(o, collector) = visit_ordered_comparison(o, collector, " > ", "1=0", "1=1")
+        def visit_Arel_Nodes_LessThanOrEqual(o, collector) = visit_ordered_comparison(o, collector, " <= ", "1=1", "1=0")
+        def visit_Arel_Nodes_LessThan(o, collector) = visit_ordered_comparison(o, collector, " < ", "1=1", "1=0")
 
-        def visit_Arel_Nodes_GreaterThan(o, collector)
-          visit_ordered_comparison(o, collector, " > ", "1=0", "1=1")
-        end
-
-        def visit_Arel_Nodes_LessThanOrEqual(o, collector)
-          visit_ordered_comparison(o, collector, " <= ", "1=1", "1=0")
-        end
-
-        def visit_Arel_Nodes_LessThan(o, collector)
-          visit_ordered_comparison(o, collector, " < ", "1=1", "1=0")
-        end
-
-        def visit_Arel_Nodes_Matches(o, collector)
-          visit_match(o, collector, " LIKE ")
-        end
-
-        def visit_Arel_Nodes_DoesNotMatch(o, collector)
-          visit_match(o, collector, " NOT LIKE ")
-        end
+        def visit_Arel_Nodes_Matches(o, collector) = visit_match(o, collector, " LIKE ")
+        def visit_Arel_Nodes_DoesNotMatch(o, collector) = visit_match(o, collector, " NOT LIKE ")
 
         def visit_Arel_Nodes_JoinSource(o, collector)
           if o.left
@@ -376,21 +360,10 @@ module ValueRecord
           visit(o.left, collector)
         end
 
-        def visit_Arel_Nodes_FullOuterJoin(o, collector)
-          visit_join(o, collector, "FULL OUTER JOIN ")
-        end
-
-        def visit_Arel_Nodes_OuterJoin(o, collector)
-          visit_join(o, collector, "LEFT OUTER JOIN ")
-        end
-
-        def visit_Arel_Nodes_RightOuterJoin(o, collector)
-          visit_join(o, collector, "RIGHT OUTER JOIN ")
-        end
-
-        def visit_Arel_Nodes_InnerJoin(o, collector)
-          visit_join(o, collector, "INNER JOIN ")
-        end
+        def visit_Arel_Nodes_FullOuterJoin(o, collector) = visit_join(o, collector, "FULL OUTER JOIN ")
+        def visit_Arel_Nodes_OuterJoin(o, collector) = visit_join(o, collector, "LEFT OUTER JOIN ")
+        def visit_Arel_Nodes_RightOuterJoin(o, collector) = visit_join(o, collector, "RIGHT OUTER JOIN ")
+        def visit_Arel_Nodes_InnerJoin(o, collector) = visit_join(o, collector, "INNER JOIN ")
 
         def visit_Arel_Nodes_On(o, collector)
           collector << "ON "
@@ -416,13 +389,8 @@ module ValueRecord
           collector
         end
 
-        def visit_Arel_Nodes_In(o, collector)
-          visit_in_predicate(o, collector, " IN (", "1=0")
-        end
-
-        def visit_Arel_Nodes_NotIn(o, collector)
-          visit_in_predicate(o, collector, " NOT IN (", "1=1")
-        end
+        def visit_Arel_Nodes_In(o, collector) = visit_in_predicate(o, collector, " IN (", "1=0")
+        def visit_Arel_Nodes_NotIn(o, collector) = visit_in_predicate(o, collector, " NOT IN (", "1=1")
 
         def visit_Arel_Nodes_And(o, collector)
           inject_join(o.children, collector, " AND ")
@@ -441,21 +409,10 @@ module ValueRecord
           visit_write_value(o.right, collector)
         end
 
-        def visit_Arel_Nodes_Equality(o, collector)
-          visit_equality(o, collector, " = ", " IS NULL", "1=0")
-        end
-
-        def visit_Arel_Nodes_IsNotDistinctFrom(o, collector)
-          visit_distinct_from(o, collector, " IS NULL", " = 0")
-        end
-
-        def visit_Arel_Nodes_IsDistinctFrom(o, collector)
-          visit_distinct_from(o, collector, " IS NOT NULL", " = 1")
-        end
-
-        def visit_Arel_Nodes_NotEqual(o, collector)
-          visit_equality(o, collector, " != ", " IS NOT NULL", "1=1")
-        end
+        def visit_Arel_Nodes_Equality(o, collector) = visit_equality(o, collector, " = ", " IS NULL", "1=0")
+        def visit_Arel_Nodes_IsNotDistinctFrom(o, collector) = visit_distinct_from(o, collector, negated: true)
+        def visit_Arel_Nodes_IsDistinctFrom(o, collector) = visit_distinct_from(o, collector, negated: false)
+        def visit_Arel_Nodes_NotEqual(o, collector) = visit_equality(o, collector, " != ", " IS NOT NULL", "1=1")
 
         def visit_Arel_Nodes_As(o, collector)
           collector = visit(o.left, collector)
@@ -518,23 +475,6 @@ module ValueRecord
 
           collector << o.to_s
         end
-
-        def unsupported(o, _collector)
-          raise UnsupportedVisitError.new(o)
-        end
-
-        alias_method :visit_BigDecimal, :unsupported
-        alias_method :visit_Class, :unsupported
-        alias_method :visit_Date, :unsupported
-        alias_method :visit_DateTime, :unsupported
-        alias_method :visit_FalseClass, :unsupported
-        alias_method :visit_Float, :unsupported
-        alias_method :visit_Hash, :unsupported
-        alias_method :visit_NilClass, :unsupported
-        alias_method :visit_String, :unsupported
-        alias_method :visit_Symbol, :unsupported
-        alias_method :visit_Time, :unsupported
-        alias_method :visit_TrueClass, :unsupported
 
         def visit_Array(o, collector)
           inject_join(o, collector, ", ")
@@ -741,11 +681,11 @@ module ValueRecord
           end
         end
 
-        def visit_distinct_from(o, collector, null_sql, result_sql)
+        def visit_distinct_from(o, collector, negated:)
           if o.right.nil?
-            visit_operand(o.left, collector) << null_sql
+            visit_operand(o.left, collector) << (negated ? " IS NULL" : " IS NOT NULL")
           else
-            is_distinct_from(o, collector) << result_sql
+            is_distinct_from(o, collector) << (negated ? " = 0" : " = 1")
           end
         end
 

@@ -2,7 +2,24 @@
 
 module ValueRecord
   module Schema
+    module TableName
+      private
+
+      def resolve_name(table_name, schema)
+        name = table_name.to_s
+        schema, name = name.split(".", 2) if schema.nil? && name.include?(".")
+        schema = schema.nil? ? @default_schema : -schema.to_s
+        if name.empty? || name.include?(".") || schema == ""
+          raise ArgumentError, "Expected a table name or schema.table"
+        end
+        [schema, name]
+      end
+    end
+    private_constant :TableName
+
     class Introspector
+      include TableName
+
       RELATION_KINDS = {
         "r" => :table, "p" => :partitioned_table, "v" => :view,
         "m" => :materialized_view, "f" => :foreign_table
@@ -131,9 +148,7 @@ module ValueRecord
       def inspect_table(table_name, schema: nil, primary_key: nil)
         schema, name = resolve_name(table_name, schema)
         rows = @adapter.execute(CATALOG_SQL, [schema, name], category: :schema, schema: true).hashes
-        if rows.empty?
-          raise TableNotFoundError, "Table #{[schema, name].compact.join(".").inspect} not found"
-        end
+        raise TableNotFoundError, "Table #{[schema, name].compact.join(".").inspect} not found" if rows.empty?
 
         relation = rows.first
         relation_kind = RELATION_KINDS.fetch(relation["relkind"])
@@ -146,16 +161,6 @@ module ValueRecord
       end
 
       private
-
-      def resolve_name(table_name, schema)
-        name = table_name.to_s
-        schema, name = name.split(".", 2) if schema.nil? && name.include?(".")
-        schema = schema.nil? ? @default_schema : schema.to_s
-        if name.empty? || name.include?(".") || schema == ""
-          raise ArgumentError, "Expected a table name or schema.table"
-        end
-        [schema, name]
-      end
 
       def resolve_primary_key(rows, override)
         table = "#{rows.first["nspname"]}.#{rows.first["relname"]}"

@@ -1,11 +1,11 @@
 # frozen_string_literal: true
 
+require "value_record/persistence/bulk_inserter"
 require "value_record/relation/finder_methods"
 
 module ValueRecord
   module Persistence
-    class Upserter
-      MAX_PARAMETERS = BulkInserter::MAX_PARAMETERS
+    class Upserter < BulkWriter
       INTEGER_TYPE_NAMES = %w[int2 int4 int8].freeze
       STALE_INDEX_SENTINEL = "__vr_stale_index"
       POSTGRES_EPOCH = Time.utc(2000).to_i
@@ -136,33 +136,23 @@ module ValueRecord
         private_class_method :introspect
       end
 
-      private_constant :MAX_PARAMETERS, :POSTGRES_EPOCH, :INTEGER_TYPE_NAMES, :STALE_INDEX_SENTINEL, :NAN_KEY_SENTINEL,
+      private_constant :POSTGRES_EPOCH, :INTEGER_TYPE_NAMES, :STALE_INDEX_SENTINEL, :NAN_KEY_SENTINEL,
         :IndexInfo, :ConflictTarget, :IndexCatalog
 
-      def initialize(model)
-        @model = model
-      end
-
       def call(rows, unique_by:, update_only:, returning:, batch_size:)
-        raise ArgumentError, "Expected an Array of rows" unless rows.is_a?(Array)
-        if !batch_size.nil? && !(batch_size.is_a?(Integer) && batch_size.positive?)
-          raise ArgumentError, "batch_size must be a positive Integer"
-        end
+        validate_batch!(rows, batch_size)
         unique_spec = normalize_unique_by(unique_by)
         explicit_updates = normalize_update_only(update_only)
         return BulkInsertResult.new(0, [].freeze) if rows.empty?
 
-        values = normalize_rows(rows)
-        @target = InsertTarget.new(@model)
-        @quoter = Arel::Quoter.default
-        codecs = @columns.to_h { |name| [name, @target.insert_codec!(name)] }
+        values = prepare_rows(rows)
+        codecs = insert_codecs
         prepare_upsert_plan!(unique_spec, explicit_updates)
         @returning = returning_columns(returning)
         serialize_rows!(values, codecs)
         validate_unique_conflict_keys!(values)
 
-        limit = MAX_PARAMETERS / @columns.size
-        size = batch_size ? [batch_size, limit].min : limit
+        size = batch_size_for(batch_size)
         run_upsert_with_stale_index_retry(values, size, unique_spec, explicit_updates)
       end
 
@@ -182,12 +172,7 @@ module ValueRecord
       def run_upsert_with_stale_index_retry(values, size, unique_spec, explicit_updates)
         retried = false
         begin
-          return upsert_batches(values, size) if values.size <= size
-
-          unless @target.adapter.respond_to?(:transaction)
-            raise ConfigurationError, "Multi-batch upsert_all requires an adapter supporting #transaction"
-          end
-          @target.adapter.transaction { upsert_batches(values, size) }
+          run_batches(values, size, "upsert_all")
         rescue StatementError => error
           stale = error.sqlstate == "22P02" && stale_index_error?(error)
           # Invalidate the cache that supplied the plan, after any batch transaction unwinds.
@@ -233,19 +218,6 @@ module ValueRecord
         raise ArgumentError, "Duplicate column in update_only" unless names.uniq.size == names.size
 
         names
-      end
-
-      def normalize_rows(rows)
-        rows.map.with_index do |row, i|
-          attributes = InsertAttributes.normalize(row)
-          @columns = attributes.keys if i.zero?
-          unless attributes.size == @columns.size && @columns.all? { |name| attributes.key?(name) }
-            missing = @columns - attributes.keys
-            extra = attributes.keys - @columns
-            raise ArgumentError, "Inconsistent columns in row #{i + 1} (missing: #{missing.inspect}, extra: #{extra.inspect})"
-          end
-          attributes
-        end
       end
 
       def resolve_conflict_target(unique_spec)
@@ -411,9 +383,7 @@ module ValueRecord
         if column.primary_key? && column.identity?
           raise ArgumentError, "Cannot update primary key / identity column #{name.inspect} on table #{table_name}"
         end
-        if column.identity?
-          raise ArgumentError, "Cannot update identity column #{name.inspect} on table #{table_name}"
-        end
+        raise ArgumentError, "Cannot update identity column #{name.inspect} on table #{table_name}" if column.identity?
         if column.primary_key?
           raise ArgumentError, "Cannot update primary key column #{name.inspect} on table #{table_name}"
         end
@@ -443,12 +413,6 @@ module ValueRecord
           !column.primary_key? &&
           !@conflict_target.columns.include?(version_col) &&
           INTEGER_TYPE_NAMES.include?(column.type_name)
-      end
-
-      def serialize_rows!(values, codecs)
-        values.map! do |row|
-          codecs.map { |name, codec| Types.serialize_once(codec, row.fetch(name), field: name) }
-        end
       end
 
       def validate_unique_conflict_keys!(values)
@@ -585,81 +549,16 @@ module ValueRecord
         value
       end
 
-      def returning_columns(returning)
-        case returning
-        when nil then Array(@target.table.primary_key)
-        when false then []
-        when true, :* then :*
-        else
-          keys = returning.is_a?(Array) ? returning : [returning]
-          names = keys.map { |key| InsertAttributes.normalize_key!(key) }
-          raise ArgumentError, "Duplicate returning column" unless names.uniq.size == names.size
-
-          names.each { |name| @target.column!(name) }
-        end
-      end
-
-      def upsert_batches(values, size)
-        statements = {}
-        rows = []
-        @batch_index = 0
-        count = values.each_slice(size).sum do |batch|
-          sql = statements[batch.size] ||= upsert_sql(batch.size)
-          result = @target.execute_write_sql(sql, batch.flatten(1), category: :insert)
-          rows.concat(returned_rows(result)) unless result.empty?
-          @batch_index += 1
-          result.affected_rows
-        end
-        BulkInsertResult.new(count, rows.freeze)
-      end
-
       def stale_index_error?(error)
         error.message.include?(STALE_INDEX_SENTINEL) ||
           error.cause&.message&.include?(STALE_INDEX_SENTINEL) == true
       end
 
-      def returned_rows(result)
-        mode = (@returning == :*) ? :record : :projection
-        @mapper ||= @target.mapper(mode)
-        rows = begin
-          @mapper.map(result)
-        rescue IncompleteRecordError
-          raise unless mode == :record
-
-          @mapper = @target.reload_table_mapper
-          @mapper.map(result)
-        end
-        (mode == :record) ? rows : rows.map(&:to_h)
-      end
-
-      def upsert_sql(size)
-        sql = "INSERT INTO #{@quoter.quote_table_name(@target.table_name)}"
+      def insert_sql(size)
         # Hide the table name so EXCLUDED always refers to the proposed row.
-        sql << " AS vr_target" if @target.table.name == "excluded"
-        sql << " (#{quoted_columns(@columns)}) VALUES "
-        guard_expr = index_guard_expr
-        if guard_expr
-          first_col = @target.table.column!(@columns.first)
-          first_sql_type = first_col.base_sql_type || first_col.sql_type
+        build_insert_sql(size, alias_target: @target.table.name == "excluded", guard: index_guard_expr) do |sql|
+          sql << " ON CONFLICT #{conflict_clause} DO UPDATE SET #{update_assignments}"
         end
-        index = 0
-        sql << Array.new(size) do
-          "(" + @columns.map do
-            placeholder = "$#{index += 1}"
-            if index == 1 && guard_expr
-              "CASE WHEN (#{guard_expr}) THEN #{placeholder}::#{first_sql_type} END"
-            else
-              placeholder
-            end
-          end.join(", ") + ")"
-        end.join(", ")
-        sql << " ON CONFLICT #{conflict_clause} DO UPDATE SET #{update_assignments}"
-        if @returning == :*
-          sql << " RETURNING *"
-        elsif !@returning.empty?
-          sql << " RETURNING #{quoted_columns(@returning)}"
-        end
-        sql
       end
 
       def index_guard_expr
@@ -696,14 +595,6 @@ module ValueRecord
           assignments << "#{quoted_ver} = #{table_ref}.#{quoted_ver} + 1"
         end
         assignments.join(", ")
-      end
-
-      def quoted_columns(names)
-        names.map { |name| quote_identifier(name) }.join(", ")
-      end
-
-      def quote_identifier(name)
-        (name == :* || name == "*") ? '"*"' : @quoter.quote_column_name(name)
       end
     end
     private_constant :Upserter

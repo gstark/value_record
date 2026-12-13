@@ -156,9 +156,7 @@ module ValueRecord
         end
 
         if !positional.empty?
-          unless keyword.empty?
-            raise ArgumentError, "cannot mix positional and keyword arguments"
-          end
+          raise ArgumentError, "cannot mix positional and keyword arguments" unless keyword.empty?
           unless positional.length == state.members.length
             raise ArgumentError, "wrong number of arguments (given #{positional.length}, expected #{state.members.length})"
           end
@@ -306,19 +304,13 @@ module ValueRecord
 
       def normalize_attribute_types(types)
         return EMPTY_TYPES if types.nil?
-        unless types.is_a?(Hash)
-          raise ArgumentError, "attribute types must be a Hash (got #{types.class})"
-        end
+        raise ArgumentError, "attribute types must be a Hash (got #{types.class})" unless types.is_a?(Hash)
 
         normalized = {}
         types.each do |key, codec|
           sym = normalize_field_name(key)
-          if normalized.key?(sym)
-            raise ArgumentError, "duplicate attribute type: #{sym.inspect}"
-          end
-          unless codec.respond_to?(:cast)
-            raise ArgumentError, "attribute type for #{sym.inspect} must respond to #cast"
-          end
+          raise ArgumentError, "duplicate attribute type: #{sym.inspect}" if normalized.key?(sym)
+          raise ArgumentError, "attribute type for #{sym.inspect} must respond to #cast" unless codec.respond_to?(:cast)
 
           normalized[sym] = codec
         end
@@ -384,24 +376,18 @@ module ValueRecord
         end
 
         name_str = column.to_s
-        unless ColumnName.valid?(name_str)
-          raise ArgumentError, "invalid field name: #{column.inspect}"
-        end
+        raise ArgumentError, "invalid field name: #{column.inspect}" unless ColumnName.valid?(name_str)
 
         name_str.to_sym
       end
 
       def normalize_field_names(columns)
-        unless columns.is_a?(Array)
-          raise ArgumentError, "schema requires an Array of field names"
-        end
+        raise ArgumentError, "schema requires an Array of field names" unless columns.is_a?(Array)
 
         seen = {}
         columns.map do |column|
           sym = normalize_field_name(column)
-          if seen.key?(sym)
-            raise ArgumentError, "duplicate field name: #{sym.inspect}"
-          end
+          raise ArgumentError, "duplicate field name: #{sym.inspect}" if seen.key?(sym)
 
           seen[sym] = true
           sym
@@ -464,12 +450,8 @@ module ValueRecord
 
       def rebaseline_unchanged(record)
         validate_record_instance!(record)
-        unless record.persisted?
-          raise RecordNotPersistedError, "cannot update an unsaved #{name || inspect}"
-        end
-        if record.changed?
-          raise ArgumentError, "record has unsaved changes"
-        end
+        raise RecordNotPersistedError, "cannot update an unsaved #{name || inspect}" unless record.persisted?
+        raise ArgumentError, "record has unsaved changes" if record.changed?
 
         attributes = record.instance_variable_get(:@attributes)
         baseline = record.instance_variable_get(:@baseline)
@@ -525,9 +507,7 @@ module ValueRecord
         symbolized = {}
         attributes.each do |key, value|
           sym = normalize_field_name(key)
-          if symbolized.key?(sym)
-            raise ArgumentError, "duplicate attribute: #{sym.inspect}"
-          end
+          raise ArgumentError, "duplicate attribute: #{sym.inspect}" if symbolized.key?(sym)
 
           symbolized[sym] = value
         end
@@ -630,46 +610,20 @@ module ValueRecord
       @changes.key?(normalize_attribute_key(attribute))
     end
 
-    def to_h(&block)
-      return ValueFreezer.freeze_copy(@attributes.to_h(&block)) if block
-
-      @attributes
-    end
-
-    def deconstruct
-      @attributes.values.freeze
-    end
-
-    def deconstruct_keys(keys)
-      return @attributes if keys.nil?
-      unless keys.is_a?(Array)
-        ::Kernel.raise ::TypeError, "wrong argument type #{keys.class} (expected Array or nil)"
-      end
-
-      @attributes.slice(*keys).freeze
+    # Keep these methods directly on Record for public_instance_methods(false).
+    ValueMethods.public_instance_methods(false).each do |name|
+      define_method(name, ValueMethods.instance_method(name))
     end
 
     def ==(other)
       # History and loaded associations do not contribute to value equality.
-      return false unless other.instance_of?(self.class)
-
-      other_attrs = other.instance_variable_get(:@attributes)
-      return true if @attributes.equal?(other_attrs)
-
-      ValueEquality.attributes_equal?(@attributes, other_attrs)
+      other.instance_of?(self.class) &&
+        ValueEquality.attributes_equal?(@attributes, other.instance_variable_get(:@attributes))
     end
 
     def eql?(other)
-      return false unless other.instance_of?(self.class)
-
-      other_attrs = other.instance_variable_get(:@attributes)
-      return true if @attributes.equal?(other_attrs)
-
-      ValueEquality.attributes_eql?(@attributes, other_attrs)
-    end
-
-    def hash
-      ValueEquality.attributes_hash(self.class, @attributes)
+      other.instance_of?(self.class) &&
+        ValueEquality.attributes_eql?(@attributes, other.instance_variable_get(:@attributes))
     end
 
     def inspect

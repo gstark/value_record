@@ -27,21 +27,11 @@ module ValueRecord
         end
 
         def visit_Arel_Nodes_InnerJoin(o, collector)
-          return super if o.right
-
-          collector << "CROSS JOIN "
-          visit(o.left, collector)
+          visit_join(o, collector, o.right ? "INNER JOIN " : "CROSS JOIN ")
         end
 
-        def visit_Arel_Nodes_IsNotDistinctFrom(o, collector)
-          visit_pg_distinct_from(o, collector, " IS NOT DISTINCT FROM ")
-        end
-
-        def visit_Arel_Nodes_IsDistinctFrom(o, collector)
-          visit_pg_distinct_from(o, collector, " IS DISTINCT FROM ")
-        end
-
-        def visit_pg_distinct_from(o, collector, operator)
+        def visit_distinct_from(o, collector, negated:)
+          operator = negated ? " IS NOT DISTINCT FROM " : " IS DISTINCT FROM "
           collector = visit_operand(o.left, collector) << operator
           o.right.equal?(nil) ? (collector << "NULL") : visit_operand(o.right, collector)
         end

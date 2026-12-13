@@ -55,13 +55,7 @@ module ValueRecord
           where:,
           returning: :*
         )
-        rows = target.with_single_row_guard do
-          written = target.execute_write_and_map(compiled, category: :update, mode: :record)
-          if written.size > 1
-            raise Error, "Expected UPDATE ... RETURNING * to return 1 row, got #{written.size}"
-          end
-          written
-        end
+        rows = target.execute_single_write(compiled, category: :update)
         target.raise_write_miss!(:update, where) if rows.empty?
 
         row = rows.fetch(0)
@@ -87,13 +81,7 @@ module ValueRecord
           [name, target.bind(name, value)]
         end
         compiled = compile_patch(target, assignments, pk, pk_bind)
-        rows = target.with_single_row_guard do
-          written = target.execute_write_and_map(compiled, category: :update, mode: :record)
-          if written.size > 1
-            raise Error, "Expected UPDATE ... RETURNING * to return 1 row, got #{written.size}"
-          end
-          written
-        end
+        rows = target.execute_single_write(compiled, category: :update)
         raise target.record_not_found(pk) if rows.empty?
 
         rows.fetch(0)
@@ -121,9 +109,7 @@ module ValueRecord
       end
 
       def reject_primary_key_edit!(attributes, pk)
-        if attributes.key?(pk)
-          raise ImmutablePrimaryKeyError, "cannot change primary key #{pk.inspect} on #{@model}"
-        end
+        raise ImmutablePrimaryKeyError, "cannot change primary key #{pk.inspect} on #{@model}" if attributes.key?(pk)
       end
 
       def reject_version_edit!(attributes)
@@ -145,15 +131,7 @@ module ValueRecord
       end
 
       def normalize_patch_attributes(attributes, kwargs)
-        raw = if !attributes.equal?(UNSPECIFIED) && !kwargs.empty?
-          raise ArgumentError, "Cannot pass both positional attributes and keyword arguments"
-        elsif attributes.equal?(UNSPECIFIED)
-          kwargs
-        else
-          attributes
-        end
-
-        normalized = InsertAttributes.normalize(raw)
+        normalized = InsertAttributes.from_arguments(attributes, kwargs)
         raise ArgumentError, "Patch attributes cannot be empty" if normalized.empty?
 
         normalized

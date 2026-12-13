@@ -18,6 +18,8 @@ module ValueRecord
     private_constant :SAFE_IDENTIFIER
 
     module EagerLoadSpec
+      extend AssociationLookup
+
       EMPTY_SPECS = [].freeze
       private_constant :EMPTY_SPECS
 
@@ -41,9 +43,7 @@ module ValueRecord
       end
 
       def normalize_state_values(values, label)
-        unless values.is_a?(Array)
-          raise ArgumentError, "#{label} must be an Array of association specifications"
-        end
+        raise ArgumentError, "#{label} must be an Array of association specifications" unless values.is_a?(Array)
         return EMPTY_SPECS if values.empty?
 
         values.map { |entry| normalize_state_entry(entry, label) }.freeze
@@ -93,18 +93,6 @@ module ValueRecord
         else
           raise ArgumentError, "expected an association name, Array, or Hash, got #{spec.inspect}"
         end
-      end
-
-      def reflection_for(model, name)
-        unless association_name?(name)
-          raise ArgumentError, "expected an association name, got #{name.inspect}"
-        end
-        unless model.respond_to?(:reflect_on_association)
-          raise ArgumentError, "#{model} does not declare associations"
-        end
-
-        model.reflect_on_association(name) ||
-          raise(Associations::UnknownAssociationError, "association #{name.inspect} is not declared on #{model}")
       end
 
       def association_name?(name)
@@ -165,9 +153,7 @@ module ValueRecord
       def normalize_state_nested(value, label)
         case value
         when Array
-          if value.empty?
-            raise ArgumentError, "#{label} must be an Array of association specifications"
-          end
+          raise ArgumentError, "#{label} must be an Array of association specifications" if value.empty?
 
           value.map { |entry| normalize_state_entry(entry, label) }.freeze
         else
@@ -451,23 +437,17 @@ module ValueRecord
         unless where_clause.is_a?(WhereClause)
           raise ArgumentError, "where_clause must be a ValueRecord::Relation::WhereClause"
         end
-        unless select_values.is_a?(Array)
-          raise ArgumentError, "select_values must be an Array"
-        end
+        raise ArgumentError, "select_values must be an Array" unless select_values.is_a?(Array)
         if !joins_values.is_a?(Array) || (!joins_values.empty? && !joins_values.all?(Associations::JoinBuilder::Join))
           raise ArgumentError, "joins_values must be an Array of association joins"
         end
         frozen_includes = includes_values.equal?(EMPTY_ARRAY) ? EMPTY_ARRAY : EagerLoadSpec.normalize_state_values(includes_values, :includes_values)
         frozen_preloads = preload_values.equal?(EMPTY_ARRAY) ? EMPTY_ARRAY : EagerLoadSpec.normalize_state_values(preload_values, :preload_values)
-        unless group_values.is_a?(Array)
-          raise ArgumentError, "group_values must be an Array"
-        end
+        raise ArgumentError, "group_values must be an Array" unless group_values.is_a?(Array)
         unless having_clause.is_a?(WhereClause)
           raise ArgumentError, "having_clause must be a ValueRecord::Relation::WhereClause"
         end
-        unless order_values.is_a?(Array)
-          raise ArgumentError, "order_values must be an Array"
-        end
+        raise ArgumentError, "order_values must be an Array" unless order_values.is_a?(Array)
         validate_page_bound(:limit, limit_value)
         validate_page_bound(:offset, offset_value)
         unless distinct_value.nil? || distinct_value.equal?(true) || distinct_value.equal?(false)
@@ -522,30 +502,25 @@ module ValueRecord
       end
 
       def replace_where_clause(clause)
-        copy_with_fields(clause, @select_values, @joins_values, @includes_values, @preload_values,
-          @group_values, @having_clause, @order_values, @limit_value, @offset_value, @distinct_value, @null_relation)
+        copy_with(:@where_clause, clause)
       end
 
       def replace_having_clause(clause)
-        copy_with_fields(@where_clause, @select_values, @joins_values, @includes_values, @preload_values,
-          @group_values, clause, @order_values, @limit_value, @offset_value, @distinct_value, @null_relation)
+        copy_with(:@having_clause, clause)
       end
 
       def replace_order_values(orders)
-        copy_with_fields(@where_clause, @select_values, @joins_values, @includes_values, @preload_values,
-          @group_values, @having_clause, freeze_node_array(orders), @limit_value, @offset_value, @distinct_value, @null_relation)
+        copy_with(:@order_values, freeze_node_array(orders))
       end
 
       def replace_limit_value(value)
         validate_page_bound(:limit, value)
-        copy_with_fields(@where_clause, @select_values, @joins_values, @includes_values, @preload_values,
-          @group_values, @having_clause, @order_values, value, @offset_value, @distinct_value, @null_relation)
+        copy_with(:@limit_value, value)
       end
 
       def replace_offset_value(value)
         validate_page_bound(:offset, value)
-        copy_with_fields(@where_clause, @select_values, @joins_values, @includes_values, @preload_values,
-          @group_values, @having_clause, @order_values, @limit_value, value, @distinct_value, @null_relation)
+        copy_with(:@offset_value, value)
       end
 
       def distinct?
@@ -629,48 +604,10 @@ module ValueRecord
 
       private
 
-      def copy_with_fields(
-        where_clause, select_values, joins_values, includes_values,
-        preload_values, group_values, having_clause, order_values,
-        limit_value, offset_value, distinct_value, null_relation
-      )
-        instance = self.class.allocate
-        instance.send(
-          :initialize_trusted,
-          where_clause,
-          select_values,
-          joins_values,
-          includes_values,
-          preload_values,
-          group_values,
-          having_clause,
-          order_values,
-          limit_value,
-          offset_value,
-          distinct_value,
-          null_relation
-        )
-        instance
-      end
-
-      def initialize_trusted(
-        where_clause, select_values, joins_values, includes_values,
-        preload_values, group_values, having_clause, order_values,
-        limit_value, offset_value, distinct_value, null_relation
-      )
-        @where_clause = where_clause
-        @select_values = select_values
-        @joins_values = joins_values
-        @includes_values = includes_values
-        @preload_values = preload_values
-        @group_values = group_values
-        @having_clause = having_clause
-        @order_values = order_values
-        @limit_value = limit_value
-        @offset_value = offset_value
-        @distinct_value = distinct_value
-        @null_relation = null_relation
-        freeze
+      def copy_with(field, value)
+        copy = dup
+        copy.instance_variable_set(field, value)
+        copy.freeze
       end
 
       def freeze_clause(clause)
@@ -776,53 +713,18 @@ module ValueRecord
       freeze
     end
 
-    def where_clause
-      @state.where_clause
-    end
-
-    def select_values
-      @state.select_values
-    end
-
-    def joins_values
-      @state.joins_values
-    end
-
-    def includes_values
-      @state.includes_values
-    end
-
-    def preload_values
-      @state.preload_values
-    end
-
-    def group_values
-      @state.group_values
-    end
-
-    def having_clause
-      @state.having_clause
-    end
-
-    def order_values
-      @state.order_values
-    end
-
-    def limit_value
-      @state.limit_value
-    end
-
-    def offset_value
-      @state.offset_value
-    end
-
-    def distinct_value
-      @state.distinct_value
-    end
-
-    def null_relation?
-      @state.null_relation
-    end
+    def where_clause = @state.where_clause
+    def select_values = @state.select_values
+    def joins_values = @state.joins_values
+    def includes_values = @state.includes_values
+    def preload_values = @state.preload_values
+    def group_values = @state.group_values
+    def having_clause = @state.having_clause
+    def order_values = @state.order_values
+    def limit_value = @state.limit_value
+    def offset_value = @state.offset_value
+    def distinct_value = @state.distinct_value
+    def null_relation? = @state.null_relation
 
     def all
       self
@@ -866,9 +768,7 @@ module ValueRecord
       end
 
       nodes = build_select_nodes(columns, aliases)
-      if nodes.empty?
-        raise ArgumentError, "select requires at least one column or a block"
-      end
+      raise ArgumentError, "select requires at least one column or a block" if nodes.empty?
 
       with_state(@state.with(select_values: @state.select_values + nodes))
     end
@@ -965,9 +865,7 @@ module ValueRecord
       end
 
       result = @executor.call(self)
-      unless result.is_a?(Array)
-        raise TypeError, "query executor must return an Array, got #{result.class}"
-      end
+      raise TypeError, "query executor must return an Array, got #{result.class}" unless result.is_a?(Array)
 
       result.frozen? ? result : result.dup.freeze
     end
@@ -1217,9 +1115,7 @@ module ValueRecord
         raise ArgumentError, "invalid column name: #{column.inspect} (expected String or Symbol)"
       end
 
-      if column_name.empty?
-        raise ArgumentError, "column name cannot be empty"
-      end
+      raise ArgumentError, "column name cannot be empty" if column_name.empty?
 
       column_name
     end
@@ -1296,9 +1192,7 @@ module ValueRecord
 
     def validate_select_alias_literal(literal)
       name = literal.to_s
-      unless SAFE_IDENTIFIER.match?(name)
-        raise ArgumentError, "invalid select alias: #{literal.inspect}"
-      end
+      raise ArgumentError, "invalid select alias: #{literal.inspect}" unless SAFE_IDENTIFIER.match?(name)
 
       name
     end
@@ -1505,9 +1399,7 @@ module ValueRecord
       else
         SAFE_IDENTIFIER.match?(name)
       end
-      unless valid
-        raise ArgumentError, "invalid #{clause} #{role}: #{value.inspect}"
-      end
+      raise ArgumentError, "invalid #{clause} #{role}: #{value.inspect}" unless valid
 
       name
     end

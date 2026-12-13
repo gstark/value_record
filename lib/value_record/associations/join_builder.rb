@@ -5,11 +5,26 @@ require "value_record/associations/errors"
 require "value_record/associations/naming"
 
 module ValueRecord
+  module AssociationLookup
+    private
+
+    def reflection_for(model, name)
+      raise ArgumentError, "expected an association name, got #{name.inspect}" unless association_name?(name)
+      raise ArgumentError, "#{model} does not declare associations" unless model.respond_to?(:reflect_on_association)
+
+      model.reflect_on_association(name) ||
+        raise(Associations::UnknownAssociationError, "association #{name.inspect} is not declared on #{model}")
+    end
+  end
+  private_constant :AssociationLookup
+
   module Associations
     class UnknownAssociationError < AssociationError
     end
 
     class JoinBuilder
+      include AssociationLookup
+
       JOIN_CLASSES = {inner: Arel::Nodes::InnerJoin, left: Arel::Nodes::OuterJoin}.freeze
       EMPTY_PATH = [].freeze
       MAX_ALIAS_BYTES = 63
@@ -177,9 +192,7 @@ module ValueRecord
 
         parent_path = path[0...-1]
         parent_join = by_path[parent_path]
-        unless parent_join
-          raise ArgumentError, "missing parent join for #{path.join(".")}"
-        end
+        raise ArgumentError, "missing parent join for #{path.join(".")}" unless parent_join
 
         parent_join.table
       end
@@ -277,18 +290,6 @@ module ValueRecord
           model = reflection.target_class if index < last_index
         end
         reflection
-      end
-
-      def reflection_for(model, name)
-        unless association_name?(name)
-          raise ArgumentError, "expected an association name, got #{name.inspect}"
-        end
-        unless model.respond_to?(:reflect_on_association)
-          raise ArgumentError, "#{model} does not declare associations"
-        end
-
-        model.reflect_on_association(name) ||
-          raise(UnknownAssociationError, "association #{name.inspect} is not declared on #{model}")
       end
 
       def association_name?(name)

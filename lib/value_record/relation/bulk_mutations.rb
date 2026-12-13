@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "value_record/arel/write_compiler"
+require "value_record/write_support"
 
 module ValueRecord
   class Relation
@@ -57,11 +58,7 @@ module ValueRecord
       end
 
       def normalize_bulk_assignments(attributes, kwargs)
-        if attributes.equal?(UNSPECIFIED)
-          attributes = kwargs
-        elsif !kwargs.empty?
-          raise ArgumentError, "Cannot pass both positional attributes and keyword arguments"
-        end
+        attributes = WriteSupport.attributes(attributes, kwargs, UNSPECIFIED)
         raise ArgumentError, "Expected a Hash of assignments" unless attributes.is_a?(Hash)
         raise ArgumentError, "update_all requires at least one assignment" if attributes.empty?
 
@@ -82,9 +79,7 @@ module ValueRecord
       def execute_bulk_write(compiled, category)
         @executor.adapter.execute(compiled.sql, compiled.binds, category:).affected_rows
       rescue ConstraintViolation => error
-        # The driver exception can contain the failing row and bind values.
-        safe = error.class.new(error.message, sqlstate: error.sqlstate, constraint_name: error.constraint_name)
-        raise safe, cause: nil
+        WriteSupport.raise_constraint_violation(error)
       end
 
       def bulk_predicate(allow_unfiltered)
@@ -97,9 +92,7 @@ module ValueRecord
         unsupported << :select unless select_values.empty?
         unsupported << :group if respond_to?(:group_values) && !group_values.empty?
         unsupported << :having if respond_to?(:having_clause) && !having_clause.empty?
-        unless unsupported.empty?
-          raise ArgumentError, "Bulk writes do not support #{unsupported.join(", ")}"
-        end
+        raise ArgumentError, "Bulk writes do not support #{unsupported.join(", ")}" unless unsupported.empty?
         return if null_relation?
 
         predicate = where_clause.ast unless where_clause.empty?

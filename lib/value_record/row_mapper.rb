@@ -109,17 +109,18 @@ module ValueRecord
       Entry = Data.define(:type_map, :c_ops_by_oid, :codecs_by_oid)
       private_constant :Entry
 
-      DIRECT_OIDS = {
-        16 => -> { ::PG::TextDecoder::Boolean.new(oid: 16) },
-        20 => -> { ::PG::TextDecoder::Integer.new(oid: 20) },
-        21 => -> { ::PG::TextDecoder::Integer.new(oid: 21) },
-        23 => -> { ::PG::TextDecoder::Integer.new(oid: 23) },
-        700 => -> { ::PG::TextDecoder::Float.new(oid: 700) },
-        701 => -> { ::PG::TextDecoder::Float.new(oid: 701) }
+      # Resolve decoder classes only after the PostgreSQL driver loads.
+      DECODERS = {
+        Boolean: [:direct, 16].freeze,
+        Integer: [:direct, 20, 21, 23].freeze,
+        Float: [:direct, 700, 701].freeze,
+        String: [:string, 25, 1043, 1042, 18, 19].freeze,
+        Date: [:date, 1082].freeze,
+        TimestampUtc: [:timestamp, 1114].freeze,
+        TimestampWithTimeZone: [:timestamp, 1184].freeze
       }.freeze
-      STRING_OIDS = [25, 1043, 1042, 18, 19].freeze
       CACHE_LIMIT = 64
-      private_constant :DIRECT_OIDS, :STRING_OIDS, :CACHE_LIMIT
+      private_constant :DECODERS, :CACHE_LIMIT
 
       @mutex = Mutex.new
       @entries = {}.compare_by_identity.freeze
@@ -153,40 +154,15 @@ module ValueRecord
         c_ops = {}
         codecs = {}
 
-        DIRECT_OIDS.each do |oid, builder|
-          default_codec = defaults.resolve_or_nil(oid:)
-          next unless default_codec && registry.resolve_or_nil(oid:).equal?(default_codec)
+        DECODERS.each do |decoder, (kind, *oids)|
+          oids.each do |oid|
+            codec = defaults.resolve_or_nil(oid:)
+            next unless codec && registry.resolve_or_nil(oid:).equal?(codec)
 
-          type_map.add_coder(builder.call)
-          c_ops[oid] = :direct
-          codecs[oid] = default_codec
-        end
-
-        STRING_OIDS.each do |oid|
-          default_codec = defaults.resolve_or_nil(oid:)
-          next unless default_codec && registry.resolve_or_nil(oid:).equal?(default_codec)
-
-          type_map.add_coder(::PG::TextDecoder::String.new(oid:))
-          c_ops[oid] = :string
-          codecs[oid] = default_codec
-        end
-
-        if (date_codec = defaults.resolve_or_nil(oid: 1082)) && registry.resolve_or_nil(oid: 1082).equal?(date_codec)
-          type_map.add_coder(::PG::TextDecoder::Date.new(oid: 1082))
-          c_ops[1082] = :date
-          codecs[1082] = date_codec
-        end
-
-        if (ts_codec = defaults.resolve_or_nil(oid: 1114)) && registry.resolve_or_nil(oid: 1114).equal?(ts_codec)
-          type_map.add_coder(::PG::TextDecoder::TimestampUtc.new(oid: 1114))
-          c_ops[1114] = :timestamp
-          codecs[1114] = ts_codec
-        end
-
-        if (tz_codec = defaults.resolve_or_nil(oid: 1184)) && registry.resolve_or_nil(oid: 1184).equal?(tz_codec)
-          type_map.add_coder(::PG::TextDecoder::TimestampWithTimeZone.new(oid: 1184))
-          c_ops[1184] = :timestamp
-          codecs[1184] = tz_codec
+            type_map.add_coder(::PG::TextDecoder.const_get(decoder, false).new(oid:))
+            c_ops[oid] = kind
+            codecs[oid] = codec
+          end
         end
 
         type_map.freeze
@@ -436,35 +412,22 @@ module ValueRecord
         base_kind = c_op || :ruby
         override = column_override(name, oid)
 
-        if override && !override.equal?(codec)
-          op = PostOp.new(kind: :model_override, name:, index: idx, codec:, trusted_frozen: false, base_kind:)
-          other_ops << op
-          ordered_ops << op
-        elsif base_kind == :direct
-          ordered_ops << PostOp.new(kind: :direct, name:, index: idx, codec:, trusted_frozen: true, base_kind:)
-        elsif base_kind == :string
+        kind = (override && !override.equal?(codec)) ? :model_override : base_kind
+        trusted = kind != :model_override && (kind != :ruby || Types.trusted_builtin_codec?(codec))
+        op = PostOp.new(kind:, name:, index: idx, codec:, trusted_frozen: trusted, base_kind:)
+        ordered_ops << op
+        case kind
+        when :string
           string_names << name
           string_codecs << codec
-          ordered_ops << PostOp.new(kind: :string, name:, index: idx, codec:, trusted_frozen: true, base_kind:)
-        elsif base_kind == :timestamp
+        when :timestamp
           timestamp_names << name
           timestamp_codecs << codec
-          ordered_ops << PostOp.new(kind: :timestamp, name:, index: idx, codec:, trusted_frozen: true, base_kind:)
-        elsif base_kind == :date
+        when :date
           date_names << name
           date_codecs << codec
-          ordered_ops << PostOp.new(kind: :date, name:, index: idx, codec:, trusted_frozen: true, base_kind:)
-        else
-          op = PostOp.new(
-            kind: base_kind,
-            name:,
-            index: idx,
-            codec:,
-            trusted_frozen: Types.trusted_builtin_codec?(codec),
-            base_kind:
-          )
+        when :ruby, :model_override
           other_ops << op
-          ordered_ops << op
         end
       end
 
@@ -615,52 +578,37 @@ module ValueRecord
     end
 
     def decode_pg_value(val, op)
-      case op.kind
-      when :direct
-        val
-      when :string, :timestamp, :date, :ruby
-        decode_base_value(val, op)
-      when :model_override
-        decoded = decode_base_value(val, op)
-        @model.send(:cast_and_freeze_attribute_value, op.name, decoded)
-      end
-    end
+      return nil if val.nil? && op.trusted_frozen
 
-    def decode_base_value(val, op)
-      case op.base_kind
+      decoded = case op.base_kind
       when :direct
         val
       when :string
-        return nil if val.nil?
-        return val.freeze if val.encoding == Encoding::UTF_8 && val.valid_encoding? && !val.include?("\0")
-
-        op.codec.deserialize(val, field: op.name)
+        if val.nil? || (val.encoding == Encoding::UTF_8 && val.valid_encoding? && !val.include?("\0"))
+          val.freeze
+        else
+          op.codec.deserialize(val, field: op.name)
+        end
       when :timestamp
-        return nil if val.nil?
         if val.instance_of?(Time)
           utc = val.utc
-          return utc.freeze if utc.year.between?(-4712, 294_276)
-
-          return op.codec.cast(utc, field: op.name)
+          utc.year.between?(-4712, 294_276) ? utc.freeze : op.codec.cast(utc, field: op.name)
+        elsif !val.nil?
+          decode_temporal(val, op.codec, op.name)
         end
-
-        decode_temporal(val, op.codec, op.name)
       when :date
-        return nil if val.nil?
         if val.instance_of?(::Date)
-          return val.freeze if val.start == ::Date::GREGORIAN && val.year.between?(-4712, 5_874_897)
-
-          return op.codec.cast(val, field: op.name)
+          valid = val.start == ::Date::GREGORIAN && val.year.between?(-4712, 5_874_897)
+          valid ? val.freeze : op.codec.cast(val, field: op.name)
+        elsif !val.nil?
+          decode_temporal(val, op.codec, op.name)
         end
-
-        decode_temporal(val, op.codec, op.name)
-      else
-        return nil if val.nil? && op.trusted_frozen
-
-        return op.codec.deserialize(val, field: op.name) if op.trusted_frozen
-
-        deserialize_value(op.codec, val, op.name)
+      when :ruby
+        op.trusted_frozen ? op.codec.deserialize(val, field: op.name) : deserialize_value(op.codec, val, op.name)
       end
+      return decoded unless op.kind == :model_override
+
+      @model.send(:cast_and_freeze_attribute_value, op.name, decoded)
     end
 
     def decode_temporal(value, codec, name)

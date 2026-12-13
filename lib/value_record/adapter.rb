@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "weakref"
+require "value_record/write_support"
 
 module ValueRecord
   class Adapter
@@ -648,9 +649,7 @@ module ValueRecord
       end
       return unless commit
 
-      if tx_pid != Process.pid
-        raise ConnectionClosedError, "Connection cannot be committed across fork"
-      end
+      raise ConnectionClosedError, "Connection cannot be committed across fork" if tx_pid != Process.pid
 
       if closed?
         rollback_transaction(stack, connection, savepoint, preserve_error: true)
@@ -690,16 +689,13 @@ module ValueRecord
       cmd_status = begin
         execute_transaction_control(savepoint ? "RELEASE SAVEPOINT #{savepoint}" : "COMMIT")
       rescue ConstraintViolation => error
-        safe = error.class.new(error.message, sqlstate: error.sqlstate, constraint_name: error.constraint_name)
-        raise safe, cause: nil
+        WriteSupport.raise_constraint_violation(error)
       ensure
         clear_or_poison_vr_transaction_state(connection) unless savepoint
       end
       flush_prepared_deallocations(connection) unless savepoint
       if !savepoint && !cmd_status.nil? && cmd_status != "COMMIT"
-        if cmd_status == "ROLLBACK"
-          raise TransactionError, "PostgreSQL transaction was aborted and rolled back"
-        end
+        raise TransactionError, "PostgreSQL transaction was aborted and rolled back" if cmd_status == "ROLLBACK"
 
         raise TransactionError, "PostgreSQL transaction was lost before COMMIT"
       end
@@ -747,12 +743,16 @@ module ValueRecord
       clear_or_poison_vr_transaction_state(connection) unless savepoint
     end
 
+    def instrument_transaction_control(sql, &on_executed)
+      execute_raw(sql, category: :transaction) do |result|
+        on_executed&.call
+        result.respond_to?(:cmd_status) ? result.cmd_status : nil
+      end
+    end
+
     def execute_transaction_control(sql, &on_executed)
       if @instrumentation.has_subscribers?
-        return execute_raw(sql, category: :transaction) do |result|
-          on_executed&.call
-          result.respond_to?(:cmd_status) ? result.cmd_status : nil
-        end
+        return instrument_transaction_control(sql, &on_executed)
       end
 
       with_connection do |connection|
@@ -770,10 +770,7 @@ module ValueRecord
       end
 
       if @instrumentation.has_subscribers? && !closed?
-        return execute_raw(sql, category: :transaction) do |result|
-          on_executed&.call
-          result.respond_to?(:cmd_status) ? result.cmd_status : nil
-        end
+        return instrument_transaction_control(sql, &on_executed)
       end
 
       result = connection.exec_params(sql, EMPTY_BINDS)

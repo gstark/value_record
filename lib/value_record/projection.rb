@@ -33,11 +33,7 @@ module ValueRecord
       freeze
     end
 
-    def to_h(&block)
-      return ValueFreezer.freeze_copy(@attributes.to_h(&block)) if block
-
-      @attributes
-    end
+    include ValueMethods
 
     def [](key)
       @attributes[key.to_sym]
@@ -52,29 +48,12 @@ module ValueRecord
     end
     alias_method :include?, :key?
 
-    def deconstruct
-      @attributes.values.freeze
-    end
-
-    def deconstruct_keys(keys)
-      return @attributes if keys.nil?
-      unless keys.is_a?(Array)
-        raise TypeError, "wrong argument type #{keys.class} (expected Array or nil)"
-      end
-
-      @attributes.slice(*keys).freeze
-    end
-
     def ==(other)
       other.instance_of?(self.class) && ValueEquality.attributes_equal?(@attributes, other.to_h)
     end
 
     def eql?(other)
       other.instance_of?(self.class) && ValueEquality.attributes_eql?(@attributes, other.to_h)
-    end
-
-    def hash
-      ValueEquality.attributes_hash(self.class, @attributes)
     end
 
     def inspect

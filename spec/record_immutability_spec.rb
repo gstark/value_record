@@ -21,7 +21,7 @@ RSpec.describe ValueRecord::Record, "immutability" do
     expect(record.payload).to eq("Sam").and be_frozen
   end
 
-  it "copies nested arrays, ordered hashes, keys and values without retaining hash defaults" do
+  it "copies nested arrays, ordered hashes, keys and values while freezing hash default procs" do
     key = [+"key"]
     names = [+"Sam"]
     entry = Hash.new { |hash, k| hash[k] = [] }
@@ -43,7 +43,9 @@ RSpec.describe ValueRecord::Record, "immutability" do
     expect(copy.keys).to eq([["key"], :id])
     expect(copy.keys.first).to be_frozen
     expect(copy.keys.first.first).to be_frozen
-    expect(copy.default_proc).to be_nil
+    expect(copy.default_proc).to be_a(Proc).and be_frozen
+    expect(copy.default_proc).not_to equal(entry.default_proc)
+    expect { copy[:missing] }.to raise_error(FrozenError)
     expect(copy[["key"]]).to be_frozen
     expect(copy[["key"]].first).to be_frozen
   end

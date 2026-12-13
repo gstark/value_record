@@ -11,6 +11,7 @@ require "value_record/record"
 require "value_record/row_mapper"
 require "value_record/schema"
 require "value_record/types"
+require "value_record/write_support"
 
 module ValueRecord
   module Persistence
@@ -107,16 +108,20 @@ module ValueRecord
         where
       end
 
-      def execute_write(compiled, category:)
-        execute_write_sql(compiled.sql, compiled.binds, category:)
+      def execute_single_write(compiled, category:, persisted: true)
+        with_single_row_guard do
+          rows = execute_write_and_map(compiled, category:, mode: :record, persisted:)
+          if rows.size > 1
+            raise Error, "Expected #{category.to_s.upcase} ... RETURNING * to return 1 row, got #{rows.size}"
+          end
+          rows
+        end
       end
 
       def execute_write_sql(sql, binds, category:)
         adapter.execute(sql, binds, category:)
       rescue ConstraintViolation => error
-        # PostgreSQL can include the failing row in the driver's exception.
-        safe = error.class.new(error.message, sqlstate: error.sqlstate, constraint_name: error.constraint_name)
-        raise safe, cause: nil
+        WriteSupport.raise_constraint_violation(error)
       end
 
       def execute_write_and_map(compiled, category:, mode:, persisted: true)
@@ -141,9 +146,7 @@ module ValueRecord
           end
         end
       rescue ConstraintViolation => error
-        # PostgreSQL can include the failing row in the driver's exception.
-        safe = error.class.new(error.message, sqlstate: error.sqlstate, constraint_name: error.constraint_name)
-        raise safe, cause: nil
+        WriteSupport.raise_constraint_violation(error)
       end
 
       def reload_table_mapper
@@ -202,24 +205,6 @@ module ValueRecord
         query = Arel::Compiler.compile(relation.project(1).where(predicate).take(1))
         !adapter.execute(query.sql, query.binds, category: :select).rows.empty?
       end
-
-      def cast_value(codec, value, field)
-        return value unless codec.respond_to?(:cast)
-
-        if accepts_field_keyword?(codec, :cast)
-          codec.cast(value, field:)
-        else
-          codec.cast(value)
-        end
-      end
-
-      def accepts_field_keyword?(codec, method_name)
-        return true if codec.is_a?(Types::Codec) && (method_name == :cast || method_name == :deserialize || method_name == :serialize)
-
-        codec.method(method_name).parameters.any? do |type, param_name|
-          type == :keyrest || ((type == :key || type == :keyreq) && param_name == :field)
-        end
-      end
     end
     private_constant :InsertTarget
 
@@ -229,7 +214,7 @@ module ValueRecord
       end
 
       def call(attributes, kwargs)
-        normalized = normalize_attributes(attributes, kwargs)
+        normalized = InsertAttributes.from_arguments(attributes, kwargs)
         target = InsertTarget.new(@model)
         bound_values = prepare_values(normalized, target)
 
@@ -245,25 +230,12 @@ module ValueRecord
             "Check for a BEFORE INSERT trigger, INSTEAD OF trigger, or rule that suppressed or redirected the insert. " \
             "Side effects may have committed unless create! ran inside a transaction."
         end
-        if rows.size > 1
-          raise Error, "Expected INSERT ... RETURNING * to return 1 row, got #{rows.size}"
-        end
+        raise Error, "Expected INSERT ... RETURNING * to return 1 row, got #{rows.size}" if rows.size > 1
 
         rows.fetch(0)
       end
 
       private
-
-      def normalize_attributes(attributes, kwargs)
-        raw = if !attributes.equal?(UNSPECIFIED) && !kwargs.empty?
-          raise ArgumentError, "Cannot pass both positional attributes and keyword arguments"
-        elsif attributes.equal?(UNSPECIFIED)
-          kwargs
-        else
-          attributes
-        end
-        InsertAttributes.normalize(raw)
-      end
 
       def prepare_values(attributes, target)
         attributes.to_h do |name, value|
@@ -274,6 +246,10 @@ module ValueRecord
     private_constant :Inserter
 
     module InsertAttributes
+      def self.from_arguments(attributes, kwargs)
+        normalize(WriteSupport.attributes(attributes, kwargs, UNSPECIFIED))
+      end
+
       def self.normalize(row)
         raise ArgumentError, "Expected a Hash of attributes, got #{row.class}" unless row.is_a?(Hash)
 

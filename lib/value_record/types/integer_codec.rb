@@ -41,16 +41,6 @@ module ValueRecord
 
         Integer(value, 10)
       end
-
-      def convert(value)
-        case value
-        when Integer then value
-        when String
-          return nil if value.bytesize > MAX_STRING_BYTES
-
-          Integer(value, 10) if /\A[+-]?\d+\z/.match?(value)
-        end
-      end
     end
   end
 end

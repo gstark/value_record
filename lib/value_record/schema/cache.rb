@@ -1,10 +1,13 @@
 # frozen_string_literal: true
 
 require "weakref"
+require "value_record/schema/introspector"
 
 module ValueRecord
   module Schema
     class Cache
+      include TableName
+
       Flight = Struct.new(:condition, :generation, :done, :completed, :value, :error, :owner_id, :owner_ref)
       private_constant :Flight
 
@@ -353,16 +356,6 @@ module ValueRecord
         resolved_schema, name = resolve_name(table_name, schema)
         resolved_schema = [:search_path, sp_key].freeze if sp_key
         [resolved_schema, -name, normalize_primary_key(primary_key)].freeze
-      end
-
-      def resolve_name(table_name, schema)
-        name = table_name.to_s
-        schema, name = name.split(".", 2) if schema.nil? && name.include?(".")
-        schema = schema.nil? ? @default_schema : -schema.to_s
-        if name.empty? || name.include?(".") || schema == ""
-          raise ArgumentError, "Expected a table name or schema.table"
-        end
-        [schema, name]
       end
 
       def normalize_primary_key(primary_key)
