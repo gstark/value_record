@@ -135,9 +135,9 @@ module ValueRecord
         when Arel::Nodes::Or
           node.children.any? { |child| tautology_predicate?(child) }
         when Arel::Nodes::BoundSqlLiteral
-          node.positional_binds.empty? && node.named_binds.empty? && tautology_sql?(node.sql_with_placeholders)
+          constant_sql?(bulk_sql_structure(node), true)
         when Arel::Nodes::SqlLiteral
-          tautology_sql?(node.to_s)
+          constant_sql?(node.to_s, true)
         else
           false
         end
@@ -164,9 +164,9 @@ module ValueRecord
         when Arel::Nodes::Or
           !node.children.empty? && node.children.all? { |child| contradiction_predicate?(child) }
         when Arel::Nodes::BoundSqlLiteral
-          node.positional_binds.empty? && node.named_binds.empty? && contradiction_sql?(node.sql_with_placeholders)
+          constant_sql?(bulk_sql_structure(node), false)
         when Arel::Nodes::SqlLiteral
-          contradiction_sql?(node.to_s)
+          constant_sql?(node.to_s, false)
         else
           false
         end
@@ -260,6 +260,18 @@ module ValueRecord
         nil
       end
 
+      # PostgreSQL permits dollar signs and all non-ASCII characters inside identifiers.
+      IDENTIFIER_CHAR = /[\w$\P{ASCII}]/
+      SQL_OR = /\G(?<!#{IDENTIFIER_CHAR})OR(?!#{IDENTIFIER_CHAR})/i
+      SQL_AND = /\G(?<!#{IDENTIFIER_CHAR})AND(?!#{IDENTIFIER_CHAR})/i
+      SQL_NOT = /\ANOT(?!#{IDENTIFIER_CHAR})/i
+      DOLLAR_QUOTE_TAG = /\G(?<!#{IDENTIFIER_CHAR})\$(?:[a-zA-Z_\P{ASCII}][\w\P{ASCII}]*)?\$/
+      private_constant :DOLLAR_QUOTE_TAG, :IDENTIFIER_CHAR, :SQL_OR, :SQL_AND, :SQL_NOT
+
+      def bulk_sql_structure(node)
+        node.parts.map { |part| part.is_a?(Arel::BindValue) ? "__vr_bind__" : part }.join
+      end
+
       def normalize_sql_for_tautology(sql)
         text = strip_sql_comments_lexed(sql.to_s).strip
         loop do
@@ -276,7 +288,7 @@ module ValueRecord
         len = sql.length
         while i < len
           ch = sql[i]
-          if (ch == "E" || ch == "e") && sql[i + 1] == "'" && (i == 0 || !/[[:alnum:]_$]/.match?(sql[i - 1]))
+          if (ch == "E" || ch == "e") && sql[i + 1] == "'" && (i == 0 || !IDENTIFIER_CHAR.match?(sql[i - 1]))
             next_i = skip_escape_single_quoted_sql(sql, i + 2, len)
             out << sql[i...next_i]
             i = next_i
@@ -294,7 +306,7 @@ module ValueRecord
             out << sql[i...next_i]
             i = next_i
           elsif ch == "-" && sql[i + 1] == "-"
-            nl = sql.index("\n", i + 2)
+            nl = sql.index(/[\r\n]/, i + 2)
             out << " "
             i = nl ? nl + 1 : len
           elsif ch == "/" && sql[i + 1] == "*"
@@ -348,7 +360,7 @@ module ValueRecord
       end
 
       def match_dollar_quote_tag(sql, i)
-        m = /\G\$(?:[[:alpha:]_][[:alnum:]_]*)?\$/.match(sql, i)
+        m = DOLLAR_QUOTE_TAG.match(sql, i)
         m ? m[0] : nil
       end
 
@@ -374,7 +386,7 @@ module ValueRecord
         len = text.length
         while i < len
           ch = text[i]
-          if (ch == "E" || ch == "e") && text[i + 1] == "'" && (i == 0 || !/[[:alnum:]_$]/.match?(text[i - 1]))
+          if (ch == "E" || ch == "e") && text[i + 1] == "'" && (i == 0 || !IDENTIFIER_CHAR.match?(text[i - 1]))
             i = skip_escape_single_quoted_sql(text, i + 2, len)
             next
           elsif ch == "'"
@@ -399,37 +411,35 @@ module ValueRecord
         depth == 0
       end
 
-      def tautology_sql?(sql)
+      # Unknown expressions prove neither truth nor falsehood, even under NOT.
+      def constant_sql?(sql, expected)
         normalized = normalize_sql_for_tautology(sql)
         return false if normalized.empty?
-        return true if /\A(?:true|not\s+false|null\s+is\s+null)\z/i.match?(normalized)
+        return expected if /\A(?:true|null\s+is\s+null)\z/i.match?(normalized)
+        return !expected if /\A(?:false|null\s+is\s+not\s+null)\z/i.match?(normalized)
 
         if (m = /\A(-?\d+)\s*(=|!=|<>|<=|>=|<|>)\s*(-?\d+)\z/.match(normalized))
-          return compare_int_tautology(m[1].to_i, m[2], m[3].to_i)
+          return compare_int_tautology(m[1].to_i, m[2], m[3].to_i) == expected
         end
 
         if (m = /\A('(?:''|[^'])*')\s*(=|!=|<>)\s*('(?:''|[^'])*')\z/.match(normalized))
-          return (m[2] == "=") ? (m[1] == m[3]) : (m[1] != m[3])
+          result = (m[2] == "=") ? (m[1] == m[3]) : (m[1] != m[3])
+          return result == expected
         end
 
-        parts = split_top_level_or(normalized)
-        parts.length > 1 && parts.any? { |part| tautology_sql?(part) }
-      end
-
-      def contradiction_sql?(sql)
-        normalized = normalize_sql_for_tautology(sql)
-        return false if normalized.empty?
-        return true if /\A(?:false|not\s+true|null\s+is\s+not\s+null)\z/i.match?(normalized)
-
-        if (m = /\A(-?\d+)\s*(=|!=|<>|<=|>=|<|>)\s*(-?\d+)\z/.match(normalized))
-          return !compare_int_tautology(m[1].to_i, m[2], m[3].to_i)
+        parts = split_top_level_sql(normalized, SQL_OR)
+        if parts.length > 1
+          return parts.any? { |part| constant_sql?(part, true) } if expected
+          return parts.all? { |part| constant_sql?(part, false) }
         end
 
-        if (m = /\A('(?:''|[^'])*')\s*(=|!=|<>)\s*('(?:''|[^'])*')\z/.match(normalized))
-          return (m[2] == "=") ? (m[1] != m[3]) : (m[1] == m[3])
+        parts = split_top_level_sql(normalized, SQL_AND)
+        if parts.length > 1
+          return parts.all? { |part| constant_sql?(part, true) } if expected
+          return parts.any? { |part| constant_sql?(part, false) }
         end
 
-        false
+        SQL_NOT.match?(normalized) && constant_sql?(normalized[3..], !expected)
       end
 
       def compare_int_tautology(left, op, right)
@@ -444,7 +454,7 @@ module ValueRecord
         end
       end
 
-      def split_top_level_or(text)
+      def split_top_level_sql(text, operator)
         parts = []
         depth = 0
         start = 0
@@ -452,7 +462,7 @@ module ValueRecord
         len = text.length
         while i < len
           ch = text[i]
-          if (ch == "E" || ch == "e") && text[i + 1] == "'" && (i == 0 || !/[[:alnum:]_$]/.match?(text[i - 1]))
+          if (ch == "E" || ch == "e") && text[i + 1] == "'" && (i == 0 || !IDENTIFIER_CHAR.match?(text[i - 1]))
             i = skip_escape_single_quoted_sql(text, i + 2, len)
             next
           elsif ch == "'"
@@ -469,7 +479,7 @@ module ValueRecord
             depth += 1
           elsif ch == ")"
             depth -= 1
-          elsif depth == 0 && (m = /\G\s+OR\s+/i.match(text, i))
+          elsif depth == 0 && (m = operator.match(text, i))
             parts << text[start...i]
             i += m[0].length
             start = i

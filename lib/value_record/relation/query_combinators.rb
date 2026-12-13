@@ -233,13 +233,28 @@ module ValueRecord
         when Arel::Attributes::Attribute
           target = table_remap[node.relation]
           target ? target[node.name].freeze : node
-        when Arel::Nodes::SelectStatement, Arel::SelectManager
-          NodeFreezer.freeze_node(node)
+        when Arel::Nodes::SelectStatement
+          remaining = subquery_remap(node, table_remap)
+          return NodeFreezer.freeze_node(node) if remaining.empty?
+
+          NodeFreezer.copy_node(node) { |child| remap_tables(child, remaining) }
         when Arel::Nodes::BoundSqlLiteral, Arel::Nodes::SqlLiteral
           raise ArgumentError, "cannot merge literal SQL when joined table aliases are remapped"
         else
           NodeFreezer.copy_node(node) { |child| remap_tables(child, table_remap) }
         end
+      end
+
+      def subquery_remap(statement, table_remap)
+        # A local alias hides its original table name, leaving that name available for correlation.
+        sources = statement.cores.flat_map { |core| [core.from, *core.source.right.map(&:left)] }
+        local_names = sources.filter_map do |source|
+          case source
+          when Arel::Table, Arel::Nodes::TableAlias
+            (source.table_alias || source.name).to_s
+          end
+        end
+        table_remap.reject { |table, _| local_names.include?((table.table_alias || table.name).to_s) }
       end
 
       def qualify_node(node, source, target)

@@ -40,7 +40,8 @@ module ValueRecord
         page = scope.where(ascending ? key.gteq(first) : key.lteq(first)) if first
 
         remaining = limit_value
-        loop do
+        # Kernel#loop would swallow StopIteration from the caller and allow a partial commit.
+        while true # standard:disable Style/InfiniteLoop
           size = remaining ? [batch_size, remaining].min : batch_size
           batch = page.limit(size).to_a
           break if batch.empty?
