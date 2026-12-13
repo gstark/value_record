@@ -128,8 +128,10 @@ module ValueRecord
         rescue Types::RangeError
           nil
         end
-        record = scope&.take
-        return record unless record.nil?
+        if scope && !nil_pk_equality?(scope.where_clause.predicates.last)
+          record = scope.take
+          return record unless record.nil?
+        end
 
         raise RecordNotFound.new(
           "Couldn't find #{model_label} with primary key #{pk.inspect}",
@@ -164,6 +166,8 @@ module ValueRecord
         return ordered_for_finder.take if limit.nil?
 
         validate_finder_count!(limit)
+        return EMPTY_RESULT if limit == 0
+
         ordered_for_finder.limit(capped_limit(limit)).to_a
       end
 
@@ -205,7 +209,8 @@ module ValueRecord
       end
 
       def exists?(conditions = :none)
-        return false if null_relation? || limit_value == 0 || !conditions
+        return false if null_relation? || limit_value == 0 || conditions.nil?
+        return false if conditions.equal?(false) && !boolean_primary_key?
 
         case conditions
         when :none
@@ -261,6 +266,26 @@ module ValueRecord
         metadata&.primary_key && %w[text varchar bpchar citext].include?(metadata.column(metadata.primary_key).type_name)
       end
 
+      def boolean_primary_key?
+        return false if explicitly_keyless_model?
+
+        if batch_schema_cached?
+          metadata = resolve_table_metadata
+          pk = metadata&.primary_key
+          return !pk.nil? && metadata.column(pk)&.type_name == "bool"
+        end
+
+        pk = @model.respond_to?(:primary_key) ? @model.primary_key : nil
+        return false if pk.nil? || pk == false
+
+        codec = @model.explicit_attribute_types[pk] if @model.respond_to?(:explicit_attribute_types)
+        codec ||= @model.attribute_types[pk] if @model.respond_to?(:schema_loaded?) && @model.schema_loaded?
+        return false unless codec
+
+        (defined?(Types::BooleanCodec) && codec.is_a?(Types::BooleanCodec)) ||
+          (codec.respond_to?(:type_name) && %w[bool boolean].include?(codec.type_name.to_s))
+      end
+
       def exists_in_scope?
         return !limit(1).to_a.empty? unless @executor.is_a?(Executor)
 
@@ -293,6 +318,14 @@ module ValueRecord
       def find_many(pk, ids)
         pk_type = resolve_table_metadata&.column(pk)&.type_name
         binds = ids.map { |id| finder_bind(pk, id, pk_type) }
+        if binds.any? { |bind| nil_pk_bind?(bind) }
+          raise RecordNotFound.new(
+            "Couldn't find all #{model_label} records with primary key #{pk.inspect}",
+            model: model_label,
+            primary_key: pk,
+            id: ids
+          )
+        end
         if pk_type == "citext"
           adapter = @executor.respond_to?(:adapter) ? @executor.adapter : nil
           pk_type = CitextKeys.new(adapter)
@@ -376,6 +409,26 @@ module ValueRecord
         return @predicate_builder.build_bind_attribute(pk, id) if @predicate_builder.respond_to?(:build_bind_attribute)
 
         Arel::Nodes::BindParam.new(Arel::BindValue.new(name: pk, value: id))
+      end
+
+      def nil_pk_equality?(predicate)
+        return false unless predicate.is_a?(Arel::Nodes::Equality)
+
+        right = predicate.right
+        return true if right.nil?
+        return true if right.is_a?(Arel::Nodes::Casted) && right.value.nil?
+        return nil_pk_bind?(right) if right.is_a?(Arel::Nodes::BindParam)
+
+        false
+      end
+
+      def nil_pk_bind?(bind_param)
+        bind = bind_param.is_a?(Arel::Nodes::BindParam) ? bind_param.value : bind_param
+        return true if bind.nil?
+        return true if bind.respond_to?(:value_before_type_cast) && bind.value_before_type_cast.nil?
+        return false if bind.respond_to?(:type) && defined?(Types) && Types.trusted_builtin_codec?(bind.type)
+
+        bind.respond_to?(:value_for_database) && bind.value_for_database.nil?
       end
 
       def ordered_for_finder

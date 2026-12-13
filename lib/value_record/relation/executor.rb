@@ -19,7 +19,7 @@ module ValueRecord
       NULL_PREDICATE = Arel::Nodes::In.new(Arel::Nodes::SqlLiteral.new("1").freeze, [].freeze).freeze
       class PointTemplateCache
         CACHE_LIMIT = 32
-        Entry = Data.define(:pk, :pk_codec, :mapper, :find_sql, :first_sql, :take_sql)
+        Entry = Data.define(:refs, :table_name, :has_explicit_types, :pk, :pk_codec, :find_sql, :first_sql, :take_sql)
         private_constant :CACHE_LIMIT, :Entry
 
         def initialize
@@ -28,76 +28,134 @@ module ValueRecord
         end
 
         def resolve_find(model, table, metadata, registry, compiler)
-          entry = fetch_entry(model, table, metadata, registry)
+          entry, mapper = fetch_entry(model, table, metadata, registry)
           return nil unless entry.pk && entry.pk_codec
 
           sql = entry.find_sql
           unless sql
             bind = Arel::Nodes::BindParam.new(Arel::BindValue.wrap(1, name: entry.pk))
             sql = compiler.compile(table.from.project(table[STAR]).where(table[entry.pk].eq(bind)).take(1)).sql
-            entry = update_entry(model, table, metadata, registry) { |current| current.with(find_sql: sql) }
+            entry, mapper = update_entry(model, table, metadata, registry) { |current| current.with(find_sql: sql) }
           end
-          [entry.pk, entry.pk_codec, entry.find_sql, entry.mapper]
+          [entry.pk, entry.pk_codec, entry.find_sql, mapper]
         end
 
         def resolve_first(model, table, metadata, registry, compiler)
-          entry = fetch_entry(model, table, metadata, registry)
+          entry, mapper = fetch_entry(model, table, metadata, registry)
           return nil unless entry.pk
 
           sql = entry.first_sql
           unless sql
             sql = compiler.compile(table.from.project(table[STAR]).order(table[entry.pk].asc).take(1)).sql
-            entry = update_entry(model, table, metadata, registry) { |current| current.with(first_sql: sql) }
+            entry, mapper = update_entry(model, table, metadata, registry) { |current| current.with(first_sql: sql) }
           end
-          [entry.first_sql, entry.mapper]
+          [entry.first_sql, mapper]
         end
 
         def resolve_take(model, table, metadata, registry, compiler)
-          entry = fetch_entry(model, table, metadata, registry)
+          entry, mapper = fetch_entry(model, table, metadata, registry)
           sql = entry.take_sql
           unless sql
             sql = compiler.compile(table.from.project(table[STAR]).take(1)).sql
-            entry = update_entry(model, table, metadata, registry) { |current| current.with(take_sql: sql) }
+            entry, mapper = update_entry(model, table, metadata, registry) { |current| current.with(take_sql: sql) }
           end
-          [entry.take_sql, entry.mapper]
+          [entry.take_sql, mapper]
         end
 
         private
 
-        def cache_key(model, table, metadata, registry)
-          explicit_types = model.respond_to?(:explicit_attribute_types) ? model.explicit_attribute_types : nil
+        def explicit_types_for(model)
+          model.respond_to?(:explicit_attribute_types) ? model.explicit_attribute_types : nil
+        end
+
+        def cache_key(model, table, metadata, registry, explicit_types = explicit_types_for(model))
           [model.object_id, table.name, metadata.object_id, registry.object_id, explicit_types&.object_id].freeze
         end
 
+        def matched_entry_mapper(entry, model, table, metadata, registry, explicit_types)
+          return nil unless entry && entry.table_name == table.name
+
+          refs = entry.refs
+          return nil unless refs[:model].equal?(model) &&
+            refs[:metadata].equal?(metadata) &&
+            refs[:registry].equal?(registry)
+
+          if entry.has_explicit_types
+            return nil unless !explicit_types.nil? && refs[:explicit_types].equal?(explicit_types)
+          else
+            return nil unless explicit_types.nil?
+          end
+
+          refs[:mapper]
+        end
+
         def fetch_entry(model, table, metadata, registry)
-          key = cache_key(model, table, metadata, registry)
-          if (cached = @entries[key])
-            return cached
+          explicit_types = explicit_types_for(model)
+          key = cache_key(model, table, metadata, registry, explicit_types)
+          cached = @entries[key]
+          if (mapper = matched_entry_mapper(cached, model, table, metadata, registry, explicit_types))
+            return [cached, mapper]
           end
 
           @mutex.synchronize do
-            @entries[key] || store_entry(key, build_entry(model, metadata, registry))
+            cached = @entries[key]
+            if (mapper = matched_entry_mapper(cached, model, table, metadata, registry, explicit_types))
+              return [cached, mapper]
+            end
+
+            entry, mapper = build_entry(model, table, metadata, registry, explicit_types)
+            store_entry(key, entry)
+            [entry, mapper]
           end
         end
 
         def update_entry(model, table, metadata, registry)
-          key = cache_key(model, table, metadata, registry)
+          explicit_types = explicit_types_for(model)
+          key = cache_key(model, table, metadata, registry, explicit_types)
           @mutex.synchronize do
-            current = @entries[key] || build_entry(model, metadata, registry)
-            store_entry(key, yield(current))
+            cached = @entries[key]
+            current, mapper = if (matched = matched_entry_mapper(cached, model, table, metadata, registry, explicit_types))
+              [cached, matched]
+            else
+              build_entry(model, table, metadata, registry, explicit_types)
+            end
+            updated = yield(current)
+            store_entry(key, updated)
+            [updated, mapper]
           end
         end
 
-        def build_entry(model, metadata, registry)
+        def build_entry(model, table, metadata, registry, explicit_types)
           pk = metadata.primary_key
           pk_col = pk ? metadata.column(pk) : nil
           pk_codec = pk_col ? Types.codec_for_model_column(model, pk_col, registry) : nil
           mapper = RowMapper.cached(model:, table_metadata: metadata, registry:, mode: :record)
-          Entry.new(pk:, pk_codec:, mapper:, find_sql: nil, first_sql: nil, take_sql: nil)
+          refs = ObjectSpace::WeakMap.new
+          refs[:model] = model
+          refs[:metadata] = metadata
+          refs[:registry] = registry
+          refs[:explicit_types] = explicit_types unless explicit_types.nil?
+          refs[:mapper] = mapper
+          entry = Entry.new(
+            refs:,
+            table_name: table.name,
+            has_explicit_types: !explicit_types.nil?,
+            pk:,
+            pk_codec:,
+            find_sql: nil,
+            first_sql: nil,
+            take_sql: nil
+          )
+          [entry, mapper]
         end
 
         def store_entry(key, entry)
-          next_entries = (@entries.size >= CACHE_LIMIT) ? {} : @entries.dup
+          next_entries = if @entries.size >= CACHE_LIMIT
+            @entries.select { |_, existing| existing.refs[:model] && existing.refs[:metadata] && existing.refs[:mapper] }
+          else
+            @entries.dup
+          end
+          next_entries.clear if next_entries.size >= CACHE_LIMIT
           next_entries[key] = entry
           @entries = next_entries.freeze
           entry
@@ -232,7 +290,7 @@ module ValueRecord
         bound = begin
           if pk_codec.respond_to?(:unboundable?)
             cast, type = Types.prepare_bind(pk_codec, id, field: pk)
-            return nil if pk_codec.unboundable?(cast)
+            return nil if cast.nil? || pk_codec.unboundable?(cast)
 
             Arel::BindValue.serialize_value(type, cast, pk)
           else
@@ -241,7 +299,7 @@ module ValueRecord
         rescue Types::RangeError
           return nil
         end
-        return :fallback if bound.nil?
+        return nil if bound.nil?
 
         execute_mapped(find_sql, [bound], mapper, preparable: true, relation:, metadata:).first
       end

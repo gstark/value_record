@@ -85,9 +85,9 @@ module ValueRecord
       private
 
       def decode_plucked_rows(executor, result, columns)
+        nodes = resolve_plucked_nodes(executor, result, columns)
         decoders = result.column_types.map.with_index do |column, index|
-          node = columns.empty? ? @table[column.name] : unwrap_alias_node(columns[index])
-          build_node_decoder(executor, node, column.oid, fallback_name: column.name.to_sym)
+          build_node_decoder(executor, nodes[index], column.oid, fallback_name: column.name.to_sym)
         end
 
         if decoders.size == 1
@@ -98,6 +98,54 @@ module ValueRecord
         result.rows.map do |row|
           Array.new(decoders.size) { |index| decoders[index].call(row[index]) }.freeze
         end.freeze
+      end
+
+      def resolve_plucked_nodes(executor, result, columns)
+        result_columns = result.column_types
+        return result_columns.map { |col| @table[col.name] } if columns.empty?
+
+        unwrapped = columns.map { |node| unwrap_alias_node(node) }
+        star_indices = []
+        unwrapped.each_with_index { |node, idx| star_indices << idx if star_attribute?(node) }
+        return unwrapped if star_indices.empty?
+
+        if star_indices.one?
+          star_idx = star_indices.first
+          star_relation = unwrapped[star_idx].relation
+          prefix = unwrapped[0...star_idx]
+          suffix = unwrapped[(star_idx + 1)..]
+          expanded_count = result_columns.size - prefix.size - suffix.size
+          if expanded_count >= 0
+            expanded = result_columns[star_idx, expanded_count].map { |col| star_relation[col.name] }
+            return prefix + expanded + suffix
+          end
+        end
+
+        expanded = expand_wildcard_plucked_nodes(executor, unwrapped)
+        return expanded if expanded && expanded.size == result_columns.size
+
+        unwrapped
+      end
+
+      def expand_wildcard_plucked_nodes(executor, unwrapped)
+        return nil unless executor.respond_to?(:schema_cache) && executor.schema_cache
+
+        expanded = []
+        unwrapped.each do |node|
+          if star_attribute?(node)
+            table_name = resolve_attribute_table_name(node)
+            return nil unless table_name
+
+            pk_override = (table_name == @table.name && executor.respond_to?(:primary_key)) ? executor.primary_key : nil
+            metadata = executor.schema_cache.fetch(table_name, primary_key: pk_override)
+            metadata.columns.each { |col| expanded << node.relation[col.name] }
+          else
+            expanded << node
+          end
+        end
+        expanded
+      rescue Schema::SchemaError
+        nil
       end
 
       def model_attribute_field(node)
@@ -247,17 +295,25 @@ module ValueRecord
               end
             end
           end
-          wrap_count_subquery(inner_manager, Arel::Nodes::Count.new([STAR], false), include_having: !keep_inner_having)
+          wrap_count_subquery(
+            inner_manager,
+            Arel::Nodes::Count.new([STAR], false),
+            include_having: !keep_inner_having,
+            inner_distinct: distinct_value == true
+          )
         elsif limit_value || offset_value
           if mode == :rows
             inner_manager = Executor.build_select_manager(except(:select, :distinct, :having))
-            inner_manager.projections = [Arel.sql("1 AS one")]
-            wrap_count_subquery(inner_manager, Arel::Nodes::Count.new([STAR], false))
+            inner_manager.projections = (!having_clause.empty? && joins_values.empty?) ? [@table[STAR]] : [Arel.sql("1 AS one")]
+            wrap_count_subquery(inner_manager, Arel::Nodes::Count.new([STAR], false), inner_distinct: false)
           else
-            extra_orders = distinct ? extra_distinct_order_expressions(expr) : []
+            has_having = !having_clause.empty?
+            project_star = has_having && !distinct && joins_values.empty? && expr.is_a?(Arel::Attributes::Attribute)
+            subquery_col = (has_having && expr.is_a?(Arel::Attributes::Attribute)) ? expr.name.to_s : SUBQUERY_COLUMN_ALIAS
+            extra_orders = (distinct && !project_star) ? extra_distinct_order_expressions(expr) : []
             inner_scope = distinct ? except(:select, :having) : except(:select, :distinct, :having)
             inner_manager = Executor.build_select_manager(inner_scope)
-            inner_projections = [alias_calculation_projection(expr, SUBQUERY_COLUMN_ALIAS)]
+            inner_projections = project_star ? [@table[STAR]] : [alias_calculation_projection(expr, subquery_col)]
             extra_orders.each_with_index do |order_expr, index|
               inner_projections << alias_calculation_projection(order_expr, "__vr_order_#{index}")
             end
@@ -265,8 +321,8 @@ module ValueRecord
             subquery = inner_manager.as("subquery_for_count")
             outer = Arel::SelectManager.new(subquery)
             outer_distinct = distinct && !extra_orders.empty?
-            outer.project(alias_calculation_projection(Arel::Nodes::Count.new([subquery[SUBQUERY_COLUMN_ALIAS]], outer_distinct), CALCULATION_ALIAS))
-            outer.having(having_clause.ast) unless having_clause.empty?
+            outer.project(alias_calculation_projection(Arel::Nodes::Count.new([subquery[subquery_col]], outer_distinct), CALCULATION_ALIAS))
+            apply_subquery_having(outer, inner_manager, subquery, inner_distinct: distinct) if has_having
             outer
           end
         else
@@ -276,11 +332,11 @@ module ValueRecord
         end
       end
 
-      def wrap_count_subquery(inner_manager, aggregate, include_having: true)
+      def wrap_count_subquery(inner_manager, aggregate, include_having: true, inner_distinct: false)
         subquery = inner_manager.as("subquery_for_count")
         outer = Arel::SelectManager.new(subquery)
         outer.project(alias_calculation_projection(aggregate, CALCULATION_ALIAS))
-        outer.having(having_clause.ast) if include_having && !having_clause.empty?
+        apply_subquery_having(outer, inner_manager, subquery, inner_distinct:) if include_having && !having_clause.empty?
         outer
       end
 
@@ -303,7 +359,7 @@ module ValueRecord
           outer_distinct = distinct && !extra_orders.empty?
           aggregate = build_aggregate_node(operation, subquery[subquery_col], outer_distinct)
           outer.project(alias_calculation_projection(aggregate, CALCULATION_ALIAS))
-          outer.having(having_clause.ast) unless having_clause.empty?
+          apply_subquery_having(outer, inner_manager, subquery, inner_distinct: distinct) if has_having
           outer
         else
           manager = Executor.build_select_manager(except(:order, :select, :distinct))
@@ -311,6 +367,218 @@ module ValueRecord
           manager.projections = [alias_calculation_projection(aggregate, CALCULATION_ALIAS)]
           manager
         end
+      end
+
+      def apply_subquery_having(outer, inner_manager, subquery, inner_distinct:)
+        star_tables, projected_attrs = index_subquery_projections(inner_manager.projections)
+        inner_tables = index_inner_tables
+        extra_projections = []
+        next_alias = 0
+
+        resolve = lambda do |rel_name, col_name, attr_node = nil|
+          next subquery[col_name] if rel_name == subquery.name.to_s
+          if (mapped = projected_attrs[[rel_name, col_name]])
+            next subquery[mapped]
+          end
+          next subquery[col_name] if star_tables[rel_name]
+
+          if inner_distinct
+            raise ArgumentError, "HAVING cannot reference unprojected column #{rel_name}.#{col_name} in a DISTINCT subquery"
+          end
+
+          source_attr = attr_node || inner_tables[rel_name]&.[](col_name)
+          next nil unless source_attr
+
+          alias_name = "__vr_having_#{next_alias}"
+          next_alias += 1
+          extra_projections << alias_calculation_projection(source_attr, alias_name)
+          projected_attrs[[rel_name, col_name]] = alias_name
+          subquery[alias_name]
+        end
+
+        rewritten = rewrite_subquery_having_node(having_clause.ast, inner_tables, subquery, resolve)
+        inner_manager.projections = inner_manager.projections + extra_projections unless extra_projections.empty?
+        outer.having(rewritten)
+      end
+
+      def index_subquery_projections(projections)
+        star_tables = {}
+        projected_attrs = {}
+        projections.each do |projection|
+          if projection.is_a?(Arel::Nodes::As)
+            left = projection.left
+            alias_name = extract_projection_alias(projection.right)
+            if left.is_a?(Arel::Attributes::Attribute) && alias_name
+              projected_attrs[[attribute_relation_name(left), left.name.to_s]] = alias_name
+            end
+          elsif star_attribute?(projection)
+            star_tables[attribute_relation_name(projection)] = true
+          elsif projection.is_a?(Arel::Attributes::Attribute)
+            projected_attrs[[attribute_relation_name(projection), projection.name.to_s]] = projection.name.to_s
+          end
+        end
+        [star_tables, projected_attrs]
+      end
+
+      def index_inner_tables
+        tables = {}
+        tables[@table.name.to_s] = @table
+        tables[@table.table_alias.to_s] = @table if @table.respond_to?(:table_alias) && @table.table_alias
+        joins_values.each do |join|
+          tables[join.table_name.to_s] = join.table if join.table_name
+          tables[join.table_alias.to_s] = join.table if join.table_alias
+        end
+        tables
+      end
+
+      def attribute_relation_name(attribute)
+        relation = attribute.relation
+        if relation.respond_to?(:table_alias) && relation.table_alias
+          relation.table_alias.to_s
+        elsif relation.respond_to?(:name)
+          relation.name.to_s
+        else
+          relation.to_s
+        end
+      end
+
+      def extract_projection_alias(node)
+        case node
+        when Arel::Nodes::UnqualifiedColumn then node.name.to_s
+        when Arel::Nodes::SqlLiteral, String, Symbol then node.to_s
+        end
+      end
+
+      def rewrite_subquery_having_node(node, inner_tables, subquery, resolve)
+        case node
+        when Arel::Attributes::Attribute
+          return STAR if star_attribute?(node)
+
+          resolve.call(attribute_relation_name(node), node.name.to_s, node) || node
+        when Arel::Nodes::BoundSqlLiteral
+          rewritten_sql = rewrite_having_sql_references(node.sql_with_placeholders, inner_tables, subquery, resolve)
+          return node if rewritten_sql.equal?(node.sql_with_placeholders)
+
+          Arel::Nodes::BoundSqlLiteral.new(rewritten_sql, node.positional_binds, node.named_binds)
+        when Arel::Nodes::NamedFunction
+          exprs = rewrite_subquery_having_node(node.expressions, inner_tables, subquery, resolve)
+          copy = node.class.new(node.name, exprs)
+          copy.distinct = node.distinct
+          copy
+        when Arel::Nodes::Function
+          exprs = rewrite_subquery_having_node(node.expressions, inner_tables, subquery, resolve)
+          copy = node.class.new(exprs)
+          copy.distinct = node.distinct
+          copy
+        when Arel::Nodes::Matches
+          left = rewrite_subquery_having_node(node.left, inner_tables, subquery, resolve)
+          right = rewrite_subquery_having_node(node.right, inner_tables, subquery, resolve)
+          escape = node.escape ? rewrite_subquery_having_node(node.escape, inner_tables, subquery, resolve) : nil
+          node.class.new(left, right, escape, node.case_sensitive)
+        when Arel::Nodes::Binary
+          left = rewrite_subquery_having_node(node.left, inner_tables, subquery, resolve)
+          right = rewrite_subquery_having_node(node.right, inner_tables, subquery, resolve)
+          node.class.new(left, right)
+        when Arel::Nodes::Unary
+          expr = rewrite_subquery_having_node(node.expr, inner_tables, subquery, resolve)
+          node.class.new(expr)
+        when Arel::Nodes::Nary
+          children = node.children.map { |child| rewrite_subquery_having_node(child, inner_tables, subquery, resolve) }
+          node.class.new(children)
+        when Array
+          node.map { |item| rewrite_subquery_having_node(item, inner_tables, subquery, resolve) }
+        else
+          node
+        end
+      end
+
+      def rewrite_having_sql_references(sql, inner_tables, subquery, resolve)
+        out = +""
+        changed = false
+        i = 0
+        len = sql.length
+        quoter = Arel::Quoter.default
+
+        while i < len
+          ch = sql[i]
+          if (ch == "E" || ch == "e") && sql[i + 1] == "'" && (i == 0 || !/[[:alnum:]_$]/.match?(sql[i - 1]))
+            next_i = skip_escape_single_quoted(sql, i + 2, len)
+            out << sql[i...next_i]
+            i = next_i
+          elsif ch == "'"
+            next_i = skip_single_quoted(sql, i + 1, len)
+            out << sql[i...next_i]
+            i = next_i
+          elsif ch == "$" && (tag = match_dollar_tag(sql, i))
+            close_idx = sql.index(tag, i + tag.length)
+            next_i = close_idx ? close_idx + tag.length : len
+            out << sql[i...next_i]
+            i = next_i
+          elsif ch == "-" && sql[i + 1] == "-"
+            nl = sql.index(/[\r\n]/, i + 2)
+            next_i = nl ? nl + 1 : len
+            out << sql[i...next_i]
+            i = next_i
+          elsif ch == "/" && sql[i + 1] == "*"
+            next_i = skip_block_comment(sql, i + 2, len)
+            out << sql[i...next_i]
+            i = next_i
+          elsif (ch == '"' || /[[:alpha:]_]/.match?(ch)) && prev_non_ws_char(sql, i) != "."
+            tbl_name, next_i = read_sql_identifier(sql, i, len)
+            dot_i = skip_ws_only(sql, next_i, len)
+            if dot_i < len && sql[dot_i] == "." && inner_tables.key?(tbl_name)
+              col_start = skip_ws_only(sql, dot_i + 1, len)
+              if col_start < len && sql[col_start] == "*"
+                out << quoter.quote_column_name(subquery.name) << ".*"
+                changed = true
+                i = col_start + 1
+                next
+              elsif col_start < len && (sql[col_start] == '"' || /[[:alpha:]_]/.match?(sql[col_start]))
+                col_name, col_end = read_sql_identifier(sql, col_start, len)
+                after_col = skip_ws_only(sql, col_end, len)
+                if after_col >= len || sql[after_col] != "("
+                  remapped = resolve.call(tbl_name, col_name)
+                  if remapped
+                    out << quoter.quote_column_name(subquery.name) << "." << quoter.quote_column_name(remapped.name)
+                    changed = true
+                    i = col_end
+                    next
+                  end
+                end
+              end
+            end
+            out << sql[i...next_i]
+            i = next_i
+          else
+            out << ch
+            i += 1
+          end
+        end
+
+        changed ? out : sql
+      end
+
+      def read_sql_identifier(sql, i, len)
+        if sql[i] == '"'
+          end_i = skip_double_quoted(sql, i + 1, len)
+          closing = (end_i > i + 1 && sql[end_i - 1] == '"') ? end_i - 1 : end_i
+          raw = sql[(i + 1)...closing].gsub('""', '"')
+          [raw, end_i]
+        else
+          match = /\G[[:alpha:]_][[:alnum:]_$]*/.match(sql, i)
+          [match[0].downcase, i + match[0].length]
+        end
+      end
+
+      def skip_ws_only(sql, i, len)
+        i += 1 while i < len && /\s/.match?(sql[i])
+        i
+      end
+
+      def prev_non_ws_char(sql, i)
+        j = i - 1
+        j -= 1 while j >= 0 && /\s/.match?(sql[j])
+        (j >= 0) ? sql[j] : nil
       end
 
       def resolve_count_mode(target, grouped:)
@@ -605,7 +873,7 @@ module ValueRecord
             i = close_idx ? close_idx + tag.length : len
             next
           elsif ch == "-" && sql[i + 1] == "-"
-            nl = sql.index("\n", i + 2)
+            nl = sql.index(/[\r\n]/, i + 2)
             i = nl ? nl + 1 : len
             next
           elsif ch == "/" && sql[i + 1] == "*"
@@ -720,7 +988,7 @@ module ValueRecord
           if /\s/.match?(sql[i])
             i += 1
           elsif sql[i] == "-" && sql[i + 1] == "-"
-            nl = sql.index("\n", i + 2)
+            nl = sql.index(/[\r\n]/, i + 2)
             i = nl ? nl + 1 : len
           elsif sql[i] == "/" && sql[i + 1] == "*"
             i = skip_block_comment(sql, i + 2, len)
@@ -780,7 +1048,7 @@ module ValueRecord
             i = close_idx ? close_idx + tag.length : len
           elsif ch == "-" && sql[i + 1] == "-"
             unquoted << " "
-            nl = sql.index("\n", i + 2)
+            nl = sql.index(/[\r\n]/, i + 2)
             i = nl ? nl + 1 : len
           elsif ch == "/" && sql[i + 1] == "*"
             unquoted << " "
