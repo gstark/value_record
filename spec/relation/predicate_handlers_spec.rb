@@ -93,9 +93,17 @@ RSpec.describe "ValueRecord predicate handlers" do
       expect(ids(users.where.not(tags: []))).to eq([42])
     end
 
-    it "rejects nested lists on scalar columns even if their codec accepts arrays" do
-      @adapter.execute("ALTER TABLE users ADD COLUMN details jsonb")
-      expect { users.where(details: [[1, 2]]) }.to raise_error(ValueRecord::Types::CastError, /jsonb.*details/)
+    it "rejects nested lists on non-JSON scalar columns even if their codec accepts arrays" do
+      custom_codec = Class.new(ValueRecord::Types::Codec) do
+        def convert(value) = value
+        def encode(value) = value.to_s
+      end.new(:custom_text).freeze
+      custom_model = Class.new(ValueRecord::Record) do
+        table_name :users
+        attribute_types email: custom_codec
+      end
+      custom_model.adapter = @adapter
+      expect { custom_model.where(email: [[1, 2]]) }.to raise_error(ValueRecord::Types::CastError, /custom_text.*email/)
     end
 
     it "uses typed bounds and negates both comparisons for an exclusive range" do

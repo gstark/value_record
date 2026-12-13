@@ -303,18 +303,19 @@ module ValueRecord
       def extract_rewhere_conditions(args, kwargs)
         conditions = {}
 
-        args.each do |arg|
+        hashes = kwargs.empty? ? args : [*args, kwargs]
+        hashes.each do |arg|
           unless arg.is_a?(Hash)
             raise ArgumentError, "rewhere requires a Hash condition, got #{arg.class}"
           end
 
-          arg.each do |key, value|
-            conditions[key] = value
-          end
-        end
+          conditions.merge!(arg) do |key, previous, current|
+            unless previous.is_a?(Hash) && current.is_a?(Hash) && resolve_predicate_target(key)
+              raise ArgumentError, "Duplicate column #{key}"
+            end
 
-        kwargs.each do |key, value|
-          conditions[key] = value
+            previous.merge(current) { |column| raise ArgumentError, "Duplicate column #{column}" }
+          end
         end
 
         if conditions.empty?

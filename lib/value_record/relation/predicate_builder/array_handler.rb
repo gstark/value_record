@@ -24,7 +24,7 @@ module ValueRecord
             return Arel::Nodes::Equality.new(attribute, bind).freeze
           end
           return Arel::Nodes::In.new(attribute, EMPTY_ARRAY).freeze if value.empty?
-          if value.any?(Array)
+          if value.any?(Array) && !codec.is_a?(Types::JsonCodec)
             type_name = codec.respond_to?(:type_name) ? codec.type_name : :unknown
             raise Types::CastError.new(type_name:, field: field_name)
           end

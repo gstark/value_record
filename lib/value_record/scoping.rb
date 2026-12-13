@@ -38,7 +38,7 @@ module ValueRecord
       name = scope_name!(name)
       raise ArgumentError, "scope body must respond to #call" unless body.respond_to?(:call)
 
-      if body.is_a?(Proc) && body.arity == 0
+      if body.is_a?(Proc) && body.parameters.empty?
         relation_class.define_method(name) do
           result = instance_exec(&body)
           next self if result.nil?

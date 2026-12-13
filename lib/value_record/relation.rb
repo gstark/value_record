@@ -1427,6 +1427,10 @@ module ValueRecord
     end
 
     def validate_expression_function(node, clause:, allow_star:)
+      if node.is_a?(Arel::Nodes::Exists) && node.expressions.is_a?(Arel::Nodes::SelectStatement)
+        return validate_predicate_node!(node.expressions, clause: clause)
+      end
+
       if node.is_a?(Arel::Nodes::NamedFunction)
         validate_identifier_for(node.name, clause: clause, role: "function name")
       end
