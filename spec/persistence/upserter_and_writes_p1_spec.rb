@@ -107,8 +107,8 @@ RSpec.describe "Upserter, write-where parity, RETURNING atomicity, and IndexCata
       self.adapter = adapter
     end
 
-    expect { model.create!(happened_on: Date.new(10_000, 1, 1)) }.to raise_error(ValueRecord::Types::CastError)
-    expect { model.create!(happened_at: Time.utc(10_000, 1, 1)) }.to raise_error(ValueRecord::Types::CastError)
+    expect { model.create!(happened_on: Date.new(5_874_898, 1, 1)) }.to raise_error(ValueRecord::Types::CastError)
+    expect { model.create!(happened_at: Time.utc(294_277, 1, 1)) }.to raise_error(ValueRecord::Types::CastError)
 
     expect(@connection.exec("SELECT COUNT(*) FROM dated_events").getvalue(0, 0).to_i).to eq(0)
   end

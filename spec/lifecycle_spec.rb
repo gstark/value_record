@@ -171,7 +171,7 @@ RSpec.describe "ValueRecord complete lifecycle" do
         expect(WiredUser.all).to respond_to(:active)
         expect(WiredUser.reflect_on_association(:company).target_class).to equal(Company)
         expect(WiredUser.method(:all).owner).to eq(ValueRecord::Scoping)
-        expect(WiredUser.method(:schema_cache).owner).to eq(ValueRecord::Persistence)
+        expect(WiredUser.method(:schema_cache).owner).to eq(ValueRecord::ModelConfiguration)
       end
     end
   end

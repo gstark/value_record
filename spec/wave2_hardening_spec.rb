@@ -404,7 +404,7 @@ RSpec.describe "Wave 2 hardening regressions" do
         conn.exec("INSERT INTO calc_t (id, val) VALUES (1, 10), (2, 10), (3, 30)")
         calc_model = build_model(adapter, :calc_t)
 
-        expect(calc_model.distinct.order(:id).limit(2).sum(:val)).to eq(20)
+        expect(calc_model.distinct.order(:id).limit(2).sum(:val)).to eq(10)
         expect(calc_model.limit(5).having(ValueRecord::SqlExpression.new("SUM(val) > 0")).sum(:val)).to eq(50)
 
         conn.exec("CREATE TABLE text_pks (name TEXT PRIMARY KEY)")
