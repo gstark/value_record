@@ -50,7 +50,7 @@ module ValueRecord
 
         table = normalize_table(table)
         manager = InsertManager.new(table).insert(bound_fields(table, values, types))
-        @compiler.compile(manager.returning(*returning))
+        @compiler.compile(manager.returning(*normalize_returning(returning)))
       end
 
       def compile_update(table:, assignments:, where: nil, returning: nil, types: EMPTY_TYPES)
@@ -62,7 +62,7 @@ module ValueRecord
         table = normalize_table(table)
         manager = UpdateManager.new(table).set(bound_fields(table, assignments, types))
         manager.wheres = predicates(table, where, types)
-        @compiler.compile(manager.returning(*returning))
+        @compiler.compile(manager.returning(*normalize_returning(returning)))
       end
 
       def compile_delete(table:, where: nil, returning: nil, types: EMPTY_TYPES)
@@ -73,7 +73,7 @@ module ValueRecord
         table = normalize_table(table)
         manager = DeleteManager.new(table)
         manager.wheres = predicates(table, where, types)
-        @compiler.compile(manager.returning(*returning))
+        @compiler.compile(manager.returning(*normalize_returning(returning)))
       end
 
       private
@@ -95,7 +95,7 @@ module ValueRecord
         values.each do |column, value|
           name = column.is_a?(Symbol) ? column.name : column.to_s
           sql << ", " unless binds.empty?
-          sql << @quoter.quote_column_name(name)
+          sql << quote_column(name)
           binds << serialize_write_value(value, name, types)
         end
         sql << ") VALUES ("
@@ -115,7 +115,7 @@ module ValueRecord
         assignments.each do |column, value|
           name = column.is_a?(Symbol) ? column.name : column.to_s
           sql << ", " unless binds.empty?
-          sql << @quoter.quote_column_name(name) << " = " << placeholder(binds.length)
+          sql << quote_column(name) << " = " << placeholder(binds.length)
           binds << serialize_write_value(value, name, types)
         end
         append_hash_where(sql, quoted_table, where, types, binds) if where && !where.empty?
@@ -190,29 +190,29 @@ module ValueRecord
           if write_where_unboundable?(value, name, types)
             sql << "1=0"
           elsif value.nil? || (value.is_a?(BindValue) && value.nil?)
-            sql << quoted_table << "." << @quoter.quote_column_name(name) << " IS NULL"
+            sql << quoted_table << "." << quote_column(name) << " IS NULL"
           else
-            sql << quoted_table << "." << @quoter.quote_column_name(name) << " = " << placeholder(binds.length)
+            sql << quoted_table << "." << quote_column(name) << " = " << placeholder(binds.length)
             binds << serialize_write_value(value, name, types)
           end
         end
       end
 
-      def append_returning(sql, returning)
-        return if returning.nil?
+      def quote_column(name)
+        quoted = @quoter.quote_column_name(name)
+        (name == "*" && quoted == "*") ? '"*"' : quoted
+      end
 
-        if returning == :* || returning == "*"
+      def append_returning(sql, returning)
+        return if returning.nil? || returning.equal?(false)
+
+        if wildcard_returning?(returning)
           sql << " RETURNING *"
           return
         end
 
         if returning.is_a?(Array)
           return if returning.empty?
-
-          if returning.size == 1 && star_column?(returning[0])
-            sql << " RETURNING *"
-            return
-          end
 
           sql << " RETURNING "
           returning.each_with_index do |column, index|
@@ -224,14 +224,37 @@ module ValueRecord
         end
       end
 
-      def star_column?(column)
-        column == :* || column == "*" || (column.is_a?(Nodes::SqlLiteral) && column == "*")
+      def wildcard_returning?(returning)
+        returning == :* || returning == "*" || returning.equal?(true) ||
+          (returning.is_a?(Nodes::SqlLiteral) && returning == "*")
       end
 
       def quote_returning_column(column)
+        return column.to_s if column.is_a?(Nodes::SqlLiteral)
+
         name = column.is_a?(Attributes::Attribute) ? column.name : column
+        return name.to_s if name.is_a?(Nodes::SqlLiteral)
+
         str = name.is_a?(Symbol) ? name.name : name.to_s
-        (str == "*") ? "*" : @quoter.quote_column_name(str)
+        quote_column(str)
+      end
+
+      def normalize_returning(returning)
+        return [] if returning.nil? || returning.equal?(false)
+        return [Nodes::SqlLiteral.new("*", retryable: true)] if wildcard_returning?(returning)
+
+        columns = returning.is_a?(Array) ? returning : [returning]
+        columns.map do |column|
+          if column.is_a?(Nodes::SqlLiteral)
+            column
+          elsif column.is_a?(Attributes::Attribute) && column.name.is_a?(Nodes::SqlLiteral)
+            column.name
+          else
+            name = column.is_a?(Attributes::Attribute) ? column.name : column
+            str = name.is_a?(Symbol) ? name.name : name.to_s
+            (str == "*") ? Nodes::UnqualifiedColumn.new(:*) : column
+          end
+        end
       end
 
       def normalize_table(table)

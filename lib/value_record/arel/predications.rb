@@ -214,11 +214,15 @@ module ValueRecord
 
       def grouping_any(method_id, others, *extras)
         nodes = others.map { |expr| public_send(method_id, expr, *extras) }
+        return self.in([]) if nodes.empty?
+
         Nodes::Grouping.new(Nodes::Or.new(nodes))
       end
 
       def grouping_all(method_id, others, *extras)
         nodes = others.map { |expr| public_send(method_id, expr, *extras) }
+        return not_in([]) if nodes.empty?
+
         Nodes::Grouping.new(Nodes::And.new(nodes))
       end
 

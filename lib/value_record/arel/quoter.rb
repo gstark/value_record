@@ -8,10 +8,40 @@ module ValueRecord
     class Quoter
       CACHE_LIMIT = 1024
       LRU_PROMOTE_THRESHOLD = 512
-      private_constant :CACHE_LIMIT, :LRU_PROMOTE_THRESHOLD
+      UNQUOTED_IDENTIFIER = /\A[a-z_][a-z0-9_]*\z/
+      # PostgreSQL reserved (R) and type/function-name (T) keywords from pg_get_keywords().
+      RESERVED_KEYWORDS = %w[
+        all analyse analyze and any array as asc asymmetric authorization
+        binary both
+        case cast check collate collation column concurrently constraint create cross
+        current_catalog current_date current_role current_schema current_time
+        current_timestamp current_user
+        default deferrable desc distinct do
+        else end except
+        false fetch for foreign freeze from full
+        grant group
+        having
+        ilike in initially inner intersect into is isnull
+        join
+        lateral leading left like limit localtime localtimestamp
+        natural not notnull null
+        offset on only or order outer overlaps
+        placing primary
+        references returning right
+        select session_user similar some symmetric system_user
+        table tablesample then to trailing true
+        union unique user using
+        variadic verbose
+        when where window with
+      ].each_with_object({}) { |word, set| set[word] = true }.freeze
+      private_constant :CACHE_LIMIT, :LRU_PROMOTE_THRESHOLD, :UNQUOTED_IDENTIFIER, :RESERVED_KEYWORDS
 
       def self.default
         @default ||= new
+      end
+
+      def self.unquoted_identifier?(name)
+        name.is_a?(String) && UNQUOTED_IDENTIFIER.match?(name) && !RESERVED_KEYWORDS.key?(name)
       end
 
       def initialize
@@ -23,14 +53,7 @@ module ValueRecord
       def quote_table_name(name)
         return name.to_s if name.is_a?(Nodes::SqlLiteral)
 
-        if name.is_a?(Symbol)
-          cached = lookup_cache(@table_cache, name)
-          return cached if cached
-
-          return store_cache(@table_cache, name, quote_identifier(name.name))
-        end
-
-        key = name.to_s
+        key = name.is_a?(Symbol) ? name.name : name.to_s
         cached = lookup_cache(@table_cache, key)
         return cached if cached
 
@@ -78,12 +101,18 @@ module ValueRecord
           else
             value.to_s
           end
+        when Time
+          "'#{value.getutc.strftime("%Y-%m-%dT%H:%M:%S.%6NZ")}'"
         else
-          str = value.to_s
-          if str.include?("\\")
-            "E'#{str.gsub("\\", "\\\\\\\\").gsub("'", "''")}'"
+          if defined?(::DateTime) && value.is_a?(::DateTime)
+            "'#{value.new_offset(0).strftime("%Y-%m-%dT%H:%M:%S.%6NZ")}'"
           else
-            "'#{str.gsub("'", "''")}'"
+            str = value.to_s
+            if str.include?("\\")
+              "E'#{str.gsub("\\", "\\\\\\\\").gsub("'", "''")}'"
+            else
+              "'#{str.gsub("'", "''")}'"
+            end
           end
         end
       end

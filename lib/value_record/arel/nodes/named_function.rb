@@ -18,6 +18,11 @@ module ValueRecord
           @name = name
         end
 
+        def initialize_copy(other)
+          super
+          @name = @name.clone if @name
+        end
+
         def hash
           [super, @name].hash
         end

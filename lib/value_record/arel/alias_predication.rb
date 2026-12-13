@@ -9,9 +9,16 @@ module ValueRecord
   module Arel
     module AliasPredication
       def as(other)
-        other = other.name if other.is_a?(Symbol)
+        return Nodes::As.new(self, other) if other.is_a?(Nodes::SqlLiteral)
 
-        Nodes::As.new(self, Nodes::SqlLiteral.new(other, retryable: true))
+        name = other.is_a?(Symbol) ? other.name : other.to_s
+        alias_node = if Quoter.unquoted_identifier?(name)
+          Nodes::SqlLiteral.new(name, retryable: true)
+        else
+          Nodes::UnqualifiedColumn.new(other.is_a?(Symbol) ? other : name.to_sym)
+        end
+
+        Nodes::As.new(self, alias_node)
       end
     end
   end

@@ -7,6 +7,7 @@
 
 require "value_record/arel/errors"
 require "value_record/arel/nodes/select_statement"
+require "value_record/arel/quoter"
 require "value_record/arel/tree_manager"
 
 module ValueRecord
@@ -48,8 +49,13 @@ module ValueRecord
       end
 
       def as(other)
-        other = other.name if other.is_a?(Symbol)
-        create_table_alias(create_grouping(@ast), Nodes::SqlLiteral.new(other, retryable: true))
+        if other.is_a?(Nodes::SqlLiteral)
+          return create_table_alias(create_grouping(@ast), other)
+        end
+
+        name = other.is_a?(Symbol) ? other.name : other.to_s
+        alias_name = Quoter.unquoted_identifier?(name) ? Nodes::SqlLiteral.new(name, retryable: true) : name.dup
+        create_table_alias(create_grouping(@ast), alias_name)
       end
 
       def lock(locking = Arel.sql("FOR UPDATE"))

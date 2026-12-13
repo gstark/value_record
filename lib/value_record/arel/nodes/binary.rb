@@ -21,8 +21,8 @@ module ValueRecord
 
         def initialize_copy(other)
           super
-          @left = @left.clone if @left
-          @right = @right.clone if @right
+          @left = deep_clone_operand(@left) if @left
+          @right = deep_clone_operand(@right) if @right
         end
 
         def hash
@@ -35,6 +35,16 @@ module ValueRecord
             @right == other.right
         end
         alias_method :==, :eql?
+
+        private
+
+        def deep_clone_operand(operand)
+          if operand.is_a?(Array)
+            operand.map { |element| deep_clone_operand(element) }
+          else
+            operand.clone
+          end
+        end
       end
 
       module FetchAttribute

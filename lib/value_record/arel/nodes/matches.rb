@@ -20,6 +20,11 @@ module ValueRecord
           @case_sensitive = case_sensitive
         end
 
+        def initialize_copy(other)
+          super
+          @escape = @escape.clone if @escape
+        end
+
         def hash
           [super, @escape, @case_sensitive].hash
         end

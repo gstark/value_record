@@ -76,7 +76,7 @@ module ValueRecord
           collector << "INSERT INTO "
           visit(o.relation, collector)
           unless o.columns.empty?
-            collector << " (" << column_names(o.columns) << ")"
+            collector << " (" << column_names(o.columns, allow_star: false) << ")"
           end
 
           if o.values && !o.values.empty?
@@ -112,10 +112,18 @@ module ValueRecord
           visit(value, collector)
         end
 
-        def column_names(columns)
+        def column_names(columns, allow_star: true)
           columns.map do |column|
-            name = column.is_a?(Attributes::Attribute) ? column.name : column
-            (name.to_s == "*") ? "*" : quote_column_name(name.to_s)
+            if column.is_a?(Nodes::UnqualifiedColumn)
+              quote_literal_column_name(column.name)
+            else
+              name = column.is_a?(Attributes::Attribute) ? column.name : column
+              if allow_star && name.to_s == "*"
+                "*"
+              else
+                quote_literal_column_name(name)
+              end
+            end
           end.join(", ")
         end
 
@@ -314,7 +322,7 @@ module ValueRecord
         def visit_Arel_Nodes_TableAlias(o, collector)
           collector = visit(o.relation, collector)
           collector << " "
-          collector << quote_table_name(o.name)
+          collector << quote_alias_name(o.name)
         end
 
         def visit_Arel_Nodes_Between(o, collector)
@@ -402,7 +410,7 @@ module ValueRecord
           end
 
           if o.table_alias
-            collector << " " << quote_table_name(o.table_alias)
+            collector << " " << quote_alias_name(o.table_alias)
           end
 
           collector
@@ -425,7 +433,7 @@ module ValueRecord
         end
 
         def visit_Arel_Nodes_UnqualifiedColumn(o, collector)
-          collector << quote_column_name(o.name.to_s)
+          collector << quote_literal_column_name(o.name)
         end
 
         def visit_Arel_Nodes_Assignment(o, collector)
@@ -450,12 +458,27 @@ module ValueRecord
         end
 
         def visit_Arel_Nodes_As(o, collector)
-          infix_value(o, collector, " AS ")
+          collector = visit(o.left, collector)
+          collector << " AS "
+          case o.right
+          when Nodes::SqlLiteral
+            visit(o.right, collector)
+          when String, Symbol
+            collector << quote_literal_column_name(o.right)
+          else
+            visit(o.right, collector)
+          end
         end
 
         def visit_Arel_Attributes_Attribute(o, collector)
-          join_name = o.relation.table_alias || o.relation.name
-          collector << quote_table_name(join_name) << "." << quote_column_name(o.name)
+          table_sql = if o.relation.is_a?(Nodes::TableAlias)
+            quote_alias_name(o.relation.name)
+          elsif o.relation.table_alias
+            quote_alias_name(o.relation.table_alias)
+          else
+            quote_table_name(o.relation.name)
+          end
+          collector << table_sql << "." << quote_literal_column_name(o.name)
         end
 
         BIND_BLOCK = proc { "?" }
@@ -534,6 +557,23 @@ module ValueRecord
           return name if name.is_a?(Nodes::SqlLiteral)
 
           @quoter.quote_column_name(name)
+        end
+
+        def quote_literal_column_name(name)
+          return name if name.is_a?(Nodes::SqlLiteral)
+
+          str = name.is_a?(Symbol) ? name.name : name.to_s
+          quoted = @quoter.quote_column_name(str)
+          (str == "*" && quoted == "*") ? '"*"' : quoted
+        end
+
+        def quote_alias_name(name)
+          return name if name.is_a?(Nodes::SqlLiteral)
+
+          str = name.is_a?(Symbol) ? name.name : name.to_s
+          return quote_literal_column_name(str) if str.include?(".") || str == "*"
+
+          @quoter.quote_table_name(str)
         end
 
         def maybe_visit(thing, collector)

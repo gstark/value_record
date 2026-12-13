@@ -197,7 +197,7 @@ RSpec.describe "Wave 2 hardening regressions" do
   end
 
   describe "Batch 3: security, Kernel readers, Symbol table quoting, and bulk tautologies" do
-    it "protects Record internals from Kernel-named columns and quotes dotted Symbol table names literally" do
+    it "protects Record internals from Kernel-named columns and splits schema-qualified Symbol table names" do
       with_isolated_schema do |adapter, conn|
         conn.exec("CREATE TABLE k_cols (id BIGSERIAL PRIMARY KEY, raise INTEGER NOT NULL, fail TEXT NOT NULL)")
         conn.exec("INSERT INTO k_cols (raise, fail) VALUES (1, 'x')")
@@ -209,7 +209,7 @@ RSpec.describe "Wave 2 hardening regressions" do
         expect(rec.to_h[:raise]).to eq(1)
 
         quoter = ValueRecord::Arel::Quoter.new
-        expect(quoter.quote_table_name(:"a.b")).to eq('"a.b"')
+        expect(quoter.quote_table_name(:"a.b")).to eq('"a"."b"')
         expect(quoter.quote_table_name("a.b")).to eq('"a"."b"')
       end
     end
