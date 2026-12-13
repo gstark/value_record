@@ -5,13 +5,15 @@ require "value_record/record"
 module ValueRecord
   module Associations
     class Preloader
+      NUMERIC_TYPES = %w[int2 int4 int8 numeric float4 float8].freeze
+      TEXT_TYPES = %w[text varchar bpchar].freeze
       DEFAULT_BATCH_SIZE = 1_000
       NAN_KEY_SENTINEL = Object.new.freeze
       EMPTY_COLLECTION = [].freeze
       EMPTY_PLAN = [].freeze
       SpecNode = Struct.new(:leaf, :children)
       PlanNode = Data.define(:reflection, :children)
-      private_constant :DEFAULT_BATCH_SIZE, :NAN_KEY_SENTINEL, :EMPTY_COLLECTION, :EMPTY_PLAN, :SpecNode, :PlanNode
+      private_constant :NUMERIC_TYPES, :TEXT_TYPES, :DEFAULT_BATCH_SIZE, :NAN_KEY_SENTINEL, :EMPTY_COLLECTION, :EMPTY_PLAN, :SpecNode, :PlanNode
 
       def self.preload(records, associations, batch_size: DEFAULT_BATCH_SIZE)
         new(batch_size:).preload(records, associations)
@@ -140,7 +142,7 @@ module ValueRecord
       end
 
       def load_collection(reflection, owner_key, target_key, keys, distinct_keys, equivalence, child_plan, loaded)
-        children = fetch_collection_targets(reflection, target_key, distinct_keys)
+        children = fetch_collection_targets(reflection, target_key, distinct_keys, equivalence)
         unless child_plan.empty? || children.empty?
           children = preload_plan(children, reflection.target_class, child_plan)
         end
@@ -172,7 +174,7 @@ module ValueRecord
         end
       end
 
-      def fetch_collection_targets(reflection, target_key, keys)
+      def fetch_collection_targets(reflection, target_key, keys, equivalence)
         return EMPTY_COLLECTION if keys.empty?
 
         target_class = queryable_target_class(reflection)
@@ -181,7 +183,7 @@ module ValueRecord
 
         fetched = []
         keys.each_slice(@batch_size) do |batch|
-          relation = target_batch(base_relation, reflection, target_key, batch)
+          relation = target_batch(base_relation, reflection, target_key, batch, equivalence)
           relation = relation.order(order_pk => :asc) if order_pk
           fetched.concat(relation.to_a)
         end
@@ -195,15 +197,15 @@ module ValueRecord
         base_relation = target_relation(reflection, target_class)
         index = {}
         keys.each_slice(@batch_size) do |batch|
-          rows = target_batch(base_relation, reflection, target_key, batch).to_a
+          rows = target_batch(base_relation, reflection, target_key, batch, equivalence).to_a
           if equivalence.nil? && !rows.empty?
             equivalence = join_key_equivalence(reflection, owner_key, target_key)
           end
           rows.each do |target|
             key = normalize_join_key(target.to_h.fetch(target_key), equivalence)
-            # has_one permits at most one row. Query order must never select a winner.
-            if reflection.has_one? && index.key?(key)
-              raise AmbiguousHasOneError, "multiple #{target_class} rows for #{reflection.owner_class}.#{reflection.name}"
+            if index.key?(key)
+              error = reflection.has_one? ? AmbiguousHasOneError : InvalidAssociationError
+              raise error, "multiple #{target_class} rows for #{reflection.owner_class}.#{reflection.name}"
             end
             index[key] = target
           end
@@ -214,13 +216,45 @@ module ValueRecord
       def join_key_equivalence(reflection, owner_key, target_key)
         owner_type = safe_column_type(reflection.owner_class, owner_key)
         target_type = safe_column_type(reflection.target_class, target_key, table_name: reflection.table_name)
+        return :array if target_type&.start_with?("_")
+
+        if owner_type != target_type && NUMERIC_TYPES.include?(owner_type) && NUMERIC_TYPES.include?(target_type)
+          return :float4 if owner_type == "float4" || target_type == "float4"
+          return :float8 if owner_type == "float8" || target_type == "float8"
+
+          return :numeric
+        end
+        other = if TEXT_TYPES.include?(owner_type)
+          target_type
+        elsif TEXT_TYPES.include?(target_type)
+          owner_type
+        end
+        return :uuid if other == "uuid"
+        return :text_date if other == "date"
+        return :text_number if NUMERIC_TYPES.include?(other)
+
         return :citext if owner_type == "citext" || target_type == "citext"
         return :bpchar if owner_type == "bpchar" || target_type == "bpchar"
 
         nil
       end
 
-      def target_batch(base_relation, reflection, target_key, batch)
+      def target_batch(base_relation, reflection, target_key, batch, equivalence)
+        case equivalence
+        when :array
+          # ArrayHandler treats the whole batch as one multidimensional array.
+          predicates = batch.map { |key| base_relation.where(target_key => key).where_clause.ast }
+          return base_relation.where(Arel::Nodes::Or.new(predicates))
+        when :numeric, :float4, :float8
+          # Compare in a common type because integer codecs reject fractional keys.
+          column = Arel::Table.new(reflection.table_name)[target_key]
+          column = Arel::Nodes::NamedFunction.new("float4", [column]) if equivalence == :float4
+          binds = batch.map { |key| Arel::Nodes::BoundSqlLiteral.new("?::#{equivalence}", [key.to_s], nil) }
+          return base_relation.where(column.in(binds))
+        when :uuid, :text_date, :text_number
+          return text_batch(base_relation, reflection, target_key, batch, equivalence)
+        end
+
         return base_relation.where(target_key => batch) unless batch.any? { |key| ValueEquality.nan?(key) }
 
         # The decimal codec reads PostgreSQL NaN but rejects it as a numeric input.
@@ -228,6 +262,21 @@ module ValueRecord
         matches_nan = base_relation.where(column.eq(Arel::Nodes::BindParam.new("NaN")))
         other_keys = batch.reject { |key| ValueEquality.nan?(key) }
         other_keys.empty? ? matches_nan : matches_nan.or(base_relation.where(target_key => other_keys))
+      end
+
+      def text_batch(base_relation, reflection, target_key, batch, equivalence)
+        target_type = safe_column_type(reflection.target_class, target_key, table_name: reflection.table_name)
+        unless TEXT_TYPES.include?(target_type)
+          return base_relation.where(target_key => batch.map(&:rstrip))
+        end
+
+        if equivalence == :uuid
+          column = Arel::Table.new(reflection.table_name)[target_key]
+          return base_relation.where(column.lower.in(batch.map { |key| Arel::Nodes::BindParam.new(key) }))
+        end
+
+        strings = batch.map { |key| key.is_a?(BigDecimal) ? key.to_s("F").delete_suffix(".0") : key.to_s }
+        base_relation.where(target_key => strings)
       end
 
       def safe_column_type(model, column_name, table_name: nil)
@@ -248,11 +297,15 @@ module ValueRecord
 
       def normalize_join_key(key, equivalence)
         return NAN_KEY_SENTINEL if ValueEquality.nan?(key)
-        return key unless key.is_a?(String)
-
+        return if key.nil?
         case equivalence
-        when :citext then key.downcase
-        when :bpchar then key.sub(/ +\z/, "")
+        when :float4 then [key.to_f].pack("f").unpack1("f")
+        when :float8 then key.to_f
+        when :numeric, :text_number then BigDecimal(key.to_s, exception: false) || key
+        when :uuid then key.rstrip.downcase
+        when :text_date then key.to_s.rstrip
+        when :citext then key.is_a?(String) ? key.downcase : key
+        when :bpchar then key.is_a?(String) ? key.sub(/ +\z/, "") : key
         else key
         end
       end

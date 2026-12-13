@@ -157,7 +157,7 @@ module ValueRecord
         path = (parent_path + [reflection.name]).freeze
 
         if (current = by_path[path])
-          if leaf && current.type != type
+          if current.type != type && (leaf || type == :inner)
             raise ArgumentError, "conflicting join types for #{path.join(".")}: cannot combine #{current.type} and #{type}"
           end
           return [current, reflection]
@@ -203,6 +203,7 @@ module ValueRecord
       def build_used_names(joins)
         used_names = {exact: {}, unqualified: {}, base: {}}
         record_used_name(used_names, @table.name)
+        record_used_name(used_names, @table.table_alias) if @table.table_alias
         joins.each { |join| record_used_name(used_names, join.effective_name) }
         used_names
       end
