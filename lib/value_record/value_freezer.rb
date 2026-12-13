@@ -116,7 +116,12 @@ module ValueRecord
           return value if defined?(Record) && value.is_a?(Record) && value.frozen?
           return value if defined?(Types::Codec) && value.is_a?(Types::Codec) && value.frozen?
           if defined?(::Set) && value.is_a?(::Set)
-            return visit(value) { ::Set.new(value) { |item| copy(item, depth + 1) }.freeze }
+            return visit(value) do
+              result = ::Set.new
+              result.compare_by_identity if ::Set.instance_method(:compare_by_identity?).bind_call(value)
+              value.each { |item| result.add(copy(item, depth + 1)) }
+              result.freeze
+            end
           end
 
           copy_object(value, depth + 1)
@@ -167,19 +172,29 @@ module ValueRecord
         Struct.instance_method(:each_pair).bind_call(value) do |name, item|
           writer.bind_call(result, name, copy(item, depth))
         end
-        Kernel.instance_method(:instance_variables).bind_call(value).each do |ivar|
+        copy_ivars(value, result, depth)
+        Kernel.instance_method(:freeze).bind_call(result)
+      end
+
+      def copy_ivars(value, result, depth, ivars = Kernel.instance_method(:instance_variables).bind_call(value))
+        ivars.each do |ivar|
           item = Kernel.instance_method(:instance_variable_get).bind_call(value, ivar)
           Kernel.instance_method(:instance_variable_set).bind_call(result, ivar, copy(item, depth))
         end
-        Kernel.instance_method(:freeze).bind_call(result)
       end
 
       def copy_data(value, depth)
         members = ::Data.instance_method(:to_h).bind_call(value)
         copies = members.transform_values { |item| copy(item, depth) }
-        return value if members.all? { |key, item| item.equal?(copies[key]) }
+        ivars = Kernel.instance_method(:instance_variables).bind_call(value)
+        return value if ivars.empty? && members.all? { |key, item| item.equal?(copies[key]) }
 
-        ::Data.instance_method(:with).bind_call(value, **copies)
+        # Data#with runs the custom initializer again on already initialized members.
+        klass = Kernel.instance_method(:class).bind_call(value)
+        result = Class.instance_method(:allocate).bind_call(klass)
+        copy_ivars(value, result, depth, ivars)
+        ::Data.instance_method(:initialize).bind_call(result, **copies)
+        result
       end
     end
     private_constant :Copier
