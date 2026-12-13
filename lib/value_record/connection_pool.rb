@@ -254,7 +254,11 @@ module ValueRecord
           if connection
             Thread.handle_interrupt(Object => :immediate) do
               reusable = usable?(connection)
-            rescue Exception # standard:disable Lint/RescueException
+            rescue IOError, SystemCallError
+              reusable = false
+            rescue => error
+              raise unless defined?(::PG::Error) && error.is_a?(::PG::Error)
+
               reusable = false
             end
           end
@@ -287,7 +291,12 @@ module ValueRecord
 
     def connect(config)
       require "pg"
-      PG.connect({client_encoding: "UTF8"}.merge(config.to_pg_params))
+      connection = PG.connect({client_encoding: "UTF8"}.merge(config.to_pg_params))
+      connection.exec("SET datestyle = 'ISO'")&.clear
+      connection
+    rescue
+      discard(connection) if connection
+      raise
     end
 
     def open_connection
@@ -311,7 +320,11 @@ module ValueRecord
       end
 
       true
-    rescue
+    rescue IOError, SystemCallError
+      false
+    rescue => error
+      raise unless defined?(::PG::Error) && error.is_a?(::PG::Error)
+
       false
     end
 

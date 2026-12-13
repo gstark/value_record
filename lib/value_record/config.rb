@@ -12,7 +12,7 @@ module ValueRecord
     def initialize(url: nil, host: nil, port: nil, dbname: nil, user: nil, password: nil,
       pool_size: 5, checkout_timeout: 5.0, connect_timeout: DEFAULT, application_name: DEFAULT,
       prepared_statements: true, prepared_statement_limit: 1000)
-      raise ConfigurationError, "Specify a URL or database name" unless url || dbname
+      raise ConfigurationError, "Specify a URL or database name" if nil.equal?(url) && !dbname
 
       unless pool_size.is_a?(Integer) && pool_size.positive?
         raise ConfigurationError, "pool_size must be a positive integer"
@@ -24,7 +24,7 @@ module ValueRecord
         raise ConfigurationError, "prepared_statement_limit must be a positive integer"
       end
 
-      params = url ? parse_url(url) : {}
+      params = nil.equal?(url) ? {} : parse_url(url)
       connect_timeout = params.fetch(:connect_timeout, 5) if connect_timeout.equal?(DEFAULT)
       application_name = params.fetch(:application_name, "value_record") if application_name.equal?(DEFAULT)
       validate_timeout(:checkout_timeout, checkout_timeout)
@@ -59,8 +59,15 @@ module ValueRecord
     private
 
     def parse_url(url)
-      uri = URI.parse(url)
-      unless url.match?(%r{\Apostgres(?:ql)?://}i) && !uri.fragment
+      raw_url = case url
+      when String then url
+      when URI::Generic then url.to_s
+      else
+        raise ConfigurationError, "Invalid PostgreSQL URL"
+      end
+
+      uri = URI.parse(raw_url)
+      unless raw_url.match?(%r{\Apostgres(?:ql)?://}i) && !uri.fragment
         raise ConfigurationError, "Invalid PostgreSQL URL"
       end
 

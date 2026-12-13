@@ -109,10 +109,17 @@ module ValueRecord
         category = category_for(sql, category)
         emit(QueryEvent.new(
           category:, sql:, bind_count:, duration_ms:, affected_rows:,
-          schema: category == :schema, error_class: error&.class&.name,
+          schema: category == :schema, error_class: error_class_name(error),
           sqlstate: statement_error&.sqlstate&.dup&.freeze,
           constraint_name: statement_error&.constraint_name&.dup&.freeze
         ))
+      end
+
+      def error_class_name(error)
+        return nil unless error
+
+        name = error.class.name || error.class.inspect
+        (name.is_a?(String) && !name.empty?) ? String.new(name).freeze : "Exception"
       end
 
       def category_for(sql, category)

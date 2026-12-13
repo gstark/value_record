@@ -9,6 +9,8 @@ module ValueRecord
     SPECIAL_FLOATS = {"Infinity" => Float::INFINITY, "-Infinity" => -Float::INFINITY, "NaN" => Float::NAN}.freeze
     SEARCH_PATH_SQL_PATTERN = /\b(?:search_path|reset\s+all|discard\s+all)\b/i
     CACHED_PLAN_ERROR_PATTERN = /cached plan must not change result type/i
+    PARAMETER_LIMIT_ERROR_PATTERN = /number of parameters must be between/i
+    CONSTRAINT_NAME_PATTERN = /\A[\p{L}\p{M}\p{N}_$ -]+\z/
     RETRYABLE_PREPARED_CATEGORIES = %i[select schema].freeze
     SELECT_SQL_PATTERN = /\A\s*SELECT\b/i
     Transaction = Struct.new(:rollback_only, :savepoint_count, :connection, :pid, :thread, :search_path_touched,
@@ -58,8 +60,10 @@ module ValueRecord
 
         @counter += 1
         name = "vr_#{@prefix}_#{@counter}".freeze
-        connection.prepare(name, sql)
+        res = connection.prepare(name, sql)
         @statements[sql.frozen? ? sql : -sql] = name
+      ensure
+        res.clear if res.respond_to?(:clear)
       end
 
       def invalidate(connection, sql)
@@ -146,7 +150,7 @@ module ValueRecord
     end
     private_constant :DEFAULT_PREPARED_STATEMENT_LIMIT, :EMPTY_BINDS, :SPECIAL_FLOATS, :Transaction, :BEGIN_SQL,
       :PreparedStatementCache, :SAVEPOINT_MUTEX, :PgTypeMaps, :CACHED_PLAN_ERROR_PATTERN,
-      :RETRYABLE_PREPARED_CATEGORIES, :SELECT_SQL_PATTERN
+      :PARAMETER_LIMIT_ERROR_PATTERN, :CONSTRAINT_NAME_PATTERN, :RETRYABLE_PREPARED_CATEGORIES, :SELECT_SQL_PATTERN
 
     def self.from_config(config, connector: nil, subscriber: nil, prepared_statements: nil, prepared_statement_limit: nil)
       resolved = config.is_a?(Hash) ? Config.new(**config) : config
@@ -813,9 +817,8 @@ module ValueRecord
 
     def translate_error(error, result)
       sqlstate = result&.error_field(PG::PG_DIAG_SQLSTATE)
-      constraint = result&.error_field(PG::PG_DIAG_CONSTRAINT_NAME)
+      constraint = sanitize_constraint_name(result&.error_field(PG::PG_DIAG_CONSTRAINT_NAME))
       sqlstate = nil unless /\A[A-Z0-9]{5}\z/.match?(sqlstate)
-      constraint = nil unless /\A[a-zA-Z_][a-zA-Z_0-9]*\z/.match?(constraint)
 
       klass = error_class(error, sqlstate)
       kind = klass.name.split("::").last.gsub(/([a-z])([A-Z])/, '\1 \2').downcase
@@ -829,8 +832,31 @@ module ValueRecord
       klass.new(message, sqlstate:, constraint_name: constraint)
     end
 
+    def sanitize_constraint_name(constraint)
+      return nil unless constraint.is_a?(String) && !constraint.empty?
+
+      utf8 = if constraint.encoding.equal?(Encoding::UTF_8)
+        constraint
+      elsif constraint.encoding.equal?(Encoding::ASCII_8BIT)
+        constraint.dup.force_encoding(Encoding::UTF_8)
+      else
+        constraint.encode(Encoding::UTF_8)
+      end
+      return nil unless utf8.valid_encoding?
+      return nil if utf8.bytesize > 63 || !CONSTRAINT_NAME_PATTERN.match?(utf8) || !utf8.match?(/\S/)
+
+      utf8
+    rescue Encoding::UndefinedConversionError, Encoding::InvalidByteSequenceError
+      nil
+    end
+
     def error_class(error, sqlstate)
-      return ConnectionError if error.is_a?(PG::ConnectionBad) || error.is_a?(PG::UnableToSend)
+      return ConnectionError if error.is_a?(PG::ConnectionBad)
+      if error.is_a?(PG::UnableToSend)
+        return InvalidStatementError if PARAMETER_LIMIT_ERROR_PATTERN.match?(error.message.to_s.b)
+
+        return ConnectionError
+      end
 
       case sqlstate
       when /\A08/, "57P01", "57P02", "57P03" then ConnectionError
@@ -888,7 +914,7 @@ module ValueRecord
         elsif defined?(::DateTime) && ::DateTime === value
           value.new_offset(0).strftime("%Y-%m-%dT%H:%M:%S.%6NZ")
         elsif defined?(::Date) && ::Date === value
-          value.to_s
+          encode_date(value)
         else
           klass = Kernel.instance_method(:class).bind_call(value)
           raise TypeError, "cannot encode #{klass} value"
@@ -899,6 +925,18 @@ module ValueRecord
       encoded.encode(wire_encoding).b
     rescue Encoding::UndefinedConversionError, Encoding::InvalidByteSequenceError
       raise StatementError, "Bind value cannot be encoded in PostgreSQL client_encoding #{wire_encoding.name}", cause: nil
+    end
+
+    def encode_date(value)
+      gregorian = value.gregorian
+      year = gregorian.year
+      if year <= 0
+        format("%04d-%02d-%02d BC", 1 - year, gregorian.month, gregorian.day)
+      elsif year > 9999
+        format("%04d-%02d-%02d", year, gregorian.month, gregorian.day)
+      else
+        gregorian.iso8601
+      end
     end
 
     def encode_rational(value)
@@ -921,7 +959,8 @@ module ValueRecord
         int_digits = (value.numerator.abs >= value.denominator) ? value.numerator.abs.to_s.length : 1
         BigDecimal(value, int_digits + scale + 1).to_s("F")
       else
-        BigDecimal(value, 38).to_s("F")
+        int_digits = (value.numerator.abs / value.denominator).to_s.length
+        BigDecimal(value, int_digits + 38).to_s("F")
       end
     end
 
