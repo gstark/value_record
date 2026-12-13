@@ -55,7 +55,11 @@ module ValueRecord
         executor = resolve_calculation_executor!
         compiled = with_state(@state.with(select_values: columns)).compiled_query
         adapter = executor.adapter
-        result = if adapter.is_a?(Adapter)
+        result = if adapter.is_a?(Adapter) && @model.respond_to?(:explicit_attribute_types) && !@model.explicit_attribute_types.empty?
+          adapter.execute_raw(compiled.sql, compiled.binds, category: :select, preparable: compiled.preparable?) do |pg_result|
+            RowMapper.extract_fallback_result(pg_result)
+          end
+        elsif adapter.is_a?(Adapter)
           adapter.execute(compiled.sql, compiled.binds, category: :select, preparable: compiled.preparable?)
         else
           adapter.execute(compiled.sql, compiled.binds, category: :select)
@@ -81,16 +85,22 @@ module ValueRecord
       def decode_plucked_rows(executor, result, columns)
         decoders = result.column_types.map.with_index do |column, index|
           node = columns.empty? ? @table[column.name] : unwrap_alias_node(columns[index])
-          codec = codec_for_node(executor, node, column.oid)
-          override_field = model_attribute_override_field(node, codec)
-          if override_field
-            lambda do |raw|
-              decoded = codec.deserialize(raw)
-              @model.send(:cast_and_freeze_attribute_value, override_field, decoded)
-            end
-          else
-            lambda { |raw| codec.deserialize(raw) }
+          field = model_attribute_field(node)
+          override = @model.explicit_attribute_types[field] if field
+          name = field || column.name.to_sym
+          if override.respond_to?(:deserialize)
+            next ->(raw) { ValueFreezer.freeze_copy(Types.call_codec_method(override, :deserialize, raw, field: name)) }
           end
+
+          codec = codec_for_node(executor, node, column.oid)
+          decoder = if Types.trusted_builtin_codec?(codec)
+            ->(raw) { codec.deserialize(raw, field: name) }
+          else
+            ->(raw) { ValueFreezer.freeze_copy(Types.call_codec_method(codec, :deserialize, raw, field: name)) }
+          end
+          next decoder unless override
+
+          ->(raw) { @model.send(:cast_and_freeze_attribute_value, field, decoder.call(raw)) }
         end
 
         if decoders.size == 1
@@ -103,17 +113,13 @@ module ValueRecord
         end.freeze
       end
 
-      def model_attribute_override_field(node, codec)
+      def model_attribute_field(node)
         return nil unless node.is_a?(Arel::Attributes::Attribute)
-        return nil unless @model.respond_to?(:attribute_types)
+        return nil unless @model.respond_to?(:explicit_attribute_types)
         same_table = node.relation == @table || (node.relation.respond_to?(:name) && node.relation.name.to_s == @table.name)
         return nil unless same_table
 
-        field = node.name.to_sym
-        override = @model.attribute_types[field]
-        return nil if override.nil? || override.equal?(codec)
-
-        field
+        node.name.to_sym
       end
 
       def calculate(operation, column_name)
@@ -313,7 +319,7 @@ module ValueRecord
           return [:column, strip_sql_alias(target), distinct]
         end
 
-        if target == :all
+        if target == :all && !(grouped && distinct && select_values.size > 1)
           return resolve_wildcard_count_mode(distinct: distinct, grouped: grouped, preserve_selected_distinct: !select_values.empty?)
         end
 
@@ -326,7 +332,8 @@ module ValueRecord
         elsif !distinct
           [:rows, STAR, false]
         else
-          [:column, @table[resolve_primary_key!].freeze, true]
+          expressions = select_values.map { |node| strip_sql_alias(unwrap_alias_node(node)) }.freeze
+          [:column, Arel::Nodes::NamedFunction.new("ROW", expressions).freeze, true]
         end
       end
 

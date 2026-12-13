@@ -190,6 +190,23 @@ module ValueRecord
       @pg_plans = [].freeze
     end
 
+    def self.extract_fallback_result(pg_result)
+      wire_encoding = pg_result.instance_variable_get(:@vr_wire_encoding)
+      if defined?(::PG::Result) && pg_result.instance_of?(::PG::Result) && defined?(::PG::TypeMapAllStrings)
+        pg_result.type_map = PgTypeMap.all_strings
+      end
+      columns = Array.new(pg_result.nfields) do |i|
+        Result::Column.new(pg_result.fname(i).freeze, pg_result.ftype(i), pg_result.fformat(i), pg_result.fmod(i))
+      end
+      rows = Array.new(pg_result.ntuples) do |row|
+        Array.new(columns.length) do |i|
+          val = pg_result.getvalue(row, i)
+          (wire_encoding && val.is_a?(String)) ? val.dup.force_encoding(wire_encoding) : val
+        end.freeze
+      end
+      Result.new(columns, rows, pg_result.cmd_tuples)
+    end
+
     def map(result, persisted: true)
       record, plan = build_plan(result)
       if record
@@ -199,18 +216,23 @@ module ValueRecord
 
       return EMPTY_ROWS if result.rows.empty?
 
-      trusted_record = record && trusted_plan_for_model?(plan)
-      members = trusted_record ? @model.members : nil
+      members = @model.members if record
+      model_types = @model.attribute_types if record
+      overrides = @model.explicit_attribute_types if @model.respond_to?(:explicit_attribute_types)
 
       result.rows.map do |row|
         attributes = {}
         plan.each do |name, (index, codec)|
-          attributes[name] = codec.deserialize(row.fetch(index), field: name)
+          value = row.fetch(index)
+          value = wire_value(value) if overrides && overrides[name].equal?(codec)
+          decoded = deserialize_value(codec, value, name)
+          if record && model_types[name] && !model_types[name].equal?(codec)
+            decoded = @model.send(:cast_and_freeze_attribute_value, name, decoded)
+          end
+          attributes[name] = decoded
         end
-        if trusted_record
+        if record
           @model.send(:hydrate_trusted, attributes.freeze, persisted:, members:)
-        elsif record
-          @model.send(:instantiate_snapshot, attributes, persisted:)
         else
           Projection.new(attributes)
         end
@@ -218,13 +240,8 @@ module ValueRecord
     end
 
     def map_pg_result(pg_result, persisted: true)
-      unless defined?(::PG::Result) && pg_result.instance_of?(::PG::Result)
-        return map(extract_fallback_result(pg_result), persisted:)
-      end
-
-      wire_encoding = pg_result.instance_variable_defined?(:@vr_wire_encoding) ? pg_result.instance_variable_get(:@vr_wire_encoding) : nil
-      if wire_encoding
-        return map(extract_fallback_result(pg_result, wire_encoding:), persisted:)
+      unless defined?(::PG::Result) && pg_result.instance_of?(::PG::Result) && !pg_result.instance_variable_get(:@vr_wire_encoding)
+        return map(RowMapper.extract_fallback_result(pg_result), persisted:)
       end
 
       plan = resolve_pg_plan(pg_result)
@@ -241,13 +258,20 @@ module ValueRecord
 
     private
 
-    def trusted_plan_for_model?(plan)
-      return false unless @model.members == @names
-
-      model_types = @model.attribute_types
-      plan.all? do |name, (_, codec)|
-        Types.trusted_builtin_codec?(codec) && (model_types[name].nil? || model_types[name].equal?(codec))
+    # Adapter#execute has already decoded primitive PostgreSQL values.
+    def wire_value(value)
+      case value
+      when true then "t"
+      when false then "f"
+      when Integer, Float then value.to_s
+      else value
       end
+    end
+
+    def deserialize_value(codec, value, name)
+      return codec.deserialize(value, field: name) if Types.trusted_builtin_codec?(codec)
+
+      ValueFreezer.freeze_copy(Types.call_codec_method(codec, :deserialize, value, field: name))
     end
 
     def resolve_pg_plan(pg_result)
@@ -340,12 +364,18 @@ module ValueRecord
       date_codecs = []
       other_ops = []
       ordered_ops = []
+      column_coders = nil
 
       names.each do |name|
         idx = indices.fetch(name)
         oid = oids[idx]
         codec = codecs_by_name[name]
         c_op = type_map_entry.codecs_by_oid[oid].equal?(codec) ? type_map_entry.c_ops_by_oid[oid] : nil
+        if !c_op && type_map_entry.c_ops_by_oid.key?(oid)
+          # An override needs wire text even when another column uses the same OID.
+          column_coders ||= type_map_entry.type_map.build_column_map(pg_result).coders.dup
+          column_coders[idx] = nil
+        end
         base_kind = c_op || :ruby
         model_override = record && model_types[name] && !model_types[name].equal?(codec)
 
@@ -393,7 +423,7 @@ module ValueRecord
         result_field_oids: oids,
         model_primary_key: record ? @model.primary_key : nil,
         model_attribute_types: @model&.attribute_types,
-        type_map: type_map_entry.type_map,
+        type_map: column_coders ? ::PG::TypeMapByColumn.new(column_coders).freeze : type_map_entry.type_map,
         in_order: selected == names,
         names:,
         members:,
@@ -472,7 +502,8 @@ module ValueRecord
 
         i = 0
         while i < other_count
-          apply_pg_op(hash, other_ops[i])
+          op = other_ops[i]
+          hash[op.name] = decode_pg_value(hash[op.name], op)
           i += 1
         end
 
@@ -517,54 +548,6 @@ module ValueRecord
       end.freeze
     end
 
-    def apply_pg_op(hash, op)
-      name = op.name
-      val = hash[name]
-
-      case op.kind
-      when :string
-        return if val.nil?
-
-        if val.encoding == Encoding::UTF_8 && val.valid_encoding? && !val.include?("\0")
-          val.freeze
-        else
-          hash[name] = op.codec.deserialize(val, field: name)
-        end
-      when :timestamp
-        return if val.nil?
-
-        if val.instance_of?(Time)
-          unless val.year.between?(1, 9999)
-            raise Types::CastError.new(type_name: op.codec.type_name, field: name)
-          end
-
-          val.utc.freeze
-        else
-          hash[name] = op.codec.deserialize(val, field: name)
-        end
-      when :date
-        return if val.nil?
-
-        if val.instance_of?(::Date)
-          unless val.year.between?(1, 9999)
-            raise Types::CastError.new(type_name: op.codec.type_name, field: name)
-          end
-
-          val.freeze
-        else
-          hash[name] = op.codec.deserialize(val, field: name)
-        end
-      when :ruby
-        return if val.nil? && op.trusted_frozen
-
-        decoded = op.codec.deserialize(val, field: name)
-        hash[name] = op.trusted_frozen ? decoded : ValueFreezer.freeze_copy(decoded)
-      when :model_override
-        decoded = decode_base_value(val, op)
-        hash[name] = @model.send(:cast_and_freeze_attribute_value, name, decoded)
-      end
-    end
-
     def decode_pg_value(val, op)
       case op.kind
       when :direct
@@ -599,25 +582,10 @@ module ValueRecord
       else
         return nil if val.nil? && op.trusted_frozen
 
-        decoded = op.codec.deserialize(val, field: op.name)
-        op.trusted_frozen ? decoded : ValueFreezer.freeze_copy(decoded)
-      end
-    end
+        return op.codec.deserialize(val, field: op.name) if op.trusted_frozen
 
-    def extract_fallback_result(pg_result, wire_encoding: nil)
-      if defined?(::PG::Result) && pg_result.instance_of?(::PG::Result) && defined?(::PG::TypeMapAllStrings)
-        pg_result.type_map = PgTypeMap.all_strings
+        deserialize_value(op.codec, val, op.name)
       end
-      columns = Array.new(pg_result.nfields) do |i|
-        Result::Column.new(pg_result.fname(i).freeze, pg_result.ftype(i), pg_result.fformat(i), pg_result.fmod(i))
-      end
-      rows = Array.new(pg_result.ntuples) do |row|
-        Array.new(columns.length) do |i|
-          val = pg_result.getvalue(row, i)
-          (wire_encoding && val.is_a?(String)) ? val.dup.force_encoding(wire_encoding) : val
-        end.freeze
-      end
-      Result.new(columns, rows, pg_result.cmd_tuples)
     end
 
     def build_plan(result)
@@ -678,6 +646,9 @@ module ValueRecord
     end
 
     def codec_for(name, oid)
+      override = @model.explicit_attribute_types[name] if @model.respond_to?(:explicit_attribute_types)
+      return override if override.respond_to?(:deserialize)
+
       column = @columns[name]
       return @registry.for_column(column) if column && column.oid == oid
 

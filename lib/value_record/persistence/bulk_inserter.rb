@@ -44,7 +44,7 @@ module ValueRecord
       def serialize_rows!(values)
         codecs = @columns.to_h { |name| [name, @target.insert_codec!(name)] }
         values.map! do |row|
-          codecs.map { |name, codec| codec.serialize(row.fetch(name), field: name) }
+          codecs.map { |name, codec| Types.serialize_once(codec, row.fetch(name), field: name) }
         end
       end
 
