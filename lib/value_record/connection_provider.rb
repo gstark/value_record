@@ -25,6 +25,9 @@ module ValueRecord
       @connection = connection
       @owner_id = nil
       @owner_ref = nil
+      @owner_thread = nil
+      # Fiber[] storage is copied into child Fibers, so ownership is keyed by the Fiber itself.
+      @fiber_owners = ObjectSpace::WeakKeyMap.new
       @depth = 0
       @closed = false
       @mutex = Mutex.new
@@ -41,17 +44,15 @@ module ValueRecord
       raise ArgumentError, "A block is required" unless block
 
       acquired = false
-      previous_owners = Fiber[:value_record_owners]
       pushed_owner = false
       Thread.handle_interrupt(Object => :never) do
-        pushed_owner = acquire(previous_owners)
+        pushed_owner = acquire
         acquired = true
         Thread.handle_interrupt(Object => :immediate) do
           yield @connection
         end
       ensure
-        Fiber[:value_record_owners] = previous_owners if pushed_owner
-        release if acquired
+        release(pushed_owner) if acquired
       end
     end
 
@@ -59,10 +60,9 @@ module ValueRecord
       return nil if owned?
 
       acquired = false
-      previous_owners = Fiber[:value_record_owners]
       pushed_owner = false
       Thread.handle_interrupt(Object => :never) do
-        pushed_owner = try_acquire(previous_owners)
+        pushed_owner = try_acquire
         return nil if pushed_owner.nil?
 
         acquired = true
@@ -70,8 +70,7 @@ module ValueRecord
           yield @connection
         end
       ensure
-        Fiber[:value_record_owners] = previous_owners if pushed_owner
-        release if acquired
+        release(pushed_owner) if acquired
       end
     end
 
@@ -93,13 +92,11 @@ module ValueRecord
     def held_by_current_thread?
       return @pool.held_by_current_thread? if owned?
 
-      token = current_owner_token
-      return false unless token
-
       @mutex.synchronize do
         reset_on_fork!
         reap_abandoned_owner!
-        @owner_id == token.object_id
+        token = fiber_owner_token
+        !token.nil? && @owner_id == token.object_id
       end
     end
 
@@ -110,15 +107,10 @@ module ValueRecord
 
     private
 
-    def current_owner_token
-      token = Fiber[:value_record_owners]&.[](object_id)
+    # Callers must hold @mutex.
+    def fiber_owner_token
+      token = @fiber_owners[Fiber.current]
       (token && token.thread.equal?(Thread.current)) ? token : nil
-    end
-
-    def set_owner_token(previous_owners, token)
-      updated = previous_owners ? previous_owners.dup : {}
-      updated[object_id] = token
-      Fiber[:value_record_owners] = updated.freeze
     end
 
     def reset_on_fork!
@@ -127,6 +119,8 @@ module ValueRecord
       @pid = Process.pid
       @owner_id = nil
       @owner_ref = nil
+      @owner_thread = nil
+      @fiber_owners = ObjectSpace::WeakKeyMap.new
       @depth = 0
       # A borrowed PG::Connection socket belongs to the parent process and must not be reused after fork.
       @closed = true
@@ -138,6 +132,8 @@ module ValueRecord
 
       @owner_id = nil
       @owner_ref = nil
+      @owner_thread = nil
+      @fiber_owners.clear
       @depth = 0
       rollback_abandoned_vr_transaction!
       @available.broadcast
@@ -162,14 +158,17 @@ module ValueRecord
       nil
     end
 
-    def acquire(previous_owners)
-      existing = current_owner_token
-      existing_id = existing&.object_id
-      new_token = nil
+    def acquire
       @mutex.synchronize do
         reset_on_fork!
         reap_abandoned_owner!
+        existing_id = fiber_owner_token&.object_id
         while @owner_id && @owner_id != existing_id && !@closed && !disconnected?
+          # Without a scheduler, the owning Fiber cannot run while this Fiber waits.
+          if @owner_thread.equal?(Thread.current) && Fiber.scheduler.nil?
+            raise ConnectionError, "Borrowed connection is already held by another Fiber on the current thread"
+          end
+
           Thread.handle_interrupt(Object => :immediate) do
             @available.wait(@mutex, 0.05)
           end
@@ -181,61 +180,54 @@ module ValueRecord
           raise ConnectionClosedError, "Borrowed connection is closed"
         end
 
-        if @owner_id && @owner_id == existing_id
-          @depth += 1
-        else
-          new_token = OwnerToken.new(Thread.current)
-          @owner_id = new_token.object_id
-          @owner_ref = WeakRef.new(new_token)
-          @depth = 1
-        end
-      end
-      if new_token
-        set_owner_token(previous_owners, new_token)
-        true
-      else
-        false
+        claim(existing_id)
       end
     end
 
-    def try_acquire(previous_owners)
-      existing = current_owner_token
-      existing_id = existing&.object_id
-      new_token = nil
+    def try_acquire
       @mutex.synchronize do
         reset_on_fork!
         reap_abandoned_owner!
+        existing_id = fiber_owner_token&.object_id
         return nil if @closed || disconnected?
         return nil if @owner_id && @owner_id != existing_id
 
-        if @owner_id && @owner_id == existing_id
-          @depth += 1
-        else
-          new_token = OwnerToken.new(Thread.current)
-          @owner_id = new_token.object_id
-          @owner_ref = WeakRef.new(new_token)
-          @depth = 1
-        end
-      end
-      if new_token
-        set_owner_token(previous_owners, new_token)
-        true
-      else
-        false
+        claim(existing_id)
       end
     end
 
-    def release
+    # Returns true when this call became the owner, false for a re-entrant call.
+    def claim(existing_id)
+      if @owner_id && @owner_id == existing_id
+        @depth += 1
+        return false
+      end
+
+      token = OwnerToken.new(Thread.current)
+      @owner_id = token.object_id
+      @owner_ref = WeakRef.new(token)
+      @owner_thread = Thread.current
+      @fiber_owners[Fiber.current] = token
+      @depth = 1
+      true
+    end
+
+    def release(pushed_owner)
       @mutex.synchronize do
         if @pid != Process.pid
           reset_on_fork!
           return
         end
+        owner = fiber_owner_token&.object_id
+        @fiber_owners.delete(Fiber.current) if pushed_owner
+        return unless owner && owner == @owner_id
+
         @depth -= 1
         if @depth <= 0
           @depth = 0
           @owner_id = nil
           @owner_ref = nil
+          @owner_thread = nil
           if @closed || disconnected?
             @available.broadcast
           else

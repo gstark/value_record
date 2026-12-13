@@ -17,6 +17,8 @@ module ValueRecord
       @idle = []
       @owners = {}
       @owner_refs = {}
+      # Fiber[] storage is copied into child Fibers, so ownership is keyed by the Fiber itself.
+      @fiber_owners = ObjectSpace::WeakKeyMap.new
       @closed = false
       @pid = Process.pid
     end
@@ -46,12 +48,10 @@ module ValueRecord
       checkout_pid = Process.pid
       connection = nil
       reserved = false
-      previous_owners = Fiber[:value_record_owners]
       Thread.handle_interrupt(Object => :never) do
         # Reserve capacity before doing driver I/O outside the lock.
         connection = reserve(owner_id, owner_token)
         reserved = true
-        set_owner_token(previous_owners, owner_token)
         Thread.handle_interrupt(Object => :immediate) do
           if connection && !usable?(connection)
             discard(connection)
@@ -68,7 +68,7 @@ module ValueRecord
           yield connection
         end
       ensure
-        restore_owner_token(previous_owners) if reserved
+        forget_owner_token(checkout_pid) if reserved
         checkin(connection, owner_id, checkout_pid) if reserved
       end
     end
@@ -124,18 +124,29 @@ module ValueRecord
     private
 
     def current_owner_token
-      token = Fiber[:value_record_owners]&.[](object_id)
+      token = @mutex.synchronize do
+        reset_on_fork!
+        @fiber_owners[Fiber.current]
+      end
       (token && token.thread.equal?(Thread.current)) ? token : nil
     end
 
-    def set_owner_token(previous_owners, token)
-      updated = previous_owners ? previous_owners.dup : {}
-      updated[object_id] = token
-      Fiber[:value_record_owners] = updated.freeze
+    def forget_owner_token(checkout_pid)
+      @mutex.synchronize do
+        @fiber_owners.delete(Fiber.current) if checkout_pid == Process.pid && @pid == Process.pid
+      end
     end
 
-    def restore_owner_token(previous_owners)
-      Fiber[:value_record_owners] = previous_owners
+    # Without a scheduler, a Fiber blocked here also blocks every Fiber that could check a connection back in.
+    def held_by_sibling_fibers?
+      return false unless Fiber.scheduler.nil?
+      return false unless @owner_refs.size == @owners.size
+
+      @owner_refs.each_value.all? do |ref|
+        ref.__getobj__.thread.equal?(Thread.current)
+      rescue WeakRef::RefError
+        false
+      end
     end
 
     def collect_abandoned_connections!
@@ -161,10 +172,11 @@ module ValueRecord
       @idle.clear
       @owners.clear
       @owner_refs.clear
+      @fiber_owners = ObjectSpace::WeakKeyMap.new
       @available = ConditionVariable.new
     end
 
-    def reserve(owner_id, owner_token = nil)
+    def reserve(owner_id, owner_token)
       abandoned = []
       begin
         @mutex.synchronize do
@@ -177,6 +189,9 @@ module ValueRecord
 
             abandoned.concat(collect_abandoned_connections!)
             break if @owners.size < @config.pool_size
+            if held_by_sibling_fibers?
+              raise ConnectionError, "All pooled connections are held by other Fibers on the current thread"
+            end
 
             remaining = deadline - monotonic_time
             raise ConnectionTimeoutError, "Connection checkout timed out" if remaining <= 0
@@ -187,7 +202,8 @@ module ValueRecord
             reset_on_fork!
           end
           @owners[owner_id] = nil
-          @owner_refs[owner_id] = WeakRef.new(owner_token) if owner_token
+          @owner_refs[owner_id] = WeakRef.new(owner_token)
+          @fiber_owners[Fiber.current] = owner_token
           @idle.pop
         end
       ensure

@@ -179,6 +179,9 @@ module ValueRecord
       @prepared_caches = ObjectSpace::WeakKeyMap.new
       @prepared_mutex = Mutex.new
       @float_digits_checked = ObjectSpace::WeakKeyMap.new
+      # Fiber[] storage is copied into child Fibers, so transaction state is keyed by the Fiber itself.
+      @tx_stacks = ObjectSpace::WeakKeyMap.new
+      @tx_mutex = Mutex.new
       @instrumentation = Instrumentation::Bus.new
       @instrumentation.subscribe(subscriber) if subscriber
       @default_schema_cache = nil
@@ -253,14 +256,13 @@ module ValueRecord
         end
 
         stack = []
-        previous_tx = Fiber[:value_record_transactions]
-        set_transaction_stack(previous_tx, stack)
+        @tx_mutex.synchronize { @tx_stacks[Fiber.current] = stack }
         begin
           reset_savepoint_counter(connection) unless external_tx
           savepoint = external_tx ? next_savepoint_name(connection) : nil
           run_transaction(stack, connection:, savepoint:, isolation: (external_tx ? nil : isolation), &block)
         ensure
-          Fiber[:value_record_transactions] = previous_tx
+          @tx_mutex.synchronize { @tx_stacks.delete(Fiber.current) }
         end
       end
     end
@@ -401,19 +403,13 @@ module ValueRecord
     end
 
     def transaction_stack
-      stack = Fiber[:value_record_transactions]&.[](object_id)
+      stack = @tx_mutex.synchronize { @tx_stacks[Fiber.current] }
       return nil if stack.nil? || stack.empty?
       if stack.first.pid != Process.pid || !stack.first.thread.equal?(Thread.current)
         return nil
       end
 
       stack
-    end
-
-    def set_transaction_stack(previous_tx, stack)
-      updated = previous_tx ? previous_tx.dup : {}
-      updated[object_id] = stack
-      Fiber[:value_record_transactions] = updated.freeze
     end
 
     def reset_savepoint_counter(connection)
