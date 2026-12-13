@@ -8,12 +8,9 @@ module ValueRecord
       STALE_INDEX_SENTINEL = "__vr_stale_index"
       NAN_KEY_SENTINEL = Object.new.freeze
 
-      class StaleIndexError < StandardError
-      end
-
       IndexInfo = Data.define(
         :index_name, :index_oid, :constraint_name, :unique, :primary, :valid,
-        :partial, :expression, :deferrable, :nulls_not_distinct, :columns
+        :partial, :expression, :deferrable, :nulls_not_distinct, :default_collation_and_opclass, :columns
       )
 
       ConflictTarget = Data.define(:columns, :constraint_name, :index_name, :index_oid, :nulls_not_distinct)
@@ -33,7 +30,9 @@ module ValueRecord
             con.conname AS constraint_name,
             con.condeferrable AS is_deferrable,
             k.attnum AS key_attnum,
-            a.attname AS column_name
+            a.attname AS column_name,
+            (idx.indcollation[k.ordinality - 1] = 0 OR idx.indcollation[k.ordinality - 1] = a.attcollation)
+              AND opc.opcdefault AS default_collation_and_opclass
           FROM pg_catalog.pg_class c
           JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
           JOIN pg_catalog.pg_index idx ON idx.indrelid = c.oid
@@ -46,6 +45,7 @@ module ValueRecord
             ON k.ordinality <= idx.indnkeyatts
           LEFT JOIN pg_catalog.pg_attribute a
             ON a.attrelid = c.oid AND a.attnum = k.attnum AND NOT a.attisdropped
+          LEFT JOIN pg_catalog.pg_opclass opc ON opc.oid = idx.indclass[k.ordinality - 1]
           WHERE n.nspname = $1::text
             AND c.relname = $2::text
           ORDER BY i.relname, k.ordinality
@@ -61,34 +61,45 @@ module ValueRecord
         end
 
         def self.fetch_with_hit(adapter, table)
-          token = table.cache_token
-          cached = @mutex.synchronize do
-            entry = @caches[adapter]
-            entry&.[](token)
-          end
-          return [cached, true] unless cached.nil?
+          cache = cache_for(adapter)
+          cached = @mutex.synchronize { cache[table.cache_token] }
+          return [cached, true] if cached
 
-          [reload(adapter, table), false]
+          [reload(adapter, table, cache), false]
         end
 
-        def self.reload(adapter, table)
-          token = table.cache_token
+        def self.reload(adapter, table, cache = cache_for(adapter))
           indexes = introspect(adapter, table)
-          @mutex.synchronize do
-            entry = @caches[adapter] ||= ObjectSpace::WeakKeyMap.new
-            entry[token] = indexes
-          end
+          @mutex.synchronize { cache[table.cache_token] = indexes }
           indexes
         end
 
         def self.invalidate(adapter, table)
-          token = table.cache_token
-          @mutex.synchronize do
-            entry = @caches[adapter]
-            entry&.delete(token)
-          end
+          cache = cache_for(adapter)
+          @mutex.synchronize { cache.delete(table.cache_token) }
           nil
         end
+
+        def self.cache_for(adapter)
+          unless adapter.respond_to?(:in_transaction?) && adapter.in_transaction?
+            return @mutex.synchronize { @caches[adapter] ||= ObjectSpace::WeakKeyMap.new }
+          end
+
+          # Keep uncommitted DDL on the current frame. A savepoint can change
+          # the parent's indexes on release, so expire earlier generations.
+          return ObjectSpace::WeakKeyMap.new unless adapter.respond_to?(:transaction_stack, true)
+
+          stack = adapter.send(:transaction_stack)
+          frame = stack.last
+          generation = stack.first.savepoint_count
+          previous, cache = frame.instance_variable_get(:@upsert_indexes)
+          return cache if previous == generation
+
+          cache = ObjectSpace::WeakKeyMap.new
+          frame.instance_variable_set(:@upsert_indexes, [generation, cache])
+          cache
+        end
+        private_class_method :cache_for
 
         def self.introspect(adapter, table)
           rows = adapter.execute(
@@ -114,6 +125,7 @@ module ValueRecord
               expression:,
               deferrable: first["is_deferrable"] == true,
               nulls_not_distinct: first["nulls_not_distinct"] == true,
+              default_collation_and_opclass: group.all? { |row| row["default_collation_and_opclass"] == true },
               columns:
             )
           end.freeze
@@ -122,7 +134,7 @@ module ValueRecord
       end
 
       private_constant :MAX_PARAMETERS, :INTEGER_TYPE_NAMES, :STALE_INDEX_SENTINEL, :NAN_KEY_SENTINEL,
-        :StaleIndexError, :IndexInfo, :ConflictTarget, :IndexCatalog
+        :IndexInfo, :ConflictTarget, :IndexCatalog
 
       def initialize(model)
         @model = model
@@ -170,7 +182,12 @@ module ValueRecord
           return upsert_batches(values, size) if values.size <= size
 
           @target.adapter.transaction { upsert_batches(values, size) }
-        rescue StaleIndexError
+        rescue StatementError => error
+          stale = error.sqlstate == "22P02" && stale_index_error?(error)
+          # Invalidate the cache that supplied the plan, after any batch transaction unwinds.
+          IndexCatalog.invalidate(@target.adapter, @target.table) if stale || error.sqlstate == "42P10" || error.sqlstate == "42704"
+          raise unless stale && @batch_index == 0
+
           if retried || @target.adapter.in_transaction?
             raise InvalidStatementError, "Unique index #{@conflict_target.index_name.inspect} changed during upsert_all"
           end
@@ -227,6 +244,7 @@ module ValueRecord
 
       def resolve_conflict_target(unique_spec)
         indexes, from_cache = IndexCatalog.fetch_with_hit(@target.adapter, @target.table)
+        @cached_indexes = from_cache
         resolve_conflict_target_from(unique_spec, indexes)
       rescue ArgumentError
         raise unless from_cache
@@ -234,6 +252,7 @@ module ValueRecord
         fresh = IndexCatalog.reload(@target.adapter, @target.table)
         raise if fresh == indexes
 
+        @cached_indexes = false
         resolve_conflict_target_from(unique_spec, fresh)
       end
 
@@ -266,11 +285,17 @@ module ValueRecord
 
           validate_index!(matched)
           constraint_name = (matched.constraint_name == name_str) ? matched.constraint_name : nil
+          unless constraint_name
+            siblings = inferred_indexes(matching_column_indexes(matched.columns, indexes))
+            if siblings.any? { |idx| idx.nulls_not_distinct != matched.nulls_not_distinct }
+              raise ArgumentError, "Ambiguous unique_by #{unique_by.inspect}: indexes disagree on NULLS NOT DISTINCT"
+            end
+          end
           return ConflictTarget.new(
             columns: matched.columns,
             constraint_name:,
-            index_name: constraint_name ? nil : matched.index_name,
-            index_oid: constraint_name ? nil : matched.index_oid,
+            index_name: matched.index_name,
+            index_oid: matched.index_oid,
             nulls_not_distinct: matched.nulls_not_distinct
           )
         end
@@ -293,20 +318,28 @@ module ValueRecord
         indexes.select { |idx| !idx.expression && idx.columns.size == columns.size && idx.columns.sort == sorted }
       end
 
+      def inferred_indexes(matches)
+        # Bare column inference can also select siblings with custom comparison rules.
+        matches.select { |idx| idx.unique && !idx.partial && !idx.deferrable && idx.valid }.each do |idx|
+          unless idx.default_collation_and_opclass
+            raise ArgumentError, "Unique index #{idx.index_name.inspect} uses a non-default collation or operator class"
+          end
+        end
+      end
+
       def resolve_matched_column_indexes(matches, raw_target)
-        unique_matches = matches.select(&:unique)
-        usable = unique_matches.find { |idx| !idx.partial && !idx.expression && !idx.deferrable && idx.valid }
-        if usable
+        usable = inferred_indexes(matches)
+        unless usable.empty?
           return ConflictTarget.new(
-            columns: usable.columns,
+            columns: usable.first.columns,
             constraint_name: nil,
             index_name: nil,
             index_oid: nil,
-            nulls_not_distinct: usable.nulls_not_distinct
+            nulls_not_distinct: usable.any?(&:nulls_not_distinct)
           )
         end
 
-        if (rejected = unique_matches.first)
+        if (rejected = matches.find(&:unique))
           validate_index!(rejected)
         end
 
@@ -495,23 +528,15 @@ module ValueRecord
       def upsert_batches(values, size)
         statements = {}
         rows = []
-        batch_index = 0
+        @batch_index = 0
         count = values.each_slice(size).sum do |batch|
           sql = statements[batch.size] ||= upsert_sql(batch.size)
           result = @target.execute_write_sql(sql, batch.flatten(1), category: :insert)
           rows.concat(returned_rows(result)) unless result.empty?
-          batch_index += 1
+          @batch_index += 1
           result.affected_rows
         end
         BulkInsertResult.new(count, rows.freeze)
-      rescue StatementError => error
-        if error.sqlstate == "42P10" || error.sqlstate == "42704"
-          IndexCatalog.invalidate(@target.adapter, @target.table)
-        elsif error.sqlstate == "22P02" && stale_index_error?(error)
-          IndexCatalog.invalidate(@target.adapter, @target.table)
-          raise StaleIndexError if batch_index == 0
-        end
-        raise
       end
 
       def stale_index_error?(error)
@@ -536,7 +561,7 @@ module ValueRecord
       def upsert_sql(size)
         sql = "INSERT INTO #{@quoter.quote_table_name(@target.table_name)}"
         sql << " (#{quoted_columns(@columns)}) VALUES "
-        guard_expr = standalone_index_guard_expr
+        guard_expr = index_guard_expr
         if guard_expr
           first_col = @target.table.column!(@columns.first)
           first_sql_type = first_col.base_sql_type || first_col.sql_type
@@ -561,8 +586,9 @@ module ValueRecord
         sql
       end
 
-      def standalone_index_guard_expr
-        return nil unless @conflict_target.index_oid && @conflict_target.constraint_name.nil?
+      def index_guard_expr
+        return nil unless @conflict_target.index_oid
+        return nil if @conflict_target.constraint_name && !@cached_indexes
 
         qualified = "#{quote_identifier(@target.table.schema)}.#{quote_identifier(@conflict_target.index_name)}"
         "CASE WHEN pg_catalog.to_regclass(#{@quoter.quote(qualified)})::oid = #{@conflict_target.index_oid}::oid " \
