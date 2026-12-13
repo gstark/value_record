@@ -60,7 +60,7 @@ module ValueRecord
           value.frozen? ? value : value.dup.freeze
         elsif defined?(::BigDecimal) && value.instance_of?(::BigDecimal)
           value.frozen? ? value : value.dup.freeze
-        elsif defined?(Record) && value.is_a?(Record)
+        elsif defined?(Record) && value.is_a?(Record) && value.frozen?
           value
         elsif defined?(Types::Codec) && value.is_a?(Types::Codec) && value.frozen?
           value
@@ -113,7 +113,7 @@ module ValueRecord
         when ::Data
           visit(value) { copy_data(value, depth + 1) }
         else
-          return value if defined?(Record) && value.is_a?(Record)
+          return value if defined?(Record) && value.is_a?(Record) && value.frozen?
           return value if defined?(Types::Codec) && value.is_a?(Types::Codec) && value.frozen?
           if defined?(::Set) && value.is_a?(::Set)
             return visit(value) { ::Set.new(value) { |item| copy(item, depth + 1) }.freeze }
@@ -143,40 +143,52 @@ module ValueRecord
 
       def copy_object(value, depth)
         ivars = value.instance_variables
-        return value.frozen? ? value : value.dup.freeze if ivars.empty?
+        return value.frozen? ? value : value.dup.freeze if ivars.empty? && !value.is_a?(Exception)
 
         visit(value) do
           copied = value.dup
+          if value.is_a?(Exception)
+            # The message and backtrace live outside Ruby ivars. A frozen receiver
+            # must be duplicated before Exception#exception can replace its message.
+            copied = copied.exception(copy(value.message, depth))
+            copied.set_backtrace(copy(value.backtrace, depth)) if value.backtrace
+          end
           ivars.each do |ivar|
             copied.instance_variable_set(ivar, copy(value.instance_variable_get(ivar), depth))
           end
-          copied.freeze
+          Kernel.instance_method(:freeze).bind_call(copied)
         end
       end
 
       def copy_struct(value, depth)
-        result = value.dup
-        value.each_pair { |name, item| result[name] = copy(item, depth) }
-        value.instance_variables.each do |ivar|
-          result.instance_variable_set(ivar, copy(value.instance_variable_get(ivar), depth))
+        # Struct readers can hide even Kernel methods such as dup and freeze.
+        result = Kernel.instance_method(:dup).bind_call(value)
+        writer = Struct.instance_method(:[]=)
+        Struct.instance_method(:each_pair).bind_call(value) do |name, item|
+          writer.bind_call(result, name, copy(item, depth))
         end
-        result.freeze
+        Kernel.instance_method(:instance_variables).bind_call(value).each do |ivar|
+          item = Kernel.instance_method(:instance_variable_get).bind_call(value, ivar)
+          Kernel.instance_method(:instance_variable_set).bind_call(result, ivar, copy(item, depth))
+        end
+        Kernel.instance_method(:freeze).bind_call(result)
       end
 
       def copy_data(value, depth)
-        members = value.to_h
+        members = ::Data.instance_method(:to_h).bind_call(value)
         copies = members.transform_values { |item| copy(item, depth) }
         return value if members.all? { |key, item| item.equal?(copies[key]) }
 
-        value.with(**copies)
+        ::Data.instance_method(:with).bind_call(value, **copies)
       end
     end
     private_constant :Copier
   end
 
   module ValueEquality
+    OBJECT_CLASS = Kernel.instance_method(:class)
     NAN_HASH_TAG = :__vr_nan
-    private_constant :NAN_HASH_TAG
+    private_constant :OBJECT_CLASS, :NAN_HASH_TAG
 
     def self.nan?(value)
       (value.is_a?(Float) && value.nan?) ||
@@ -185,8 +197,15 @@ module ValueRecord
 
     def self.eql?(left, right)
       return true if left.equal?(right)
-      return false unless left.instance_of?(right.class)
+      return false unless left.instance_of?(OBJECT_CLASS.bind_call(right))
       return true if nan?(left) && nan?(right)
+
+      if left.is_a?(Float) && left.zero? && right.zero?
+        return (1.0 / left).negative? == (1.0 / right).negative?
+      end
+      if defined?(::BigDecimal) && left.is_a?(::BigDecimal) && left.zero? && right.zero?
+        return left.sign == right.sign
+      end
 
       if left.is_a?(Array)
         if defined?(Types::ArrayCodec) && Types::ArrayCodec.dimensional_array?(left) &&
@@ -240,7 +259,12 @@ module ValueRecord
     end
 
     def self.hash_value(value)
-      return [value.class, NAN_HASH_TAG].hash if nan?(value)
+      return [OBJECT_CLASS.bind_call(value), NAN_HASH_TAG].hash if nan?(value)
+
+      if (value.is_a?(Float) && value.zero? && (1.0 / value).negative?) ||
+          (defined?(::BigDecimal) && value.is_a?(::BigDecimal) && value.zero? && value.sign < 0)
+        return [OBJECT_CLASS.bind_call(value), :negative_zero].hash
+      end
 
       if value.is_a?(Array)
         dims = nil
@@ -249,7 +273,7 @@ module ValueRecord
           dims = Types::ArrayCodec.pg_dimensions(value)
           lower_bounds = Types::ArrayCodec.pg_lower_bounds(value)
         end
-        acc = [value.class, dims, lower_bounds, value.length].hash
+        acc = [OBJECT_CLASS.bind_call(value), dims, lower_bounds, value.length].hash
         i = 0
         len = value.length
         while i < len
@@ -260,9 +284,10 @@ module ValueRecord
       end
 
       if value.is_a?(Hash)
-        acc = value.class.hash ^ value.size.hash
+        acc = OBJECT_CLASS.bind_call(value).hash ^ value.size.hash
         value.each do |k, v|
-          acc ^= [hash_value(k), hash_value(v)].hash
+          # Hash#key? uses Ruby equality for keys, which treats both Float zeros alike.
+          acc ^= [k, hash_value(v)].hash
         end
         return acc
       end
