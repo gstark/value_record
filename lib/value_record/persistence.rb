@@ -34,13 +34,17 @@ module ValueRecord
 
         @locking_column = model.locking_column
         @baseline = snapshot&.instance_variable_get(:@baseline)
-        if snapshot && locking_column && @baseline&.fetch(locking_column, nil).nil?
-          raise ArgumentError, "Missing baseline version for #{@model}"
-        end
-
         @registry = model.type_registry
         @schema_cache = model.schema_cache || Schema::Cache.for_adapter(@adapter)
         @primary_key_override = primary_key_override(model)
+        if snapshot && locking_column && @baseline&.fetch(locking_column, nil).nil?
+          # Diagnose nullable columns on loaded rows without querying for incomplete snapshots.
+          unless @baseline&.key?(locking_column) && @schema_cache.respond_to?(:cached?) &&
+              @schema_cache.cached?(@table_name, primary_key: @primary_key_override)
+            raise ArgumentError, "Missing baseline version for #{@model}. " \
+              "Optimistic locking requires a NOT NULL integer column for #{locking_column.inspect}."
+          end
+        end
         @table = @schema_cache.fetch(@table_name, primary_key: @primary_key_override)
         validate_locking_column! if locking_column
       end
@@ -185,10 +189,11 @@ module ValueRecord
 
       def validate_locking_column!
         column = table.column(locking_column)
-        return if column && %w[int2 int4 int8].include?(column.type_name) &&
+        return if column && !column.nullable? && %w[int2 int4 int8].include?(column.type_name) &&
           !column.primary_key? && !column.identity? && !column.generated?
 
-        raise ConfigurationError, "Invalid locking column #{locking_column.inspect} for table #{table.qualified_name.inspect}"
+        raise ConfigurationError, "Invalid locking column #{locking_column.inspect} for table #{table.qualified_name.inspect}. " \
+          "Optimistic locking requires a writable NOT NULL integer column outside the primary key."
       end
 
       def row_exists?(pk, pk_bind)
@@ -235,7 +240,12 @@ module ValueRecord
         )
         rows = target.execute_write_and_map(compiled, category: :insert, mode: :record)
 
-        unless rows.size == 1
+        if rows.empty?
+          raise StatementError, "Expected INSERT ... RETURNING * to return 1 row, got 0. " \
+            "Check for a BEFORE INSERT trigger, INSTEAD OF trigger, or rule that suppressed or redirected the insert. " \
+            "Side effects may have committed unless create! ran inside a transaction."
+        end
+        if rows.size > 1
           raise Error, "Expected INSERT ... RETURNING * to return 1 row, got #{rows.size}"
         end
 

@@ -35,6 +35,10 @@ module ValueRecord
         size = batch_size ? [batch_size, limit].min : limit
         return insert_batches(values, size) if values.size <= size
 
+        unless @target.adapter.respond_to?(:transaction)
+          operation = skip_duplicates ? "insert_all" : "insert_all!"
+          raise ConfigurationError, "Multi-batch #{operation} requires an adapter supporting #transaction"
+        end
         @target.adapter.transaction { insert_batches(values, size) }
       end
 

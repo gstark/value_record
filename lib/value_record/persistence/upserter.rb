@@ -184,6 +184,9 @@ module ValueRecord
         begin
           return upsert_batches(values, size) if values.size <= size
 
+          unless @target.adapter.respond_to?(:transaction)
+            raise ConfigurationError, "Multi-batch upsert_all requires an adapter supporting #transaction"
+          end
           @target.adapter.transaction { upsert_batches(values, size) }
         rescue StatementError => error
           stale = error.sqlstate == "22P02" && stale_index_error?(error)
@@ -631,6 +634,8 @@ module ValueRecord
 
       def upsert_sql(size)
         sql = "INSERT INTO #{@quoter.quote_table_name(@target.table_name)}"
+        # Hide the table name so EXCLUDED always refers to the proposed row.
+        sql << " AS vr_target" if @target.table.name == "excluded"
         sql << " (#{quoted_columns(@columns)}) VALUES "
         guard_expr = index_guard_expr
         if guard_expr
@@ -680,7 +685,13 @@ module ValueRecord
           "#{quoted} = EXCLUDED.#{quoted}"
         end
         if increment_lock_version?
-          table_ref = quote_identifier(@target.table.name)
+          table_ref = if @target.table.name == "excluded"
+            "vr_target"
+          elsif @target.locking_column
+            "#{quote_identifier(@target.table.schema)}.#{quote_identifier(@target.table.name)}"
+          else
+            quote_identifier(@target.table.name)
+          end
           quoted_ver = quote_identifier(version_column_name)
           assignments << "#{quoted_ver} = #{table_ref}.#{quoted_ver} + 1"
         end
