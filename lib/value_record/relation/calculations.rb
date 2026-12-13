@@ -4,7 +4,9 @@ require "value_record/arel"
 require "value_record/errors"
 require "value_record/relation/executor"
 require "value_record/schema/errors"
+require "value_record/types"
 require "value_record/types/integer_codec"
+require "value_record/value_freezer"
 
 module ValueRecord
   class Relation
@@ -15,7 +17,16 @@ module ValueRecord
       SUBQUERY_COLUMN_ALIAS = "__vr_calc_col"
       INTEGER_PATTERN = /\A[+-]?\d+\z/
       STAR = Arel.star.freeze
-      private_constant :NUMERIC_OID, :EMPTY_GROUPED_RESULT, :CALCULATION_ALIAS, :SUBQUERY_COLUMN_ALIAS, :INTEGER_PATTERN, :STAR
+      AGGREGATE_FUNCTION_NAMES = %w[
+        any_value array_agg avg bit_and bit_or bit_xor bool_and bool_or count every
+        json_agg json_object_agg jsonb_agg jsonb_object_agg max min mode
+        percentile_cont percentile_disc range_agg range_intersect_agg
+        regr_avgx regr_avgy regr_count regr_intercept regr_r2 regr_slope regr_sxx regr_sxy regr_syy
+        stddev stddev_pop stddev_samp string_agg sum var_pop var_samp variance xmlagg
+      ].to_h { |name| [name, true] }.freeze
+      AGGREGATE_SQL_PATTERN = /\b(?:#{AGGREGATE_FUNCTION_NAMES.keys.join("|")})\s*\(/i
+      private_constant :NUMERIC_OID, :EMPTY_GROUPED_RESULT, :CALCULATION_ALIAS, :SUBQUERY_COLUMN_ALIAS,
+        :INTEGER_PATTERN, :STAR, :AGGREGATE_FUNCTION_NAMES, :AGGREGATE_SQL_PATTERN
 
       def count(column_name = UNSPECIFIED, &block)
         if block
@@ -54,16 +65,7 @@ module ValueRecord
 
         executor = resolve_calculation_executor!
         compiled = with_state(@state.with(select_values: columns)).compiled_query
-        adapter = executor.adapter
-        result = if adapter.is_a?(Adapter) && @model.respond_to?(:explicit_attribute_types) && !@model.explicit_attribute_types.empty?
-          adapter.execute_raw(compiled.sql, compiled.binds, category: :select, preparable: compiled.preparable?) do |pg_result|
-            RowMapper.extract_fallback_result(pg_result)
-          end
-        elsif adapter.is_a?(Adapter)
-          adapter.execute(compiled.sql, compiled.binds, category: :select, preparable: compiled.preparable?)
-        else
-          adapter.execute(compiled.sql, compiled.binds, category: :select)
-        end
+        result = execute_calculation_query(executor, compiled, preparable: compiled.preparable?)
         return EMPTY_RESULT if result.empty?
 
         decode_plucked_rows(executor, result, columns)
@@ -85,22 +87,7 @@ module ValueRecord
       def decode_plucked_rows(executor, result, columns)
         decoders = result.column_types.map.with_index do |column, index|
           node = columns.empty? ? @table[column.name] : unwrap_alias_node(columns[index])
-          field = model_attribute_field(node)
-          override = @model.explicit_attribute_types[field] if field
-          name = field || column.name.to_sym
-          if override.respond_to?(:deserialize)
-            next ->(raw) { ValueFreezer.freeze_copy(Types.call_codec_method(override, :deserialize, raw, field: name)) }
-          end
-
-          codec = codec_for_node(executor, node, column.oid)
-          decoder = if Types.trusted_builtin_codec?(codec)
-            ->(raw) { codec.deserialize(raw, field: name) }
-          else
-            ->(raw) { ValueFreezer.freeze_copy(Types.call_codec_method(codec, :deserialize, raw, field: name)) }
-          end
-          next decoder unless override
-
-          ->(raw) { @model.send(:cast_and_freeze_attribute_value, field, decoder.call(raw)) }
+          build_node_decoder(executor, node, column.oid, fallback_name: column.name.to_sym)
         end
 
         if decoders.size == 1
@@ -187,7 +174,7 @@ module ValueRecord
         end
 
         compiled = compile_calculation_manager(executor, manager)
-        result = executor.adapter.execute(compiled.sql, compiled.binds, category: :select)
+        result = execute_calculation_query(executor, compiled)
         return empty_calculation_value(operation) if result.empty?
 
         decoder = build_calculation_decoder(executor, operation, target, result.column_types.first.oid)
@@ -208,28 +195,28 @@ module ValueRecord
           alias_calculation_projection(node, "__vr_group_#{index}")
         end
         group_clauses = unique_groups.each_with_index.map do |node, index|
-          bound_sql_with_binds?(node) ? Arel::Nodes::SqlLiteral.new((index + 1).to_s) : node
+          expression_contains_binds?(node) ? Arel::Nodes::SqlLiteral.new((index + 1).to_s) : node
         end
         manager.projections = group_projections + [alias_calculation_projection(aggregate, CALCULATION_ALIAS)]
         manager.group(*group_clauses)
 
         compiled = compile_calculation_manager(executor, manager)
-        result = executor.adapter.execute(compiled.sql, compiled.binds, category: :select)
+        result = execute_calculation_query(executor, compiled)
         return EMPTY_GROUPED_RESULT if result.empty?
 
         group_count = unique_groups.size
         calc_oid = result.column_types[group_count].oid
-        group_codecs = unique_groups.each_with_index.map do |node, index|
-          codec_for_node(executor, node, result.column_types[index].oid)
+        group_decoders = unique_groups.each_with_index.map do |node, index|
+          build_node_decoder(executor, node, result.column_types[index].oid)
         end
         calc_decoder = build_calculation_decoder(executor, operation, target, calc_oid)
 
         mapped = {}
         result.rows.each do |row|
           key = if group_count == 1
-            group_codecs.first.deserialize(row.first)
+            group_decoders.first.call(row.first)
           else
-            Array.new(group_count) { |index| group_codecs[index].deserialize(row[index]) }.freeze
+            Array.new(group_count) { |index| group_decoders[index].call(row[index]) }.freeze
           end
           mapped[key] = calc_decoder.call(row[group_count])
         end
@@ -239,8 +226,15 @@ module ValueRecord
       def build_ungrouped_count_manager(target)
         mode, expr, distinct = resolve_count_mode(target, grouped: false)
 
-        if mode == :distinct_rows_subquery || mode == :selected_rows_subquery
-          inner_scope = (limit_value || offset_value) ? except(:having) : except(:order, :having)
+        if mode == :distinct_rows_subquery || mode == :selected_rows_subquery || mode == :aggregate_rows_subquery
+          keep_inner_having = mode == :aggregate_rows_subquery || select_values.any? { |node| aggregate_expression?(node) }
+          inner_scope = if keep_inner_having
+            (limit_value || offset_value) ? self : except(:order)
+          elsif limit_value || offset_value
+            except(:having)
+          else
+            except(:order, :having)
+          end
           inner_manager = Executor.build_select_manager(inner_scope)
           wildcard_only = select_values.empty? || (select_values.one? && star_attribute?(unwrap_alias_node(select_values.first)))
           unless wildcard_only
@@ -253,17 +247,25 @@ module ValueRecord
               end
             end
           end
-          wrap_count_subquery(inner_manager, Arel::Nodes::Count.new([STAR], false))
+          wrap_count_subquery(inner_manager, Arel::Nodes::Count.new([STAR], false), include_having: !keep_inner_having)
         elsif limit_value || offset_value
-          inner_manager = Executor.build_select_manager(except(:select, :distinct, :having))
           if mode == :rows
+            inner_manager = Executor.build_select_manager(except(:select, :distinct, :having))
             inner_manager.projections = [Arel.sql("1 AS one")]
             wrap_count_subquery(inner_manager, Arel::Nodes::Count.new([STAR], false))
           else
-            inner_manager.projections = [alias_calculation_projection(expr, SUBQUERY_COLUMN_ALIAS)]
+            extra_orders = distinct ? extra_distinct_order_expressions(expr) : []
+            inner_scope = distinct ? except(:select, :having) : except(:select, :distinct, :having)
+            inner_manager = Executor.build_select_manager(inner_scope)
+            inner_projections = [alias_calculation_projection(expr, SUBQUERY_COLUMN_ALIAS)]
+            extra_orders.each_with_index do |order_expr, index|
+              inner_projections << alias_calculation_projection(order_expr, "__vr_order_#{index}")
+            end
+            inner_manager.projections = inner_projections
             subquery = inner_manager.as("subquery_for_count")
             outer = Arel::SelectManager.new(subquery)
-            outer.project(alias_calculation_projection(Arel::Nodes::Count.new([subquery[SUBQUERY_COLUMN_ALIAS]], distinct), CALCULATION_ALIAS))
+            outer_distinct = distinct && !extra_orders.empty?
+            outer.project(alias_calculation_projection(Arel::Nodes::Count.new([subquery[SUBQUERY_COLUMN_ALIAS]], outer_distinct), CALCULATION_ALIAS))
             outer.having(having_clause.ast) unless having_clause.empty?
             outer
           end
@@ -274,11 +276,11 @@ module ValueRecord
         end
       end
 
-      def wrap_count_subquery(inner_manager, aggregate)
+      def wrap_count_subquery(inner_manager, aggregate, include_having: true)
         subquery = inner_manager.as("subquery_for_count")
         outer = Arel::SelectManager.new(subquery)
         outer.project(alias_calculation_projection(aggregate, CALCULATION_ALIAS))
-        outer.having(having_clause.ast) unless having_clause.empty?
+        outer.having(having_clause.ast) if include_having && !having_clause.empty?
         outer
       end
 
@@ -291,16 +293,15 @@ module ValueRecord
           project_star = has_having && !distinct && joins_values.empty? && target.is_a?(Arel::Attributes::Attribute)
           subquery_col = (has_having && target.is_a?(Arel::Attributes::Attribute)) ? target.name.to_s : SUBQUERY_COLUMN_ALIAS
           inner_projections = project_star ? [@table[STAR]] : [alias_calculation_projection(target, subquery_col)]
-          if distinct && !order_values.empty? && !project_star
-            extra_orders = order_values.map { |order| unwrap_order_expression(order) }.reject { |expr| expr == target }.uniq
-            extra_orders.each_with_index do |expr, index|
-              inner_projections << alias_calculation_projection(expr, "__vr_order_#{index}")
-            end
+          extra_orders = (distinct && !project_star) ? extra_distinct_order_expressions(target) : []
+          extra_orders.each_with_index do |expr, index|
+            inner_projections << alias_calculation_projection(expr, "__vr_order_#{index}")
           end
           inner_manager.projections = inner_projections
           subquery = inner_manager.as("subquery_for_#{operation}")
           outer = Arel::SelectManager.new(subquery)
-          aggregate = build_aggregate_node(operation, subquery[subquery_col], false)
+          outer_distinct = distinct && !extra_orders.empty?
+          aggregate = build_aggregate_node(operation, subquery[subquery_col], outer_distinct)
           outer.project(alias_calculation_projection(aggregate, CALCULATION_ALIAS))
           outer.having(having_clause.ast) unless having_clause.empty?
           outer
@@ -326,7 +327,12 @@ module ValueRecord
         if select_values.empty? || (select_values.one? && star_attribute?(unwrap_alias_node(select_values.first)))
           resolve_wildcard_count_mode(distinct: distinct, grouped: grouped, preserve_selected_distinct: false)
         elsif select_values.one?
-          [:column, strip_sql_alias(unwrap_alias_node(select_values.first)), distinct]
+          selected = strip_sql_alias(unwrap_alias_node(select_values.first))
+          if aggregate_expression?(selected)
+            return grouped ? resolve_wildcard_count_mode(distinct: distinct, grouped: true, preserve_selected_distinct: false) : [:aggregate_rows_subquery, nil, distinct]
+          end
+
+          [:column, selected, distinct]
         elsif !grouped
           [:selected_rows_subquery, nil, distinct]
         elsif !distinct
@@ -340,15 +346,35 @@ module ValueRecord
       def resolve_wildcard_count_mode(distinct:, grouped:, preserve_selected_distinct:)
         return [:rows, STAR, false] unless distinct
 
-        if !grouped && (limit_value || offset_value || preserve_selected_distinct)
+        unless grouped
+          if limit_value || offset_value || preserve_selected_distinct
+            return [:distinct_rows_subquery, nil, true]
+          end
+
+          pk = unique_non_null_primary_key
+          return [:column, @table[pk].freeze, true] if pk
           return [:distinct_rows_subquery, nil, true]
         end
 
         pk = resolve_primary_key
         return [:column, @table[pk].freeze, true] if pk
-        return [:distinct_rows_subquery, nil, true] unless grouped
 
         raise_missing_primary_key!
+      end
+
+      def unique_non_null_primary_key
+        return nil if explicitly_keyless_model?
+
+        metadata = resolve_table_metadata
+        return nil unless metadata && !metadata.view?
+
+        pk = metadata.primary_key
+        return nil unless pk
+
+        pk_col = metadata.column(pk)
+        return nil unless pk_col && !pk_col.nullable && pk_col.unique == true
+
+        pk
       end
 
       def build_aggregate_node(operation, expression, distinct)
@@ -373,22 +399,94 @@ module ValueRecord
         end
       end
 
-      def build_calculation_decoder(executor, operation, target, oid)
-        if operation == :sum && oid == NUMERIC_OID && integer_column_target?(executor, target)
-          return lambda do |raw|
-            next 0 if raw.nil?
-            next raw if raw.is_a?(Integer)
-            next Integer(raw, 10) if raw.is_a?(String) && INTEGER_PATTERN.match?(raw)
+      def execute_calculation_query(executor, compiled, preparable: false)
+        adapter = executor.adapter
+        use_raw = adapter.is_a?(Adapter) && (
+          (@model.respond_to?(:explicit_attribute_types) && !@model.explicit_attribute_types.empty?) ||
+          !executor.type_registry.equal?(Types.default_registry)
+        )
+        if use_raw
+          adapter.execute_raw(compiled.sql, compiled.binds, category: :select, preparable:) do |pg_result|
+            RowMapper.extract_fallback_result(pg_result)
+          end
+        elsif adapter.is_a?(Adapter)
+          adapter.execute(compiled.sql, compiled.binds, category: :select, preparable:)
+        else
+          adapter.execute(compiled.sql, compiled.binds, category: :select)
+        end
+      end
 
-            executor.type_registry.resolve!(oid:).deserialize(raw)
+      def build_node_decoder(executor, node, oid, fallback_name: nil)
+        field = model_attribute_field(node)
+        override = @model.explicit_attribute_types[field] if field
+        name = field || field_name_for_node(node, fallback_name)
+        if override.respond_to?(:deserialize)
+          return ->(raw) { ValueFreezer.freeze_copy(Types.call_codec_method(override, :deserialize, raw, field: name)) }
+        end
+
+        codec = codec_for_node(executor, node, oid)
+        decoder = build_registry_decoder(codec, name)
+        return decoder unless override
+
+        ->(raw) { @model.send(:cast_and_freeze_attribute_value, field, decoder.call(raw)) }
+      end
+
+      def build_registry_decoder(codec, name)
+        if Types.trusted_builtin_codec?(codec)
+          ->(raw) { codec.deserialize(raw, field: name) }
+        else
+          ->(raw) { ValueFreezer.freeze_copy(Types.call_codec_method(codec, :deserialize, raw, field: name)) }
+        end
+      end
+
+      def field_name_for_node(node, fallback = nil)
+        unwrapped = unwrap_alias_node(node)
+        return unwrapped.name.to_sym if unwrapped.is_a?(Arel::Attributes::Attribute)
+
+        fallback
+      end
+
+      def build_calculation_decoder(executor, operation, target, oid)
+        field = (operation == :count) ? nil : model_attribute_field(target)
+        override = @model.explicit_attribute_types[field] if field
+        override = nil if override && operation == :average && average_widened_from_column?(executor, target, oid)
+        name = field || field_name_for_node(target, operation)
+        empty_value = empty_calculation_value(operation)
+
+        if override.respond_to?(:deserialize)
+          return lambda do |raw|
+            raw.nil? ? empty_value : ValueFreezer.freeze_copy(Types.call_codec_method(override, :deserialize, raw, field: name))
           end
         end
 
-        codec = codec_for_node(executor, target, oid)
-        empty_value = empty_calculation_value(operation)
-        lambda do |raw|
-          raw.nil? ? empty_value : codec.deserialize(raw)
+        base_decoder = if operation == :sum && oid == NUMERIC_OID && integer_column_target?(executor, target)
+          lambda do |raw|
+            next raw if raw.is_a?(Integer)
+            next Integer(raw, 10) if raw.is_a?(String) && INTEGER_PATTERN.match?(raw)
+
+            build_registry_decoder(executor.type_registry.resolve!(oid:), name).call(raw)
+          end
+        else
+          codec = codec_for_node(executor, target, oid)
+          build_registry_decoder(codec, name)
         end
+
+        if override
+          lambda do |raw|
+            raw.nil? ? empty_value : @model.send(:cast_and_freeze_attribute_value, field, base_decoder.call(raw))
+          end
+        else
+          lambda do |raw|
+            raw.nil? ? empty_value : base_decoder.call(raw)
+          end
+        end
+      end
+
+      def average_widened_from_column?(executor, target, oid)
+        column = resolve_attribute_column(executor, target)
+        return false unless column && column.oid != oid
+
+        !resolve_registry_oid(executor.type_registry, oid).nil?
       end
 
       def integer_column_target?(executor, target)
@@ -400,9 +498,19 @@ module ValueRecord
         false
       end
 
+      def resolve_registry_oid(registry, oid)
+        if registry.respond_to?(:resolve_or_nil)
+          registry.resolve_or_nil(oid:)
+        else
+          registry.resolve!(oid:)
+        end
+      rescue Types::UnknownTypeError
+        nil
+      end
+
       def codec_for_node(executor, node, oid)
         registry = executor.type_registry
-        codec = registry.resolve_or_nil(oid:)
+        codec = resolve_registry_oid(registry, oid)
         return codec if codec
 
         column = resolve_attribute_column(executor, node)
@@ -444,15 +552,14 @@ module ValueRecord
         node.is_a?(Arel::Nodes::As) ? node.left : node
       end
 
+      def extra_distinct_order_expressions(target)
+        return [] if order_values.empty?
+
+        order_values.map { |order| unwrap_order_expression(order) }.reject { |expr| expr == target }.uniq
+      end
+
       def unwrap_order_expression(node)
-        case node
-        when Arel::Nodes::Ordering
-          node.expr
-        when Arel::Nodes::NullsFirst, Arel::Nodes::NullsLast
-          unwrap_order_expression(node.expr)
-        else
-          node
-        end
+        node.is_a?(Arel::Nodes::Ordering) ? unwrap_order_expression(node.expr) : node
       end
 
       def strip_sql_alias(node)
@@ -624,12 +731,100 @@ module ValueRecord
         i
       end
 
+      def aggregate_expression?(node)
+        case node
+        when Arel::Nodes::Count, Arel::Nodes::Sum, Arel::Nodes::Max, Arel::Nodes::Min, Arel::Nodes::Avg
+          true
+        when Arel::Nodes::NamedFunction
+          return true if node.distinct
+          return true if AGGREGATE_FUNCTION_NAMES.key?(node.name.to_s.downcase)
+
+          Array(node.expressions).any? { |expr| aggregate_expression?(expr) }
+        when Arel::Nodes::Function
+          Array(node.expressions).any? { |expr| aggregate_expression?(expr) }
+        when Arel::Nodes::As
+          aggregate_expression?(node.left)
+        when Arel::Nodes::Unary
+          aggregate_expression?(node.expr)
+        when Arel::Nodes::Binary
+          aggregate_expression?(node.left) || aggregate_expression?(node.right)
+        when Arel::Nodes::Nary
+          node.children.any? { |child| aggregate_expression?(child) }
+        when Arel::Nodes::BoundSqlLiteral
+          sql_contains_aggregate?(node.sql_with_placeholders)
+        when Arel::Nodes::SqlLiteral
+          sql_contains_aggregate?(node.to_s)
+        else
+          false
+        end
+      end
+
+      def sql_contains_aggregate?(sql)
+        unquoted = +""
+        i = 0
+        len = sql.length
+        while i < len
+          ch = sql[i]
+          if (ch == "E" || ch == "e") && sql[i + 1] == "'" && (i == 0 || !/[[:alnum:]_$]/.match?(sql[i - 1]))
+            unquoted << " "
+            i = skip_escape_single_quoted(sql, i + 2, len)
+          elsif ch == "'"
+            unquoted << " "
+            i = skip_single_quoted(sql, i + 1, len)
+          elsif ch == '"'
+            unquoted << " "
+            i = skip_double_quoted(sql, i + 1, len)
+          elsif ch == "$" && (tag = match_dollar_tag(sql, i))
+            unquoted << " "
+            close_idx = sql.index(tag, i + tag.length)
+            i = close_idx ? close_idx + tag.length : len
+          elsif ch == "-" && sql[i + 1] == "-"
+            unquoted << " "
+            nl = sql.index("\n", i + 2)
+            i = nl ? nl + 1 : len
+          elsif ch == "/" && sql[i + 1] == "*"
+            unquoted << " "
+            i = skip_block_comment(sql, i + 2, len)
+          else
+            unquoted << ch
+            i += 1
+          end
+        end
+        AGGREGATE_SQL_PATTERN.match?(unquoted)
+      end
+
       def star_attribute?(node)
         node.is_a?(Arel::Attributes::Attribute) && node.name.to_s == "*"
       end
 
-      def bound_sql_with_binds?(node)
-        node.is_a?(Arel::Nodes::BoundSqlLiteral) && (!node.positional_binds.empty? || !node.named_binds.empty?)
+      def expression_contains_binds?(node)
+        case node
+        when Arel::Nodes::BindParam, Arel::Nodes::Casted, Arel::Nodes::Quoted
+          true
+        when Arel::Nodes::BoundSqlLiteral
+          !node.positional_binds.empty? || !node.named_binds.empty?
+        when Arel::Nodes::Function
+          Array(node.expressions).any? { |expr| expression_contains_binds?(expr) }
+        when Arel::Nodes::Matches
+          expression_contains_binds?(node.left) ||
+            expression_contains_binds?(node.right) ||
+            (!node.escape.nil? && expression_contains_binds?(node.escape))
+        when Arel::Nodes::Binary
+          expression_contains_binds?(node.left) || expression_contains_binds?(node.right)
+        when Arel::Nodes::Unary
+          expression_contains_binds?(node.expr)
+        when Arel::Nodes::Nary
+          node.children.any? { |child| expression_contains_binds?(child) }
+        when Array
+          node.any? { |item| expression_contains_binds?(item) }
+        when Arel::Attributes::Attribute, Arel::Table, Arel::Nodes::SqlLiteral,
+             Arel::Nodes::True, Arel::Nodes::False, Arel::Nodes::Distinct
+          false
+        when Arel::Nodes::Node
+          node.instance_variables.any? { |ivar| expression_contains_binds?(node.instance_variable_get(ivar)) }
+        else
+          false
+        end
       end
     end
   end
