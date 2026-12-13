@@ -36,7 +36,7 @@ module ValueRecord
           if value.exclude_end? && value.end == Float::INFINITY
             upper = bind_infinity(attribute, value.end)
             if upper
-              return lower.nil? ? attribute.lt(upper) : attribute.gteq(lower).and(attribute.lt(upper))
+              return lower.equal?(nil) ? attribute.lt(upper) : attribute.gteq(lower).and(attribute.lt(upper))
             end
           end
 

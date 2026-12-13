@@ -59,7 +59,7 @@ module ValueRecord
           gteq(other.begin)
         elsif other.exclude_end?
           gteq(other.begin).and(lt(other.end))
-        elsif other.begin == other.end
+        elsif other.begin == other.end && !other.begin.nil?
           eq(other.begin)
         else
           left = quoted_node(other.begin)
@@ -237,7 +237,8 @@ module ValueRecord
       end
 
       def open_ended?(value)
-        value.nil? || infinity?(value) || unboundable?(value)
+        # A bind can report nil? for SQL NULL and still be a range endpoint.
+        value.equal?(nil) || infinity?(value) || unboundable?(value)
       end
     end
   end
