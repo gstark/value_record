@@ -154,7 +154,7 @@ module ReferenceComparison
 
     def self.cold_schema_count(name)
       case name
-      when "included_users" then 3
+      when "included_users", "north_press_posts", "companies_with_published_posts" then 3
       when "included_authors" then 2
       when "exists", "any_users", "none_users", "empty_users", "pluck_email", "pluck_contacts",
            "pluck_replaces_select", "pluck_distinct", "pick_email", "pick_contact", "ordered_each", "implicit_company_join",
@@ -162,10 +162,11 @@ module ReferenceComparison
            "user_count", "email_count", "distinct_company_count", "limited_user_count", "minimum_user_id",
            "limited_user_id_minimum", "limited_user_id_maximum", "limited_user_id_average",
            "maximum_user_id", "average_user_id", "average_float_id", "minimum_first_name", "latest_user_creation",
-           "users_per_company", "users_per_company_and_status", "companies_with_multiple_users", "posts_per_author",
-           "users_per_existing_company", "minimum_user_id_per_company", "average_user_id_per_company" then 0
+           "users_per_company", "users_per_company_and_status", "companies_with_multiple_users",
+           "minimum_user_id_per_company", "average_user_id_per_company" then 0
       when "active_posts", "inactive_posts", "no_author_posts", "north_press_users", "active_north_press_users",
-           "users_with_null_post_id", "north_press_posts", "companies_with_published_posts", "published_post_authors" then 2
+           "users_with_null_post_id", "published_post_authors", "users_missing_company",
+           "joined_contacts", "users_joining_company_and_posts", "post_id_sum_per_company" then 2
       else 1
       end
     end

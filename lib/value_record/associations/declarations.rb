@@ -32,6 +32,14 @@ module ValueRecord
         inherited = superclass.associations
         return @associations || EMPTY_ASSOCIATIONS if inherited.empty?
 
+        # Anonymous subclasses without their own key or schema share the declaration metadata.
+        if name || primary_key_explicit? || (respond_to?(:schema_cache) && schema_cache)
+          @inherited_reflections ||= {}
+          inherited = inherited.transform_values do |reflection|
+            @inherited_reflections[reflection] ||= reflection.with(owner_class: self)
+          end.freeze
+        end
+
         @associations ? inherited.merge(@associations).freeze : inherited
       end
 

@@ -134,12 +134,20 @@ RSpec.describe "Direct association joins" do
 
     before { User.adapter = @adapter }
 
-    it "builds and compiles joins without fetching either schema" do
-      capture = @adapter.capture_queries(include_schema: true) do
-        User.left_outer_joins(:company).joins(:posts).order(:id).to_sql
+    it "builds joins without schema queries and compiles joins with zero warm schema queries" do
+      build_capture = @adapter.capture_queries(include_schema: true) do
+        User.left_outer_joins(:company).joins(:posts).order(:id)
       end
-      expect(capture.count).to eq(0)
-      expect(capture.result).to match(/LEFT OUTER JOIN "companies".*INNER JOIN "posts"/)
+      expect(build_capture.count).to eq(0)
+
+      cold = @adapter.capture_queries(include_schema: true) { build_capture.result.to_sql }
+      expect(cold.application_events).to be_empty
+      expect(cold.schema_events.size).to eq(1)
+      expect(cold.result).to match(/LEFT OUTER JOIN "companies".*INNER JOIN "posts"/)
+
+      warm = @adapter.capture_queries(include_schema: true) { build_capture.result.to_sql }
+      expect(warm.count).to eq(0)
+      expect(warm.result).to eq(cold.result)
     end
 
     it "returns a separate base snapshot per match without loading associations" do

@@ -30,9 +30,9 @@ module ValueRecord
         end
       end
 
-      Join = Data.define(:path, :type, :table, :parent, :owner_key, :target_key) do
-        def initialize(path:, type:, table:, parent:, owner_key:, target_key:)
-          unless JOIN_CLASSES.key?(type) && [owner_key, target_key].all?(Symbol)
+      Join = Data.define(:path, :type, :table, :parent, :reflection) do
+        def initialize(path:, type:, table:, parent:, reflection:)
+          unless JOIN_CLASSES.key?(type) && reflection.instance_of?(Reflection) && reflection.frozen?
             raise ArgumentError, "invalid association join"
           end
           unless path.is_a?(Array) && !path.empty? && path.frozen? && path.all?(Symbol)
@@ -42,6 +42,15 @@ module ValueRecord
             raise ArgumentError, "expected a frozen join table"
           end
           super
+        end
+
+        # Building and validating a join path must not read the catalog.
+        def owner_key
+          reflection.owner_key
+        end
+
+        def target_key
+          reflection.target_key
         end
 
         def name
@@ -156,7 +165,7 @@ module ValueRecord
 
         target_name = -reflection.table_name.to_s
         target = allocate_table(target_name, reflection, parent_table, used_names)
-        join = Join.new(path:, type:, table: target, parent: parent_table, **reflection.join_keys)
+        join = Join.new(path:, type:, table: target, parent: parent_table, reflection:)
         joins << join
         by_path[path] = join
         record_used_name(used_names, join.effective_name)

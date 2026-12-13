@@ -55,13 +55,19 @@ RSpec.describe "Association filters" do
   end
 
   describe "where.missing" do
-    it "builds immutable predicates once per direct path without schema queries" do
-      capture = @adapter.capture_queries(include_schema: true) do
+    it "builds immutable predicates once per direct path with zero warm schema queries" do
+      cold = @adapter.capture_queries(include_schema: true) do
         User.where.missing(:posts, "posts").where.associated(:company)
       end
-      expect(capture.count).to eq(0)
-      expect(capture.result.to_sql).to end_with('WHERE "posts"."id" IS NULL AND "companies"."id" IS NOT NULL')
-      capture.result.where_clause.predicates.each do |predicate|
+      expect(cold.application_events).to be_empty
+      expect(cold.schema_events.size).to eq(1)
+
+      warm = @adapter.capture_queries(include_schema: true) do
+        User.where.missing(:posts, "posts").where.associated(:company)
+      end
+      expect(warm.count).to eq(0)
+      expect(warm.result.to_sql).to end_with('WHERE "posts"."id" IS NULL AND "companies"."id" IS NOT NULL')
+      warm.result.where_clause.predicates.each do |predicate|
         expect(predicate).to be_frozen
         expect(predicate.left).to be_frozen
         expect(predicate.right.attribute).to be_frozen

@@ -41,12 +41,16 @@ module ValueRecord
         super || default_primary_key
       end
 
+      def owner_key
+        belongs_to? ? foreign_key : primary_key
+      end
+
+      def target_key
+        belongs_to? ? primary_key : foreign_key
+      end
+
       def join_keys
-        if belongs_to?
-          {owner_key: foreign_key, target_key: primary_key}.freeze
-        else
-          {owner_key: primary_key, target_key: foreign_key}.freeze
-        end
+        {owner_key:, target_key:}.freeze
       end
 
       private
@@ -79,7 +83,11 @@ module ValueRecord
 
       def default_primary_key
         model = belongs_to? ? target_class : owner_class
-        key = model.primary_key if model.respond_to?(:primary_key)
+        key = if !model.primary_key_explicit? && model.respond_to?(:schema_cache) && (cache = model.schema_cache)
+          cache.fetch(belongs_to? ? table_name : model.table_name).primary_key
+        else
+          model.primary_key
+        end
         key&.to_sym || :id
       end
     end

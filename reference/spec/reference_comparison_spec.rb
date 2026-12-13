@@ -245,10 +245,10 @@ RSpec.describe ReferenceComparison::Comparator do
       distinct_post_authors: [[42, 43, 44], 1],
       users_left_joining_posts: [[42, 42, 43, 44, 45, 46], 1],
       users_with_null_post_id: [[45, 46], 2],
-      north_press_posts: [[1, 2, 3], 2],
-      companies_with_published_posts: [[1], 2],
+      north_press_posts: [[1, 2, 3], 3],
+      companies_with_published_posts: [[1], 3],
       users_missing_posts: [[45, 46], 1],
-      users_missing_company: [[46], 1],
+      users_missing_company: [[46], 2],
       users_associated_with_posts: [[42, 43, 44], 1],
       published_post_authors: [[42, 43], 2]
     }.each do |name, (ids, schema)|
@@ -260,7 +260,7 @@ RSpec.describe ReferenceComparison::Comparator do
     end
 
     it "limits the ordered contacts selected through a company join" do
-      result = run_pair(:joined_contacts)
+      result = run_pair(:joined_contacts, schema: 2)
       expect(result.differences).to be_empty
       expect(result.candidate.fetch("rows")).to eq([
         {"id" => {"type" => "Integer", "value" => 42}, "contact" => {"type" => "String", "value" => "sam@example.com"}},
@@ -269,7 +269,7 @@ RSpec.describe ReferenceComparison::Comparator do
     end
 
     it "returns frozen user snapshots without loading either joined association" do
-      result = run_pair(:users_joining_company_and_posts)
+      result = run_pair(:users_joining_company_and_posts, schema: 2)
       expect(result.differences).to be_empty
       rows = result.candidate.fetch("rows")
       expect(rows.map { |row| row.dig("id", "value") }).to eq([42, 42, 43, 44])
@@ -326,9 +326,9 @@ RSpec.describe ReferenceComparison::Comparator do
       users_per_company: [{1 => 2, 2 => 2, nil => 1}, 0],
       users_per_company_and_status: [{[1, true] => 2, [2, false] => 1, [2, true] => 1, [nil, true] => 1}, 0],
       companies_with_multiple_users: [{1 => 2, 2 => 2}, 0],
-      posts_per_author: [{42 => 2, 43 => 1, 44 => 1}, 0],
-      users_per_existing_company: [{1 => 2, 2 => 2, 3 => 0}, 0],
-      post_id_sum_per_company: [{1 => 6, 2 => 4}, 1],
+      posts_per_author: [{42 => 2, 43 => 1, 44 => 1}, 1],
+      users_per_existing_company: [{1 => 2, 2 => 2, 3 => 0}, 1],
+      post_id_sum_per_company: [{1 => 6, 2 => 4}, 2],
       minimum_user_id_per_company: [{1 => 42, 2 => 44, nil => 46}, 0],
       average_user_id_per_company: [{1 => BigDecimal("42.5"), 2 => BigDecimal("44.5"), nil => BigDecimal(46)}, 0]
     }.each do |name, (expected, schema)|

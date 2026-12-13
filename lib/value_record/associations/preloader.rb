@@ -6,11 +6,12 @@ module ValueRecord
   module Associations
     class Preloader
       DEFAULT_BATCH_SIZE = 1_000
+      NAN_KEY_SENTINEL = Object.new.freeze
       EMPTY_COLLECTION = [].freeze
       EMPTY_PLAN = [].freeze
       SpecNode = Struct.new(:leaf, :children)
       PlanNode = Data.define(:reflection, :children)
-      private_constant :DEFAULT_BATCH_SIZE, :EMPTY_COLLECTION, :EMPTY_PLAN, :SpecNode, :PlanNode
+      private_constant :DEFAULT_BATCH_SIZE, :NAN_KEY_SENTINEL, :EMPTY_COLLECTION, :EMPTY_PLAN, :SpecNode, :PlanNode
 
       def self.preload(records, associations, batch_size: DEFAULT_BATCH_SIZE)
         new(batch_size:).preload(records, associations)
@@ -95,6 +96,9 @@ module ValueRecord
       def build_plan(model, spec_tree)
         spec_tree.map do |name, node|
           reflection = State.reflection!(model, name)
+          if !node.children.empty? && alternate_table?(reflection, reflection.target_class)
+            raise InvalidAssociationError, "cannot preload through #{model}.#{name} because it returns projections"
+          end
           children = node.children.empty? ? EMPTY_PLAN : build_plan(reflection.target_class, node.children)
           PlanNode.new(reflection:, children:)
         end.freeze
@@ -116,11 +120,17 @@ module ValueRecord
 
       def load_node(records, node, loaded)
         reflection = node.reflection
-        owner_key, target_key = reflection.join_keys.values_at(:owner_key, :target_key)
+        owner_key = reflection.owner_key
         keys = records.map { |record| record.to_h.fetch(owner_key) }
         non_nil_keys = keys.compact
-        equivalence = non_nil_keys.empty? ? nil : join_key_equivalence(reflection, owner_key, target_key)
-        distinct_keys = deduplicate_join_keys(non_nil_keys, equivalence)
+        if non_nil_keys.empty?
+          loaded.each { |values| values[reflection.name] = reflection.has_many? ? EMPTY_COLLECTION : nil }
+          return
+        end
+
+        target_key = reflection.target_key
+        equivalence = join_key_equivalence(reflection, owner_key, target_key)
+        distinct_keys = non_nil_keys.uniq { |key| normalize_join_key(key, equivalence) }
 
         if reflection.has_many?
           load_collection(reflection, owner_key, target_key, keys, distinct_keys, equivalence, node.children, loaded)
@@ -171,7 +181,7 @@ module ValueRecord
 
         fetched = []
         keys.each_slice(@batch_size) do |batch|
-          relation = base_relation.where(target_key => batch)
+          relation = target_batch(base_relation, reflection, target_key, batch)
           relation = relation.order(order_pk => :asc) if order_pk
           fetched.concat(relation.to_a)
         end
@@ -185,7 +195,7 @@ module ValueRecord
         base_relation = target_relation(reflection, target_class)
         index = {}
         keys.each_slice(@batch_size) do |batch|
-          rows = base_relation.where(target_key => batch).to_a
+          rows = target_batch(base_relation, reflection, target_key, batch).to_a
           if equivalence.nil? && !rows.empty?
             equivalence = join_key_equivalence(reflection, owner_key, target_key)
           end
@@ -210,19 +220,14 @@ module ValueRecord
         nil
       end
 
-      def deduplicate_join_keys(keys, equivalence)
-        return keys.uniq if equivalence.nil?
+      def target_batch(base_relation, reflection, target_key, batch)
+        return base_relation.where(target_key => batch) unless batch.any? { |key| ValueEquality.nan?(key) }
 
-        seen = {}
-        result = []
-        keys.each do |key|
-          norm = normalize_join_key(key, equivalence)
-          next if seen.key?(norm)
-
-          seen[norm] = true
-          result << key
-        end
-        result
+        # The decimal codec reads PostgreSQL NaN but rejects it as a numeric input.
+        column = Arel::Table.new(reflection.table_name)[target_key]
+        matches_nan = base_relation.where(column.eq(Arel::Nodes::BindParam.new("NaN")))
+        other_keys = batch.reject { |key| ValueEquality.nan?(key) }
+        other_keys.empty? ? matches_nan : matches_nan.or(base_relation.where(target_key => other_keys))
       end
 
       def safe_column_type(model, column_name, table_name: nil)
@@ -242,6 +247,7 @@ module ValueRecord
       end
 
       def normalize_join_key(key, equivalence)
+        return NAN_KEY_SENTINEL if ValueEquality.nan?(key)
         return key unless key.is_a?(String)
 
         case equivalence
@@ -261,14 +267,18 @@ module ValueRecord
         target_class
       end
 
+      def alternate_table?(reflection, target_class)
+        target_class.respond_to?(:table_name) && reflection.table_name != target_class.table_name.to_s
+      end
+
       def target_relation(reflection, target_class)
-        return target_class unless target_class.respond_to?(:table_name)
-        return target_class if reflection.table_name == target_class.table_name.to_s
+        return target_class unless alternate_table?(reflection, target_class)
 
         table = Arel::Table.new(reflection.table_name).freeze
         executor = target_class.respond_to?(:query_executor) ? target_class.query_executor : nil
         predicate_builder = build_override_predicate_builder(target_class, table, reflection.table_name)
-        Relation.new(target_class, table:, executor:, predicate_builder:)
+        # An expression forces projection mapping even when the two tables have identical columns.
+        Relation.new(target_class, table:, executor:, predicate_builder:).select(SqlExpression.new("*"))
       end
 
       def build_override_predicate_builder(target_class, table, table_name)
@@ -286,7 +296,7 @@ module ValueRecord
         return nil if pk.nil? || pk == false
 
         if target_class.respond_to?(:schema_cache) && !target_class.schema_cache.nil?
-          if target_class.respond_to?(:table_name) && reflection.table_name != target_class.table_name.to_s
+          if alternate_table?(reflection, target_class)
             pk_override = target_class.respond_to?(:schema_primary_key_override, true) ? target_class.send(:schema_primary_key_override) : nil
             return target_class.schema_cache.fetch(reflection.table_name, primary_key: pk_override).primary_key
           end
