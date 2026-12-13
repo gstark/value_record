@@ -2,6 +2,7 @@
 
 require "value_record/errors"
 require "value_record/projection"
+require "value_record/schema/cache"
 require "value_record/types"
 
 module ValueRecord
@@ -21,6 +22,58 @@ module ValueRecord
       @missing_columns = missing_columns.freeze
       @extra_columns = extra_columns.freeze
       super("Record column mismatch (missing: #{missing_columns.inspect}, extra: #{extra_columns.inspect})")
+    end
+  end
+
+  class Schema::Cache
+    TYPE_NAME_LIMIT = 256
+    private_constant :TYPE_NAME_LIMIT
+
+    # A result label can refer to a joined column or an expression.
+    def type_name_for_oid(oid)
+      stack = active_transaction_stack
+      stack&.reverse_each do |frame|
+        overlay = frame.schema_cache_entries&.fetch(object_id, nil)
+        next unless overlay
+
+        name = cached_column_type(overlay.entries, oid)
+        return name if name
+      end
+
+      generation = @mutex.synchronize do
+        if !defined?(@type_generation) || @type_generation != @generation
+          @type_names = {}
+          @type_generation = @generation
+        end
+        name = @type_names[oid] || cached_column_type(@entries, oid)
+        return name if name
+
+        @generation
+      end
+      return unless @adapter
+
+      sql = "SELECT typname FROM pg_catalog.pg_type WHERE oid = $1"
+      name = @adapter.execute(sql, [oid], category: :schema, schema: true).rows.dig(0, 0)
+      # Never publish a type created in an uncommitted transaction.
+      return name if stack || !name
+
+      @mutex.synchronize do
+        if generation == @generation
+          @type_names.shift if @type_names.size >= TYPE_NAME_LIMIT
+          @type_names[oid] = name.freeze
+        end
+      end
+      name
+    end
+
+    private
+
+    def cached_column_type(entries, oid)
+      entries.each_value do |table|
+        column = table.columns.find { |candidate| candidate.oid == oid }
+        return column.type_name if column
+      end
+      nil
     end
   end
 
@@ -207,6 +260,10 @@ module ValueRecord
       Result.new(columns, rows, pg_result.cmd_tuples)
     end
 
+    def validate_record_codecs!
+      @columns.each_value { |column| codec_for(column.name, column.oid) }
+    end
+
     def map(result, persisted: true)
       record, plan = build_plan(result)
       if record
@@ -217,16 +274,14 @@ module ValueRecord
       return EMPTY_ROWS if result.rows.empty?
 
       members = @model.members if record
-      model_types = @model.attribute_types if record
-      overrides = @model.explicit_attribute_types if @model.respond_to?(:explicit_attribute_types)
 
       result.rows.map do |row|
         attributes = {}
-        plan.each do |name, (index, codec)|
+        plan.each do |name, (index, override, codec)|
           value = row.fetch(index)
-          value = wire_value(value) if overrides && overrides[name].equal?(codec)
+          value = wire_value(value) if override.equal?(codec)
           decoded = deserialize_value(codec, value, name)
-          if record && model_types[name] && !model_types[name].equal?(codec)
+          if override && !override.equal?(codec)
             decoded = @model.send(:cast_and_freeze_attribute_value, name, decoded)
           end
           attributes[name] = decoded
@@ -355,7 +410,6 @@ module ValueRecord
       end
 
       type_map_entry = PgTypeMap.for_registry(@registry)
-      model_types = record ? @model.attribute_types : nil
       string_names = []
       string_codecs = []
       timestamp_names = []
@@ -377,9 +431,9 @@ module ValueRecord
           column_coders[idx] = nil
         end
         base_kind = c_op || :ruby
-        model_override = record && model_types[name] && !model_types[name].equal?(codec)
+        override = column_override(name, oid)
 
-        if model_override
+        if override && !override.equal?(codec)
           op = PostOp.new(kind: :model_override, name:, index: idx, codec:, trusted_frozen: false, base_kind:)
           other_ops << op
           ordered_ops << op
@@ -600,7 +654,8 @@ module ValueRecord
       names = record ? @names : selected
       plan = names.to_h do |name|
         index = indices.fetch(name)
-        [name, [index, codec_for(name, result.column_types[index].oid)]]
+        oid = result.column_types[index].oid
+        [name, [index, column_override(name, oid), codec_for(name, oid)]]
       end
       [record, plan]
     end
@@ -645,14 +700,33 @@ module ValueRecord
       end
     end
 
+    def column_override(name, oid)
+      return unless @columns[name]&.oid == oid && @model.respond_to?(:explicit_attribute_types)
+
+      @model.explicit_attribute_types[name]
+    end
+
     def codec_for(name, oid)
-      override = @model.explicit_attribute_types[name] if @model.respond_to?(:explicit_attribute_types)
+      override = column_override(name, oid)
       return override if override.respond_to?(:deserialize)
 
       column = @columns[name]
       return @registry.for_column(column) if column && column.oid == oid
 
+      result_codec(oid)
+    end
+
+    def result_codec(oid)
       @registry.resolve!(oid:)
+    rescue Types::UnknownTypeError
+      column = @columns.each_value.find { |candidate| candidate.oid == oid }
+      return @registry.for_column(column) if column
+
+      cache = @model.schema_cache if @model.respond_to?(:schema_cache)
+      type_name = cache.type_name_for_oid(oid) if cache.respond_to?(:type_name_for_oid)
+      raise unless type_name
+
+      @registry.resolve!(oid:, type_name:)
     end
   end
 end

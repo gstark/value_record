@@ -6,6 +6,7 @@ require "value_record/persistence/bulk_inserter"
 require "value_record/persistence/deleter"
 require "value_record/persistence/updater"
 require "value_record/persistence/upserter"
+require "value_record/querying"
 require "value_record/record"
 require "value_record/row_mapper"
 require "value_record/schema"
@@ -13,17 +14,10 @@ require "value_record/types"
 
 module ValueRecord
   module Persistence
+    include ModelConfiguration
+
     UNSPECIFIED = Object.new.freeze
     private_constant :UNSPECIFIED
-
-    module SchemaCacheStore
-      def self.for_adapter(adapter)
-        return adapter.default_schema_cache if adapter.respond_to?(:default_schema_cache)
-
-        Schema::Cache.for_adapter(adapter)
-      end
-    end
-    private_constant :SchemaCacheStore
 
     class InsertTarget
       attr_reader :adapter, :table_name, :table, :registry, :locking_column
@@ -45,7 +39,7 @@ module ValueRecord
         end
 
         @registry = model.type_registry
-        @schema_cache = model.schema_cache || SchemaCacheStore.for_adapter(@adapter)
+        @schema_cache = model.schema_cache || Schema::Cache.for_adapter(@adapter)
         @primary_key_override = primary_key_override(model)
         @table = @schema_cache.fetch(@table_name, primary_key: @primary_key_override)
         validate_locking_column! if locking_column
@@ -123,6 +117,7 @@ module ValueRecord
 
       def execute_write_and_map(compiled, category:, mode:, persisted: true)
         row_mapper = mapper(mode)
+        row_mapper.validate_record_codecs! if mode == :record
         if adapter.respond_to?(:execute_raw)
           adapter.execute_raw(compiled.sql, compiled.binds, category:, preparable: compiled.preparable?) do |pg_result|
             row_mapper.map_pg_result(pg_result, persisted:)
@@ -292,66 +287,6 @@ module ValueRecord
       end
     end
     private_constant :InsertAttributes
-
-    def adapter
-      return @adapter if defined?(@adapter)
-      return superclass.adapter if respond_to?(:superclass) && superclass.respond_to?(:adapter)
-
-      nil
-    end
-
-    def adapter=(value)
-      unless value.nil? || value.respond_to?(:execute)
-        raise ArgumentError, "adapter must respond to #execute or be nil"
-      end
-
-      @adapter = value
-    end
-
-    def schema_cache
-      return @schema_cache if defined?(@schema_cache) && !@schema_cache.nil?
-
-      if defined?(@adapter)
-        return nil if @adapter.nil?
-
-        return SchemaCacheStore.for_adapter(@adapter)
-      end
-
-      if respond_to?(:superclass) && superclass.respond_to?(:schema_cache)
-        return superclass.schema_cache
-      end
-
-      nil
-    end
-
-    def schema_cache=(value)
-      unless value.nil? || value.respond_to?(:fetch)
-        raise ArgumentError, "schema_cache must respond to #fetch or be nil"
-      end
-
-      @schema_cache = value
-    end
-
-    def type_registry
-      if defined?(@type_registry)
-        return @type_registry unless @type_registry.nil?
-
-        return Types.default_registry
-      end
-      if respond_to?(:superclass) && superclass.respond_to?(:type_registry)
-        return superclass.type_registry
-      end
-
-      Types.default_registry
-    end
-
-    def type_registry=(value)
-      unless value.nil? || value.respond_to?(:for_column)
-        raise ArgumentError, "type_registry must respond to #for_column or be nil"
-      end
-
-      @type_registry = value
-    end
 
     # Enable version checks on snapshot updates and deletes. Pass true for
     # :lock_version, an integer column name, or false or nil to disable checks.

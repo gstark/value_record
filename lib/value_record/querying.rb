@@ -9,17 +9,104 @@ require "value_record/schema"
 require "value_record/types"
 
 module ValueRecord
+  module ModelConfiguration
+    CACHE_MUTEX = Mutex.new
+    private_constant :CACHE_MUTEX
+
+    def adapter
+      return @adapter if defined?(@adapter)
+      return superclass.adapter if respond_to?(:superclass) && superclass.respond_to?(:adapter)
+
+      nil
+    end
+
+    def adapter=(value)
+      unless value.nil? || value.respond_to?(:execute)
+        raise ArgumentError, "adapter must respond to #execute or be nil"
+      end
+
+      CACHE_MUTEX.synchronize do
+        @adapter = value
+        @default_schema_cache = nil
+        reset_query_cache
+      end
+    end
+
+    def schema_cache
+      return @schema_cache if defined?(@schema_cache) && !@schema_cache.nil?
+
+      if defined?(@adapter)
+        current_adapter = @adapter
+        return default_schema_cache_for(current_adapter) if current_adapter
+
+        return nil
+      end
+
+      if respond_to?(:superclass) && superclass.respond_to?(:schema_cache)
+        return superclass.schema_cache
+      end
+
+      nil
+    end
+
+    def schema_cache=(cache)
+      unless cache.nil? || cache.respond_to?(:fetch)
+        raise ArgumentError, "schema_cache must respond to #fetch or be nil"
+      end
+
+      @schema_cache = cache
+      reset_query_cache
+    end
+
+    def type_registry
+      return @type_registry if defined?(@type_registry) && !@type_registry.nil?
+      return superclass.type_registry if respond_to?(:superclass) && superclass.respond_to?(:type_registry)
+
+      Types.default_registry
+    end
+
+    def type_registry=(registry)
+      valid = registry.nil? || (registry.respond_to?(:for_column) && registry.respond_to?(:resolve!))
+      unless valid
+        raise ArgumentError, "type_registry must respond to #for_column and #resolve!, or be nil"
+      end
+
+      @type_registry = registry
+      reset_query_cache
+    end
+
+    private
+
+    def reset_query_cache
+      @default_executor_cache = nil
+      @root_relation_cache = nil
+    end
+
+    def default_schema_cache_for(current_adapter)
+      return current_adapter.default_schema_cache if current_adapter.respond_to?(:default_schema_cache)
+
+      CACHE_MUTEX.synchronize do
+        return Schema::Cache.for_adapter(current_adapter) unless current_adapter.equal?(@adapter)
+
+        @default_schema_cache ||= Schema::Cache.for_adapter(current_adapter)
+      end
+    end
+  end
+
   module Querying
+    include ModelConfiguration
+
     UNSPECIFIED = Object.new.freeze
     CACHE_MUTEX = Mutex.new
     private_constant :UNSPECIFIED, :CACHE_MUTEX
 
     class LazyPredicateBuilder
-      Snapshot = Data.define(:table_name, :metadata, :registry, :attribute_types, :builder)
+      Snapshot = Data.define(:metadata, :registry, :attribute_types, :builder)
       private_constant :Snapshot
 
-      def initialize(model)
+      def initialize(model, table)
         @model = model
+        @table = table
         @mutex = Mutex.new
         @snapshot = nil
       end
@@ -43,25 +130,24 @@ module ValueRecord
       private
 
       def resolve
-        table = @model.arel_table
-        metadata = @model.table_metadata
+        metadata = @model.table_metadata(table: @table.name)
         registry = @model.type_registry
         attribute_types = @model.respond_to?(:explicit_attribute_types) ? @model.explicit_attribute_types : nil
         snap = @snapshot
-        if snap && snap.table_name == table.name && snap.metadata.equal?(metadata) &&
+        if snap && snap.metadata.equal?(metadata) &&
             snap.registry.equal?(registry) && snap.attribute_types.equal?(attribute_types)
           return snap.builder
         end
 
         @mutex.synchronize do
           snap = @snapshot
-          if snap && snap.table_name == table.name && snap.metadata.equal?(metadata) &&
+          if snap && snap.metadata.equal?(metadata) &&
               snap.registry.equal?(registry) && snap.attribute_types.equal?(attribute_types)
             return snap.builder
           end
 
-          builder = Relation::PredicateBuilder.new(table, metadata, type_registry: registry, attribute_types:)
-          @snapshot = Snapshot.new(table_name: table.name, metadata:, registry:, attribute_types:, builder:)
+          builder = Relation::PredicateBuilder.new(@table, metadata, type_registry: registry, attribute_types:)
+          @snapshot = Snapshot.new(metadata:, registry:, attribute_types:, builder:)
           builder
         end
       end
@@ -83,6 +169,7 @@ module ValueRecord
       if value.nil?
         @table_name = nil
         @arel_table_cache = nil
+        @default_predicate_builder = nil
         @root_relation_cache = nil
         return
       end
@@ -98,6 +185,7 @@ module ValueRecord
 
       @table_name = normalized.dup.freeze
       @arel_table_cache = nil
+      @default_predicate_builder = nil
       @root_relation_cache = nil
     end
 
@@ -109,66 +197,7 @@ module ValueRecord
       @arel_table_cache = Arel::Table.new(current_name).freeze
     end
 
-    def adapter
-      return @adapter if defined?(@adapter)
-      return superclass.adapter if respond_to?(:superclass) && superclass.respond_to?(:adapter)
-
-      nil
-    end
-
-    def adapter=(value)
-      unless value.nil? || value.respond_to?(:execute)
-        raise ArgumentError, "adapter must respond to #execute or be nil"
-      end
-
-      CACHE_MUTEX.synchronize do
-        @adapter = value
-        @default_schema_cache_adapter = nil
-        @default_schema_cache = nil
-      end
-    end
-
-    def schema_cache
-      return @schema_cache if defined?(@schema_cache) && !@schema_cache.nil?
-
-      if defined?(@adapter)
-        return nil if @adapter.nil?
-
-        return default_schema_cache_for(@adapter)
-      end
-
-      if respond_to?(:superclass) && superclass.respond_to?(:schema_cache)
-        return superclass.schema_cache
-      end
-
-      nil
-    end
-
-    def schema_cache=(cache)
-      unless cache.nil? || cache.respond_to?(:fetch)
-        raise ArgumentError, "schema_cache must respond to #fetch or be nil"
-      end
-
-      @schema_cache = cache
-    end
-
-    def type_registry
-      return @type_registry if defined?(@type_registry) && !@type_registry.nil?
-      return superclass.type_registry if respond_to?(:superclass) && superclass.respond_to?(:type_registry)
-
-      Types.default_registry
-    end
-
-    def type_registry=(registry)
-      valid = registry.nil? || (registry.respond_to?(:for_column) && registry.respond_to?(:resolve!))
-      unless valid
-        raise ArgumentError, "type_registry must respond to #for_column and #resolve!, or be nil"
-      end
-
-      @type_registry = registry
-    end
-
-    def table_metadata(primary_key: UNSPECIFIED)
+    def table_metadata(primary_key: UNSPECIFIED, table: table_name)
       cache = schema_cache
       if cache.nil?
         label = name || inspect
@@ -176,7 +205,7 @@ module ValueRecord
       end
 
       resolved_pk = primary_key.equal?(UNSPECIFIED) ? schema_primary_key_override : primary_key
-      cache.fetch(table_name, primary_key: resolved_pk)
+      cache.fetch(table, primary_key: resolved_pk)
     end
 
     def predicate_builder
@@ -395,28 +424,11 @@ module ValueRecord
 
     private
 
-    def default_schema_cache_for(current_adapter)
-      if defined?(@default_schema_cache_adapter) && @default_schema_cache_adapter.equal?(current_adapter) &&
-          defined?(@default_schema_cache) && @default_schema_cache
-        return @default_schema_cache
-      end
-
-      CACHE_MUTEX.synchronize do
-        if defined?(@default_schema_cache) && defined?(@default_schema_cache_adapter) &&
-            @default_schema_cache_adapter.equal?(current_adapter)
-          return @default_schema_cache
-        end
-
-        @default_schema_cache_adapter = current_adapter
-        @default_schema_cache = Schema::Cache.for_adapter(current_adapter)
-      end
-    end
-
     def default_predicate_builder
       return @default_predicate_builder if defined?(@default_predicate_builder) && @default_predicate_builder
 
       CACHE_MUTEX.synchronize do
-        @default_predicate_builder ||= LazyPredicateBuilder.new(self)
+        @default_predicate_builder ||= LazyPredicateBuilder.new(self, arel_table)
       end
     end
 
