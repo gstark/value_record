@@ -205,14 +205,12 @@ module ValueRecord
           registry: @type_registry,
           mode: mode
         )
-        reload_table = (mode == :record) ? relation.table.name : nil
         records = execute_mapped(
           compiled.sql,
           compiled.binds,
           mapper,
           preparable: compiled.preparable?,
-          reload_table:,
-          model: target_model
+          relation:, metadata:, mode:
         )
 
         return records if eager_loads.empty? || records.empty?
@@ -234,7 +232,7 @@ module ValueRecord
         bound = Types.serialize_once(pk_codec, id, field: pk)
         return :fallback if bound.nil?
 
-        execute_mapped(find_sql, [bound], mapper, preparable: true, reload_table: relation.table.name, model: target_model).first
+        execute_mapped(find_sql, [bound], mapper, preparable: true, relation:, metadata:).first
       end
 
       def execute_first(relation)
@@ -244,26 +242,32 @@ module ValueRecord
         return :missing_pk unless resolved
 
         first_sql, mapper = resolved
-        execute_mapped(first_sql, EMPTY_BINDS, mapper, preparable: true, reload_table: relation.table.name, model: target_model).first
+        execute_mapped(first_sql, EMPTY_BINDS, mapper, preparable: true, relation:, metadata:).first
       end
 
       def execute_take(relation)
         metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
         target_model = relation.model || @model
         take_sql, mapper = @point_templates.resolve_take(target_model, relation.table, metadata, @type_registry, @compiler)
-        execute_mapped(take_sql, EMPTY_BINDS, mapper, preparable: true, reload_table: relation.table.name, model: target_model).first
+        execute_mapped(take_sql, EMPTY_BINDS, mapper, preparable: true, relation:, metadata:).first
       end
 
       private
 
-      def execute_mapped(sql, binds, mapper, preparable: false, reload_table: nil, model: nil)
+      def execute_mapped(sql, binds, mapper, relation:, metadata:, preparable: false, mode: :record)
+        reload_table = relation.table.name if mode == :record
+        model = relation.model || @model
         if @adapter.respond_to?(:execute_raw)
           @adapter.execute_raw(sql, binds, category: :select, preparable:) do |pg_result|
+            if table_changed?(relation, metadata, pg_result)
+              @adapter.mark_search_path_dirty! if @adapter.respond_to?(:mark_search_path_dirty!)
+              mapper = reloaded_mapper(relation.table.name, model, mode)
+            end
             mapper.map_pg_result(pg_result)
           rescue IncompleteRecordError
             raise unless reload_table
 
-            reloaded_mapper(reload_table, model || @model).map_pg_result(pg_result)
+            reloaded_mapper(reload_table, model).map_pg_result(pg_result)
           end
         else
           result = @adapter.execute(sql, binds, category: :select)
@@ -272,18 +276,28 @@ module ValueRecord
           rescue IncompleteRecordError
             raise unless reload_table
 
-            reloaded_mapper(reload_table, model || @model).map(result)
+            reloaded_mapper(reload_table, model).map(result)
           end
         end
       end
 
-      def reloaded_mapper(table_name, model)
+      # Raw connection commands bypass the adapter. The result identifies its source
+      # without another query, except for expressions, joins and views.
+      def table_changed?(relation, metadata, result)
+        return false unless metadata.oid && relation.joins_values.empty? && !metadata.view?
+        return false if relation.table.name.to_s.include?(".") || result.nfields.zero?
+
+        oid = result.ftable(0)
+        oid.positive? && oid != metadata.oid
+      end
+
+      def reloaded_mapper(table_name, model, mode = :record)
         fresh_metadata = @schema_cache.reload(table_name, primary_key: @primary_key)
         RowMapper.cached(
           model: model,
           table_metadata: fresh_metadata,
           registry: @type_registry,
-          mode: :record
+          mode:
         )
       end
 

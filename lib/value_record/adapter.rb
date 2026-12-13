@@ -7,7 +7,8 @@ module ValueRecord
     DEFAULT_PREPARED_STATEMENT_LIMIT = 1000
     EMPTY_BINDS = [].freeze
     SPECIAL_FLOATS = {"Infinity" => Float::INFINITY, "-Infinity" => -Float::INFINITY, "NaN" => Float::NAN}.freeze
-    Transaction = Struct.new(:rollback_only, :savepoint_count, :connection, :pid, :thread)
+    SEARCH_PATH_SQL_PATTERN = /\b(?:search_path|reset\s+all|discard\s+all)\b/i
+    Transaction = Struct.new(:rollback_only, :savepoint_count, :connection, :pid, :thread, :search_path_touched)
     TxMarker = Data.define(:frame_ref, :provider_id)
     private_constant :TxMarker
     SAVEPOINT_MUTEX = Mutex.new
@@ -64,9 +65,10 @@ module ValueRecord
         deallocate_or_queue(connection, name)
       end
 
-      def clear_on_connection(connection)
+      def clear_on_connection(connection, in_transaction: false)
         return if @statements.empty? && @pending_deallocations.empty?
-        return if connection.finished? || connection.transaction_status != ::PG::PQTRANS_IDLE
+        return unless can_deallocate?(connection)
+        return if !in_transaction && connection.transaction_status != ::PG::PQTRANS_IDLE
 
         names = @pending_deallocations + @statements.values
         @pending_deallocations.clear
@@ -178,6 +180,9 @@ module ValueRecord
       @prepared_statement_limit = prepared_statement_limit
       @prepared_caches = ObjectSpace::WeakKeyMap.new
       @prepared_mutex = Mutex.new
+      @search_path_states = ObjectSpace::WeakKeyMap.new
+      @search_path_mutex = Mutex.new
+      @search_path_tracked = false
       @float_digits_checked = ObjectSpace::WeakKeyMap.new
       # Fiber[] storage is copied into child Fibers, so transaction state is keyed by the Fiber itself.
       @tx_stacks = ObjectSpace::WeakKeyMap.new
@@ -194,6 +199,38 @@ module ValueRecord
       @schema_cache_mutex.synchronize do
         @default_schema_cache ||= Schema::Cache.for_adapter(self)
       end
+    end
+
+    def search_path_key
+      return unless @search_path_tracked
+
+      with_connection do |connection|
+        key = @search_path_mutex.synchronize { @search_path_states[connection] }
+        next key if key.is_a?(String)
+        next unless connection.respond_to?(:exec_params)
+        next if connection.respond_to?(:finished?) && connection.finished?
+        next if transaction_aborted_on_connection?(connection)
+
+        result = connection.exec_params("SELECT current_schemas(false)::text", EMPTY_BINDS)
+        key = result.getvalue(0, 0).freeze
+        @search_path_mutex.synchronize { @search_path_states[connection] = key }
+      ensure
+        result&.clear
+      end
+    end
+
+    def mark_search_path_dirty!(connection = nil)
+      return with_connection { |conn| mark_search_path_dirty!(conn) } unless connection
+
+      transaction_stack&.last&.search_path_touched = true
+      @search_path_mutex.synchronize do
+        @search_path_tracked = true
+        @search_path_states[connection] = :dirty
+      end
+      return unless @prepared_statements && defined?(::PG::Connection) && connection.is_a?(::PG::Connection)
+
+      cache = @prepared_mutex.synchronize { @prepared_caches[connection] }
+      cache&.clear_on_connection(connection, in_transaction: true)
     end
 
     def connection_held?
@@ -350,6 +387,7 @@ module ValueRecord
         else
           connection.exec_params(sql, encoded)
         end
+        mark_search_path_dirty!(connection) if SEARCH_PATH_SQL_PATTERN.match?(sql)
         result.instance_variable_set(:@vr_wire_encoding, wire_encoding) if wire_encoding
         on_affected_rows&.call(result.cmd_tuples)
         yield result
@@ -477,7 +515,7 @@ module ValueRecord
     def run_transaction(stack, connection:, savepoint: nil, isolation: nil)
       tx_pid = Process.pid
       execute_transaction_control(savepoint ? "SAVEPOINT #{savepoint}" : BEGIN_SQL.fetch(isolation))
-      frame = Transaction.new(false, 0, connection, tx_pid, Thread.current)
+      frame = Transaction.new(false, 0, connection, tx_pid, Thread.current, false)
       mark_vr_transaction_state(connection, frame) unless savepoint
       stack.push(frame)
       begin
@@ -535,6 +573,9 @@ module ValueRecord
       end
 
       value
+    ensure
+      # SET LOCAL expires at commit, and even a session SET can revert on rollback.
+      mark_search_path_dirty!(connection) if frame&.search_path_touched && tx_pid == Process.pid
     end
 
     def transaction_aborted_on_connection?(connection)

@@ -24,7 +24,8 @@ module ValueRecord
       end
 
       def fetch(table_name, schema: nil, primary_key: nil)
-        if schema.nil? && primary_key.nil?
+        sp_key = current_search_path_key(table_name, schema)
+        if sp_key.nil? && schema.nil? && primary_key.nil?
           fast_key = table_name.is_a?(Symbol) ? table_name.name : table_name
           if fast_key.is_a?(String)
             hit = @mutex.synchronize do
@@ -35,7 +36,7 @@ module ValueRecord
           end
         end
 
-        key = normalize_key(table_name, schema, primary_key)
+        key = normalize_key(table_name, schema, primary_key, sp_key)
         hit = @mutex.synchronize do
           reset_on_fork!
           @entries[key]
@@ -43,6 +44,7 @@ module ValueRecord
         return hit if hit
 
         resolved_schema, name, normalized_pk = key
+        resolved_schema = nil if sp_key
 
         loop do
           flight = nil
@@ -103,7 +105,9 @@ module ValueRecord
       end
 
       def cached?(table_name, schema: nil, primary_key: nil)
-        key = normalize_key(table_name, schema, primary_key)
+        return false if @mutex.synchronize { @entries.empty? }
+
+        key = normalize_key(table_name, schema, primary_key, current_search_path_key(table_name, schema))
         @mutex.synchronize { @entries.key?(key) }
       end
 
@@ -211,14 +215,24 @@ module ValueRecord
         key_schema, key_name, key_pk = key
         return false unless key_name == target_name
         return false unless all_primary_keys || key_pk == target_pk
+        key_schema = nil if key_schema.is_a?(Array) && key_schema.first == :search_path
         return true if key_schema == target_schema
         return false unless key_schema.nil? && !target_schema.nil?
 
         resolved_schema.nil? || resolved_schema == target_schema
       end
 
-      def normalize_key(table_name, schema, primary_key)
+      def current_search_path_key(table_name, schema)
+        return unless schema.nil? && @default_schema.nil?
+        return unless @introspector.respond_to?(:search_path_key)
+
+        name = table_name.is_a?(Symbol) ? table_name.name : table_name.to_s
+        @introspector.search_path_key unless name.include?(".")
+      end
+
+      def normalize_key(table_name, schema, primary_key, sp_key)
         resolved_schema, name = resolve_name(table_name, schema)
+        resolved_schema = [:search_path, sp_key].freeze if sp_key
         [resolved_schema, -name, normalize_primary_key(primary_key)].freeze
       end
 

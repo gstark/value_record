@@ -12,7 +12,7 @@ module ValueRecord
 
       # Keep the relation, columns and constraint in a single PostgreSQL snapshot.
       CATALOG_SQL = <<~SQL
-        SELECT n.nspname, c.relname, c.relkind, a.attname, a.attnum,
+        SELECT n.nspname, c.relname, c.relkind, c.oid::bigint AS table_oid, a.attname, a.attnum,
                a.atttypid::bigint AS oid, a.atttypmod, a.attndims, t.typname,
                pg_catalog.format_type(a.atttypid, a.atttypmod) AS sql_type,
                pg_catalog.format_type(a.atttypid, -1) AS base_sql_type,
@@ -64,6 +64,10 @@ module ValueRecord
         @default_schema = -default_schema.to_s unless default_schema.nil?
       end
 
+      def search_path_key
+        @adapter.search_path_key if @adapter.respond_to?(:search_path_key)
+      end
+
       def connection_held?
         @adapter.respond_to?(:connection_held?) && @adapter.connection_held?
       end
@@ -81,7 +85,7 @@ module ValueRecord
         columns = rows.filter_map { |row| build_column(row, primary_key, relation_kind) if row["attnum"] }
         TableMetadata.new(
           schema: relation["nspname"], name: relation["relname"],
-          relation_kind:, columns:, primary_key:
+          relation_kind:, columns:, primary_key:, oid: relation["table_oid"]
         )
       end
 

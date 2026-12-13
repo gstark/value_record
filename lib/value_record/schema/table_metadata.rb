@@ -2,12 +2,12 @@
 
 module ValueRecord
   module Schema
-    TableMetadata = Data.define(:schema, :name, :relation_kind, :columns, :primary_key) do
+    TableMetadata = Data.define(:schema, :name, :relation_kind, :columns, :primary_key, :oid) do
       attr_reader :cache_token
 
-      def initialize(schema:, name:, columns:, relation_kind:, primary_key:)
+      def initialize(schema:, name:, columns:, relation_kind:, primary_key:, oid: nil)
         @cache_token = Object.new.freeze
-        super(schema: -schema, name: -name, columns: columns.dup.freeze, relation_kind:, primary_key:)
+        super(schema: -schema, name: -name, columns: columns.dup.freeze, relation_kind:, primary_key:, oid:)
       end
 
       def qualified_name
