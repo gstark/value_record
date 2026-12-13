@@ -305,7 +305,7 @@ module ValueRecord
           else
             name = column.to_s
             if name.include?(".")
-              table_name, col_name = name.split(".", 2)
+              table_name, _, col_name = name.rpartition(".")
               qualified_columns << [table_name, col_name]
             else
               column_names << name

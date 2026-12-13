@@ -3,6 +3,7 @@
 require "value_record/arel"
 require "value_record/associations/join_builder"
 require "value_record/errors"
+require "value_record/record"
 require "value_record/relation/calculations"
 require "value_record/relation/executor"
 require "value_record/relation/finder_methods"
@@ -747,8 +748,7 @@ module ValueRecord
         predicates = names.map do |name|
           join = relation.joins_values.find { |entry| entry.path.one? && entry.name == name }
           reflection = relation.model.reflect_on_association(name)
-          key = reflection.belongs_to? ? join.target_key : reflection.target_class.primary_key
-          raise ArgumentError, "association #{name} requires a target primary key" unless key
+          key = reflection.belongs_to? ? join.target_key : reflection.target_class.primary_key || join.target_key
 
           yield(join.table[key].freeze)
         end
@@ -1128,7 +1128,7 @@ module ValueRecord
       name = validate_column_name(key)
       return [@table, nil] if name == @table.name
 
-      join = joins_values.find { |entry| entry.table_alias == name } || joined_table(name)
+      join = joins_values.find { |entry| entry.table_alias == name } || joined_table(name, allow_descendants: true)
       return [join.table, join] if join
 
       check_unjoined_eager_load!(name)
@@ -1152,9 +1152,15 @@ module ValueRecord
       end
     end
 
-    def joined_table(name)
+    def joined_table(name, allow_descendants: false)
       matching = joins_values.select { |entry| entry.table_name == name }
       if matching.size > 1
+        # A descendant self-join has its own alias. Independent roles remain ambiguous.
+        if allow_descendants
+          primary = matching.find { |entry| entry.effective_name == name }
+          return primary if primary && matching.all? { |entry| entry.path.take(primary.path.size) == primary.path }
+        end
+
         aliases = matching.map(&:effective_name).join(", ")
         raise ArgumentError, "Ambiguous table reference #{name.inspect}: joined via multiple paths (#{aliases})"
       end
@@ -1176,6 +1182,7 @@ module ValueRecord
     end
 
     def build_table_predicates(table, conditions, builder)
+      conditions.each_key { |column| validate_query_column(column) }
       if builder.nil?
         conditions.map do |column, value|
           column_name = -validate_column_name(column)
@@ -1207,7 +1214,7 @@ module ValueRecord
       elsif column.is_a?(String)
         column
       else
-        raise ArgumentError, "invalid column name: #{column.inspect} (expected Symbol or String)"
+        raise ArgumentError, "invalid column name: #{column.inspect} (expected String or Symbol)"
       end
 
       if column_name.empty?
@@ -1489,7 +1496,12 @@ module ValueRecord
       end
 
       name = value.to_s
-      unless SAFE_IDENTIFIER.match?(name)
+      valid = if role == "column"
+        ColumnName.valid?(name) && (value.is_a?(Symbol) || !name.include?(" "))
+      else
+        SAFE_IDENTIFIER.match?(name)
+      end
+      unless valid
         raise ArgumentError, "invalid #{clause} #{role}: #{value.inspect}"
       end
 
@@ -1541,17 +1553,17 @@ module ValueRecord
       end
     end
 
-    def validate_order_column(column)
+    def validate_query_column(column)
       name = validate_column_name(column)
-      if column.is_a?(Arel::Nodes::SqlLiteral) || name == "*" || name.include?("\0") || !/\S/.match?(name)
-        raise ArgumentError, "invalid order column: #{column.inspect}"
+      if column.is_a?(Arel::Nodes::SqlLiteral) || !ColumnName.valid?(name)
+        raise ArgumentError, "invalid column: #{column.inspect}"
       end
 
       name
     end
 
     def build_order_node(column, direction)
-      column_name = validate_order_column(column)
+      column_name = validate_query_column(column)
       normalized_direction = validate_order_direction(direction)
       attribute = @table[column_name.frozen? ? column_name : -column_name].freeze
 

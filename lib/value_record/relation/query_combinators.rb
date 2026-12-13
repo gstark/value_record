@@ -262,7 +262,7 @@ module ValueRecord
         when Arel::Attributes::Attribute
           (node.relation == source) ? target[node.name].freeze : node
         when Arel::Nodes::SelectStatement, Arel::SelectManager
-          NodeFreezer.freeze_node(node)
+          remap_tables(node, {source => target})
         when Arel::Nodes::BoundSqlLiteral, Arel::Nodes::SqlLiteral
           raise ArgumentError, "cannot qualify literal SQL with a join alias"
         else

@@ -14,6 +14,13 @@ module ValueRecord
   class RecordNotPersistedError < Error
   end
 
+  module ColumnName
+    def self.valid?(name)
+      name.bytesize <= 63 && /\A[[:alnum:]_][[:alnum:]_$]*(?:[ -][[:alnum:]_$]+)*\z/.match?(name)
+    end
+  end
+  private_constant :ColumnName
+
   class Record
     FIELD_NAME_PATTERN = /\A[[:alpha:]_][[:alnum:]_$]*\z/
     private_constant :FIELD_NAME_PATTERN
@@ -48,6 +55,13 @@ module ValueRecord
       loaded: false
     )
     private_constant :UNLOADED_SCHEMA_STATE
+
+    module AttributeAccess
+      def [](key)
+        @attributes[key.to_sym]
+      end
+    end
+    private_constant :AttributeAccess
 
     class GeneratedReaders < Module
     end
@@ -87,7 +101,7 @@ module ValueRecord
       end
 
       def primary_key=(name)
-        normalized = normalize_primary_key(name)
+        normalized = normalize_primary_key(name, explicit: true)
         @schema_mutex.synchronize do
           @primary_key = normalized
           @primary_key_explicit = true
@@ -178,7 +192,8 @@ module ValueRecord
 
       def bind_schema_locked(columns, primary_key:, types:, explicit:)
         normalized = normalize_field_names(columns)
-        resolved_primary_key = primary_key.equal?(UNSPECIFIED) ? @primary_key : normalize_primary_key(primary_key)
+        normalized.each { |name| validate_declared_name!(name) } if explicit
+        resolved_primary_key = primary_key.equal?(UNSPECIFIED) ? @primary_key : normalize_primary_key(primary_key, explicit: explicit)
         resolved_types = if types.equal?(UNSPECIFIED)
           @schema_state.attribute_types.slice(*normalized).freeze
         else
@@ -349,10 +364,16 @@ module ValueRecord
         end
       end
 
-      def normalize_primary_key(name)
+      def normalize_primary_key(name, explicit:)
         return nil if name.nil? || name == false
 
-        normalize_field_name(name)
+        key = normalize_field_name(name)
+        validate_declared_name!(key) if explicit
+        key
+      end
+
+      def validate_declared_name!(name)
+        raise ArgumentError, "invalid field name: #{name.inspect}" unless FIELD_NAME_PATTERN.match?(name)
       end
 
       def normalize_field_name(column)
@@ -361,7 +382,7 @@ module ValueRecord
         end
 
         name_str = column.to_s
-        unless FIELD_NAME_PATTERN.match?(name_str)
+        unless ColumnName.valid?(name_str)
           raise ArgumentError, "invalid field name: #{column.inspect}"
         end
 
@@ -525,6 +546,8 @@ module ValueRecord
 
       def sync_attribute_readers(columns)
         mod = attribute_readers_module
+        # Expose indexed access when a column cannot use ordinary reader syntax.
+        mod.include(AttributeAccess) unless columns.all? { |name| FIELD_NAME_PATTERN.match?(name) }
         existing = mod.instance_methods(false)
 
         (existing - columns).each do |removed_key|
