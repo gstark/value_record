@@ -203,6 +203,52 @@ RSpec.describe "Adapter and ConnectionPool P1 hardening" do
     end
   end
 
+  describe "1b. session_reset! after the owner of a borrowed connection resets its session" do
+    it "prepares again for a write inside a transaction after DISCARD ALL" do
+      with_isolated_schema do |connection, schema|
+        connection.exec("CREATE TABLE #{schema}.items (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL)")
+        adapter = ValueRecord::Adapter.from_connection(connection)
+        insert_sql = "INSERT INTO #{schema}.items (name) VALUES ($1) RETURNING id"
+        insert = ->(name) { adapter.execute(insert_sql, [name], category: :insert, preparable: true) }
+        insert.call("first")
+
+        connection.exec("DISCARD ALL")
+        adapter.session_reset!(connection)
+
+        adapter.transaction { expect(insert.call("second").rows.length).to eq(1) }
+        adapter.close
+      end
+    end
+
+    it "reads the search path again and restores the float precision" do
+      with_isolated_schema do |connection, schema|
+        connection.exec("SET extra_float_digits = 0")
+        adapter = ValueRecord::Adapter.from_connection(connection)
+        read = -> { adapter.execute("SELECT 0.1::float8 + 0.2::float8", category: :select).rows.first.first.to_s }
+        precise = read.call
+        adapter.mark_search_path_dirty!(connection)
+        connection.exec("SET search_path TO #{schema}")
+        expect(adapter.search_path_key).to include(schema)
+
+        connection.exec("DISCARD ALL")
+        connection.exec("SET extra_float_digits = 0")
+        adapter.session_reset!(connection)
+
+        expect(read.call).to eq(precise)
+        expect(adapter.search_path_key).not_to include(schema)
+        adapter.close
+      end
+    end
+
+    it "accepts a connection that the adapter has not used" do
+      with_isolated_schema do |connection, _schema|
+        adapter = ValueRecord::Adapter.from_connection(connection)
+        expect { adapter.session_reset!(connection) }.not_to raise_error
+        adapter.close
+      end
+    end
+  end
+
   describe "2. Raw DateTime bind encoding with fractional seconds and UTC normalization" do
     it "encodes DateTime identically to Time in UTC with 6-digit fractional seconds while keeping Date unchanged" do
       connection = instance_double(PG::Connection, finished?: false)

@@ -52,6 +52,8 @@ adapter = ValueRecord::Adapter.from_config(config)
 
 # Or borrow an existing PG::Connection:
 # adapter = ValueRecord::Adapter.from_connection(pg_conn)
+# When you run DISCARD ALL or PG::Connection#reset on it, tell the adapter:
+# adapter.session_reset!(pg_conn)
 
 class ApplicationRecord < ValueRecord::Record
   self.adapter = adapter

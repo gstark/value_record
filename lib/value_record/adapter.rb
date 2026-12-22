@@ -252,6 +252,20 @@ module ValueRecord
       cache&.clear_on_connection(connection, in_transaction: true)
     end
 
+    # Forget what the adapter knows about the session behind +connection+.
+    # PostgreSQL drops prepared statements and settings on DISCARD ALL and on
+    # PG::Connection#reset, and the connection object stays the same. The owner
+    # of a borrowed connection must call this after either one. Otherwise the
+    # next write or transaction fails with SQLSTATE 26000.
+    def session_reset!(connection)
+      @prepared_mutex.synchronize do
+        @prepared_caches.delete(connection)
+        @float_digits_checked.delete(connection)
+      end
+      @search_path_mutex.synchronize { @search_path_states.delete(connection) }
+      nil
+    end
+
     def connection_held?
       provider.held_by_current_thread?
     end
