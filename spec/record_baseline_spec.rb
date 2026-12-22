@@ -47,7 +47,7 @@ RSpec.describe ValueRecord::Record, "persistence baselines" do
       expect(snapshot.tags).to eq(["ruby"]).and be_frozen
       expect(snapshot.tags.first).to be_frozen
       expect(snapshot.lock_version).to eq(0)
-      expect(snapshot.instance_variable_get(:@baseline)).to equal(snapshot.to_h)
+      expect(snapshot.instance_variable_get(:@__vr_baseline)).to equal(snapshot)
 
       expect(inferred_model.schema_loaded?).to be(true)
       expect(inferred_model.members).to eq(%i[id first_name tags lock_version])
@@ -256,7 +256,7 @@ RSpec.describe ValueRecord::Record, "persistence baselines" do
 
       expect(reverted.changes).to eq({})
       expect(reverted.changed?).to be(false)
-      expect(reverted.instance_variable_get(:@attributes)).not_to equal(reverted.instance_variable_get(:@baseline))
+      expect(reverted.instance_variable_get(:@__vr_baseline)).to equal(user)
 
       clean_same = User.send(:rebaseline_unchanged, user)
       expect(clean_same).to equal(user)
@@ -273,10 +273,8 @@ RSpec.describe ValueRecord::Record, "persistence baselines" do
       expect(clean_reverted.new_record?).to be(false)
       expect(clean_reverted.changes).to eq({}).and be_frozen
       expect(clean_reverted.changed?).to be(false)
-      expect(clean_reverted.instance_variable_get(:@attributes))
-        .to equal(clean_reverted.instance_variable_get(:@baseline))
-      expect(clean_reverted.instance_variable_get(:@baseline))
-        .to equal(user.instance_variable_get(:@baseline))
+      expect(clean_reverted.instance_variable_get(:@__vr_baseline))
+        .to equal(user.instance_variable_get(:@__vr_baseline))
 
       expect(reverted.changes).to eq({})
       expect(clean_reverted.with(first_name: "Samuel").changes).to eq({first_name: ["Sam", "Samuel"]})

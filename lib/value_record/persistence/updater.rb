@@ -30,10 +30,9 @@ module ValueRecord
       private
 
       def update_snapshot(record)
-        persisted = record.instance_variable_get(:@persisted)
-        raise RecordNotPersistedError, "cannot update an unsaved #{@model}" unless persisted
+        raise RecordNotPersistedError, "cannot update an unsaved #{@model}" unless record.persisted?
 
-        record_changes = record.instance_variable_get(:@changes)
+        record_changes = record.changes
         return @model.send(:rebaseline_unchanged, record) if record_changes.empty?
 
         reject_version_edit!(record_changes)

@@ -69,9 +69,9 @@ RSpec.describe ValueRecord::Persistence, "bulk inserts" do
 
       expect(capture.events.map(&:category)).to eq([:insert])
       expect(capture.events.first.sql).to eq(
-        'INSERT INTO "users" ("first_name", "last_name", "email") VALUES ($1, $2, $3), ($4, $5, $6) RETURNING "id"'
+        'INSERT INTO "users" ("first_name", "last_name", "email") SELECT * FROM unnest($1::text[], $2::text[], $3::text[]) RETURNING "id"'
       )
-      expect(capture.events.first.bind_count).to eq(6)
+      expect(capture.events.first.bind_count).to eq(3)
       expect(capture.result.inserted_count).to eq(2)
       expect(capture.result.rows).to eq([{id: 1}, {id: 2}]).and be_frozen
       expect(capture.result.rows).to all(be_frozen)
@@ -150,7 +150,7 @@ RSpec.describe ValueRecord::Persistence, "bulk inserts" do
       rows = Array.new(5) { |i| user("user#{i}") }
       capture = adapter.capture_queries { users.insert_all!(rows, batch_size: 2, returning: :id) }
       expect(capture.events.map(&:category)).to eq([:insert, :insert, :insert])
-      expect(capture.events.map(&:bind_count)).to eq([6, 6, 3])
+      expect(capture.events.map(&:bind_count)).to eq([3, 3, 3])
       expect(capture.result.count).to eq(5)
       expect(capture.result.rows).to eq((1..5).map { |id| {id:} })
     end
@@ -171,7 +171,7 @@ RSpec.describe ValueRecord::Persistence, "bulk inserts" do
     end
   end
 
-  it "caps automatic and explicit batches at PostgreSQL's 65,535 parameters on wide tables" do
+  it "inserts wide scalar tables in one unnest query and caps VALUES fallback batches at 65,535 parameters" do
     with_users do |_, adapter, connection|
       adapter.transaction do
         row = (1..255).to_h { |i| ["col#{i}", i] }
@@ -180,9 +180,17 @@ RSpec.describe ValueRecord::Persistence, "bulk inserts" do
         wide = build_model(adapter, :wide_rows)
         [nil, 500].each do |batch_size|
           capture = adapter.capture_queries { wide.insert_all!(Array.new(258, row), batch_size:) }
-          expect(capture.events.map(&:bind_count)).to eq([65_535, 255])
+          expect(capture.events.map(&:bind_count)).to eq([255])
           expect(capture.result.count).to eq(258)
         end
+
+        array_row = (1..254).to_h { |i| ["col#{i}", i] }.merge("tags" => ["a"])
+        array_columns = (1..254).map { |i| "col#{i} integer" }.join(", ") + ", tags text[]"
+        connection.exec("CREATE TABLE wide_array_rows (#{array_columns})")
+        wide_array = build_model(adapter, :wide_array_rows)
+        capture = adapter.capture_queries { wide_array.insert_all!(Array.new(258, array_row)) }
+        expect(capture.events.map(&:bind_count)).to eq([65_535, 255])
+        expect(capture.result.count).to eq(258)
         raise ValueRecord::Rollback
       end
     end

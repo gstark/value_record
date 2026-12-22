@@ -14,6 +14,16 @@ module ValueRecord
     CACHE_MUTEX = Mutex.new
     private_constant :CACHE_MUTEX
 
+    @config_epoch = 0
+
+    def self.config_epoch
+      @config_epoch
+    end
+
+    def self.bump_config_epoch!
+      @config_epoch += 1
+    end
+
     def adapter
       return @adapter if defined?(@adapter)
       return superclass.adapter if respond_to?(:superclass) && superclass.respond_to?(:adapter)
@@ -30,6 +40,7 @@ module ValueRecord
         @adapter = value
         @default_schema_cache = nil
         reset_query_cache
+        ModelConfiguration.bump_config_epoch!
       end
     end
 
@@ -57,6 +68,7 @@ module ValueRecord
 
       @schema_cache = cache
       reset_query_cache
+      ModelConfiguration.bump_config_epoch!
     end
 
     def type_registry
@@ -72,6 +84,7 @@ module ValueRecord
 
       @type_registry = registry
       reset_query_cache
+      ModelConfiguration.bump_config_epoch!
     end
 
     private
@@ -122,6 +135,26 @@ module ValueRecord
         resolve.build_bind_attribute(column_name, value)
       end
 
+      def known_column?(key)
+        @snapshot&.builder&.known_column?(key) == true
+      end
+
+      def order_node_for(key, direction)
+        @snapshot&.builder&.order_node_for(key, direction)
+      end
+
+      def asc_order_list_for(key)
+        @snapshot&.builder&.asc_order_list_for(key)
+      end
+
+      def nil_inequality_for_key(key)
+        @snapshot&.builder&.nil_inequality_for_key(key)
+      end
+
+      def custom_handlers?
+        false
+      end
+
       def standard_predicate_builder?
         true
       end
@@ -154,7 +187,7 @@ module ValueRecord
     private_constant :LazyPredicateBuilder
 
     ExecutorCache = Data.define(:adapter, :schema_cache, :type_registry, :primary_key, :executor)
-    RootRelationCache = Data.define(:relation_class, :table, :executor, :predicate_builder, :relation)
+    RootRelationCache = Data.define(:epoch, :relation_class, :table, :executor, :predicate_builder, :relation)
     private_constant :ExecutorCache, :RootRelationCache
 
     def table_name(value = UNSPECIFIED)
@@ -170,6 +203,7 @@ module ValueRecord
         @arel_table_cache = nil
         @default_predicate_builder = nil
         @root_relation_cache = nil
+        ModelConfiguration.bump_config_epoch!
         return
       end
 
@@ -184,6 +218,7 @@ module ValueRecord
       @arel_table_cache = nil
       @default_predicate_builder = nil
       @root_relation_cache = nil
+      ModelConfiguration.bump_config_epoch!
     end
 
     def arel_table
@@ -223,6 +258,7 @@ module ValueRecord
       end
 
       @predicate_builder = builder
+      ModelConfiguration.bump_config_epoch!
     end
 
     def query_executor
@@ -244,6 +280,7 @@ module ValueRecord
       end
 
       @query_executor = executor
+      ModelConfiguration.bump_config_epoch!
     end
 
     def all
@@ -271,7 +308,13 @@ module ValueRecord
     def limit(value) = all.limit(value)
     def offset(value) = all.offset(value)
     def distinct(value = true) = all.distinct(value)
-    def find(*ids) = all.find(*ids)
+
+    def find(id = UNSPECIFIED, *rest)
+      return all.find(id) if rest.empty? && !id.equal?(UNSPECIFIED)
+
+      id.equal?(UNSPECIFIED) ? all.find : all.find(id, *rest)
+    end
+
     def find_each(...) = all.find_each(...)
     def find_in_batches(...) = all.find_in_batches(...)
     def find_by(*args, **kwargs) = all.find_by(*args, **kwargs)
@@ -333,17 +376,32 @@ module ValueRecord
     end
 
     def cached_root_relation(rel_class)
+      epoch = ModelConfiguration.config_epoch
+      cached = @root_relation_cache if defined?(@root_relation_cache)
+      if cached && cached.epoch == epoch && cached.relation_class.equal?(rel_class) &&
+          cached.table.name == table_name
+        return cached.relation
+      end
+
       table = arel_table
       executor = query_executor
       builder = predicate_builder
-      cached = @root_relation_cache if defined?(@root_relation_cache)
       if cached && cached.relation_class.equal?(rel_class) && cached.table.equal?(table) &&
           cached.executor.equal?(executor) && cached.predicate_builder.equal?(builder)
+        @root_relation_cache = RootRelationCache.new(
+          epoch:,
+          relation_class: rel_class,
+          table:,
+          executor:,
+          predicate_builder: builder,
+          relation: cached.relation
+        )
         return cached.relation
       end
 
       relation = rel_class.new(self, table:, executor:, predicate_builder: builder)
       @root_relation_cache = RootRelationCache.new(
+        epoch:,
         relation_class: rel_class,
         table:,
         executor:,
@@ -397,8 +455,14 @@ module ValueRecord
         raise ConfigurationError, "table_name must be configured for anonymous class #{inspect}"
       end
 
+      if defined?(@derived_table_name_for) && @derived_table_name_for.equal?(class_name)
+        return @derived_table_name
+      end
+
       basename = class_name.split("::").last
-      Associations::Naming.pluralize(Associations::Naming.underscore(basename)).freeze
+      @derived_table_name = Associations::Naming.pluralize(Associations::Naming.underscore(basename)).freeze
+      @derived_table_name_for = class_name
+      @derived_table_name
     end
   end
 end

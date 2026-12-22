@@ -502,25 +502,47 @@ module ValueRecord
       end
 
       def replace_where_clause(clause)
-        copy_with(:@where_clause, clause)
+        copy = dup
+        copy.send(:set_where_clause, clause)
+        copy.freeze
       end
 
       def replace_having_clause(clause)
-        copy_with(:@having_clause, clause)
+        copy = dup
+        copy.send(:set_having_clause, clause)
+        copy.freeze
+      end
+
+      def replace_select_values(selects)
+        copy = dup
+        copy.send(:set_select_values, freeze_node_array(selects))
+        copy.freeze
       end
 
       def replace_order_values(orders)
-        copy_with(:@order_values, freeze_node_array(orders))
+        copy = dup
+        copy.send(:set_order_values, freeze_node_array(orders))
+        copy.freeze
+      end
+
+      def replace_order_values_trusted(frozen_orders)
+        copy = dup
+        copy.send(:set_order_values, frozen_orders)
+        copy.freeze
       end
 
       def replace_limit_value(value)
         validate_page_bound(:limit, value)
-        copy_with(:@limit_value, value)
+        copy = dup
+        copy.send(:set_limit_value, value)
+        copy.freeze
       end
 
       def replace_offset_value(value)
         validate_page_bound(:offset, value)
-        copy_with(:@offset_value, value)
+        copy = dup
+        copy.send(:set_offset_value, value)
+        copy.freeze
       end
 
       def distinct?
@@ -603,6 +625,13 @@ module ValueRecord
       end
 
       private
+
+      def set_where_clause(val) = @where_clause = val
+      def set_having_clause(val) = @having_clause = val
+      def set_select_values(val) = @select_values = val
+      def set_order_values(val) = @order_values = val
+      def set_limit_value(val) = @limit_value = val
+      def set_offset_value(val) = @offset_value = val
 
       def copy_with(field, value)
         copy = dup
@@ -803,12 +832,23 @@ module ValueRecord
     def order(*args, **kwargs)
       return self if args.empty? && kwargs.empty?
 
+      if kwargs.empty? && args.length == 1 && (arg = args[0]).is_a?(Symbol)
+        existing = @state.order_values
+        if existing.empty? && (list = cached_asc_order_list(arg))
+          return with_state(@state.replace_order_values_trusted(list))
+        end
+
+        node = cached_order_node(arg, :asc) || build_order_node(arg, :asc)
+        combined = existing.empty? ? [node].freeze : (existing.dup << node).freeze
+        return with_state(@state.replace_order_values_trusted(combined))
+      end
+
       nodes = build_order_nodes(args, kwargs)
       return self if nodes.empty?
 
       existing = @state.order_values
       combined = existing.empty? ? nodes.freeze : (existing + nodes).freeze
-      with_state(@state.replace_order_values(combined))
+      with_state(@state.replace_order_values_trusted(combined))
     end
 
     def reorder(*args, **kwargs)
@@ -945,6 +985,16 @@ module ValueRecord
     end
 
     def where_not(args, kwargs)
+      if args.empty? && kwargs.size == 1 && trusted_predicate_builder?(@predicate_builder)
+        kwargs.each do |col, val|
+          if val.nil? && !@predicate_builder.custom_handlers? && (neq = @predicate_builder.nil_inequality_for_key(col))
+            existing = @state.where_clause.predicates
+            combined = existing.empty? ? [neq].freeze : (existing.dup << neq).freeze
+            return with_state(@state.replace_where_clause(WhereClause.from_trusted(combined)))
+          end
+        end
+      end
+
       predicates = build_where_predicates(args, kwargs)
       return self if predicates.empty?
 
@@ -1000,7 +1050,11 @@ module ValueRecord
 
     def build_hash_predicates(conditions)
       return [] if conditions.empty?
-      unless conditions.any? { |_, value| value.is_a?(Hash) }
+      if conditions.size == 1
+        has_nested_hash = false
+        conditions.each_value { |value| has_nested_hash = value.is_a?(Hash) }
+        return build_table_predicates(@table, conditions, @predicate_builder) unless has_nested_hash
+      elsif !conditions.any? { |_, value| value.is_a?(Hash) }
         return build_table_predicates(@table, conditions, @predicate_builder)
       end
 
@@ -1079,7 +1133,34 @@ module ValueRecord
       PredicateBuilder.new(join.table, metadata, type_registry: registry, attribute_types:)
     end
 
+    def trusted_predicate_builder?(builder)
+      builder.instance_of?(PredicateBuilder) ||
+        (builder.respond_to?(:standard_predicate_builder?) && builder.standard_predicate_builder?)
+    end
+
+    def cached_order_node(column, direction)
+      return nil unless trusted_predicate_builder?(@predicate_builder)
+
+      @predicate_builder.order_node_for(column, direction)
+    end
+
+    def cached_asc_order_list(column)
+      return nil unless trusted_predicate_builder?(@predicate_builder)
+
+      @predicate_builder.asc_order_list_for(column)
+    end
+
     def build_table_predicates(table, conditions, builder)
+      if trusted_predicate_builder?(builder)
+        conditions.each_key do |column|
+          validate_query_column(column) unless builder.known_column?(column)
+        end
+        built = builder.build_from_hash(conditions)
+        return built if !builder.custom_handlers? && built.all?(&:frozen?)
+
+        return wrap_predicates(built)
+      end
+
       conditions.each_key { |column| validate_query_column(column) }
       if builder.nil?
         conditions.map do |column, value|
@@ -1459,8 +1540,12 @@ module ValueRecord
     end
 
     def build_order_node(column, direction)
-      column_name = validate_query_column(column)
       normalized_direction = validate_order_direction(direction)
+      if (cached = cached_order_node(column, normalized_direction))
+        return cached
+      end
+
+      column_name = validate_query_column(column)
       attribute = @table[column_name.frozen? ? column_name : -column_name].freeze
 
       if normalized_direction == :asc

@@ -54,13 +54,13 @@ module ValueRecord
 
       SQL_FRAGMENT_PATTERN = /[=<>()!;`]|--|\*\/|\/\*|\s+(?:AND|OR|IS|NOT|IN|LIKE|ILIKE|BETWEEN|EXISTS|SELECT|UNION)\s+/i
       NAN_KEY_SENTINEL = Object.new.freeze
-      private_constant :SQL_FRAGMENT_PATTERN, :NAN_KEY_SENTINEL
+      FIND_UNSPECIFIED = Object.new.freeze
+      private_constant :SQL_FRAGMENT_PATTERN, :NAN_KEY_SENTINEL, :FIND_UNSPECIFIED
 
-      def find(*ids)
+      def find(id = FIND_UNSPECIFIED, *rest)
         raise_missing_primary_key! if explicitly_keyless_model?
 
-        if ids.length == 1
-          id = ids[0]
+        if rest.empty? && !id.equal?(FIND_UNSPECIFIED)
           case id
           when Range, Relation, Hash, Arel::SelectManager, Arel::Nodes::Node, Arel::Nodes::SqlLiteral
             raise ArgumentError, "find expects a scalar primary key or a list of keys"
@@ -81,6 +81,12 @@ module ValueRecord
               )
             end
           end
+        end
+
+        ids = if id.equal?(FIND_UNSPECIFIED)
+          []
+        else
+          (rest.empty? ? [id] : [id, *rest])
         end
 
         many = ids.length > 1 || ids.first.is_a?(Array)
@@ -365,12 +371,17 @@ module ValueRecord
         relation = relation.select(pk => key_alias) if key_alias
         records = relation.to_a
         if pk_type.is_a?(CitextKeys)
-          pk_type.prepare(records) { |record| record.to_h.fetch(key_alias || pk) }
+          pk_type.prepare(records) { |record| record.is_a?(Record) ? record.send(:attribute_fetch, key_alias || pk) : record.to_h.fetch(key_alias || pk) }
         end
         by_id = records.to_h do |record|
-          attributes = record.to_h
-          key = normalize_pk_lookup(attributes.fetch(key_alias || pk), pk_type)
-          [key, key_alias ? Projection.new(attributes.except(key_alias)) : record]
+          if key_alias
+            attributes = record.to_h
+            key = normalize_pk_lookup(attributes.fetch(key_alias), pk_type)
+            [key, Projection.new(attributes.except(key_alias))]
+          else
+            raw_key = record.is_a?(Record) ? record.send(:attribute_fetch, pk) : record.to_h.fetch(pk)
+            [normalize_pk_lookup(raw_key, pk_type), record]
+          end
         end
         binds.filter_map { |bind| by_id[normalize_pk_lookup(bind.value_before_type_cast, pk_type)] }
       end

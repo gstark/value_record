@@ -54,8 +54,8 @@ RSpec.describe ValueRecord::Record, "with, changes, and changed?" do
       expect(second_edit.changes).to eq({first_name: ["Sam", "Sammy"]}).and be_frozen
       expect(second_edit.changed?).to be(true)
       expect(first_edit.changes).to eq({first_name: ["Sam", "Samuel"]})
-      expect(second_edit.instance_variable_get(:@baseline))
-        .to equal(user.instance_variable_get(:@baseline))
+      expect(second_edit.instance_variable_get(:@__vr_baseline))
+        .to equal(user.instance_variable_get(:@__vr_baseline))
     end
 
     it "drops a field from changes and clears changed? when reverted to the baseline value" do
@@ -147,10 +147,10 @@ RSpec.describe ValueRecord::Record, "with, changes, and changed?" do
       expect(branch_b.changes).to eq({last_name: ["Rivera", "Chen"]})
 
       expect(user.changes).to eq({})
-      expect(branch_a.instance_variable_get(:@baseline))
-        .to equal(user.instance_variable_get(:@baseline))
-      expect(branch_b.instance_variable_get(:@baseline))
-        .to equal(user.instance_variable_get(:@baseline))
+      expect(branch_a.instance_variable_get(:@__vr_baseline))
+        .to equal(user.instance_variable_get(:@__vr_baseline))
+      expect(branch_b.instance_variable_get(:@__vr_baseline))
+        .to equal(user.instance_variable_get(:@__vr_baseline))
     end
   end
 

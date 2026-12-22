@@ -8,16 +8,38 @@ module ValueRecord
     class Preloader
       NUMERIC_TYPES = %w[int2 int4 int8 numeric float4 float8].freeze
       TEXT_TYPES = %w[text varchar bpchar].freeze
+      ANY_ARRAY_TYPES = {
+        "int2" => ["int2[]", false, "smallint"].freeze,
+        "int4" => ["int4[]", false, "integer"].freeze,
+        "int8" => ["int8[]", false, "bigint"].freeze,
+        "bool" => ["bool[]", false, "boolean"].freeze,
+        "float4" => ["float4[]", false, "real"].freeze,
+        "float8" => ["float8[]", false, "double precision"].freeze,
+        "numeric" => ["numeric[]", false, "numeric"].freeze,
+        "uuid" => ["uuid[]", false, "uuid"].freeze,
+        "text" => ["text[]", true, "text"].freeze,
+        "varchar" => ["varchar[]", true, "character varying"].freeze,
+        "date" => ["date[]", true, "date"].freeze,
+        "timestamp" => ["timestamp[]", true, "timestamp without time zone"].freeze,
+        "timestamptz" => ["timestamptz[]", true, "timestamp with time zone"].freeze
+      }.freeze
       DEFAULT_BATCH_SIZE = 1_000
       NAN_KEY_SENTINEL = Object.new.freeze
       EMPTY_COLLECTION = [].freeze
       EMPTY_PLAN = [].freeze
       SpecNode = Struct.new(:leaf, :children)
       PlanNode = Data.define(:reflection, :children)
-      private_constant :NUMERIC_TYPES, :TEXT_TYPES, :DEFAULT_BATCH_SIZE, :NAN_KEY_SENTINEL, :EMPTY_COLLECTION, :EMPTY_PLAN, :SpecNode, :PlanNode
+      AnyQuerySpec = Data.define(:adapter, :sql, :bind, :mapper, :target_class, :executor, :table_name)
+      PreparedNode = Struct.new(:node, :keys, :distinct_keys, :equivalence, :any_spec)
+      private_constant :NUMERIC_TYPES, :TEXT_TYPES, :ANY_ARRAY_TYPES, :DEFAULT_BATCH_SIZE,
+        :NAN_KEY_SENTINEL, :EMPTY_COLLECTION, :EMPTY_PLAN, :SpecNode, :PlanNode, :AnyQuerySpec, :PreparedNode
 
       def self.preload(records, associations, batch_size: DEFAULT_BATCH_SIZE)
         new(batch_size:).preload(records, associations)
+      end
+
+      def self.preload_from_raw_rows(model, raw_kind, layout_or_members, raw_rows, associations, batch_size: DEFAULT_BATCH_SIZE)
+        new(batch_size:).preload_from_raw_rows(model, raw_kind, layout_or_members, raw_rows, associations)
       end
 
       def initialize(batch_size: DEFAULT_BATCH_SIZE)
@@ -36,6 +58,44 @@ module ValueRecord
 
         plan = build_plan(model, spec_tree)
         preload_plan(records, model, plan)
+      end
+
+      def preload_from_raw_rows(model, raw_kind, layout_or_members, raw_rows, associations)
+        spec_tree = normalize_spec(associations)
+        return EMPTY_COLLECTION if raw_rows.empty?
+
+        plan = build_plan(model, spec_tree)
+        len = raw_rows.length
+        if plan.empty?
+          if raw_kind == :values
+            layout = layout_or_members
+            return Array.new(len) { |i| model.send(:hydrate_values_fast, raw_rows[i], layout, persisted: true) }.freeze
+          end
+          return raw_rows.map { |hash| model.send(:hydrate_trusted, hash, persisted: true, members: layout_or_members) }.freeze
+        end
+
+        loaded = Array.new(len) { {} }
+        execute_plan_nodes(raw_rows, plan, loaded, source_kind: raw_kind, source_layout: (raw_kind == :values) ? layout_or_members : nil)
+
+        result = Array.new(len)
+        i = 0
+        if raw_kind == :values
+          layout = layout_or_members
+          init_method = layout.init_method
+          while i < len
+            rec = model.allocate
+            rec.send(init_method, raw_rows[i], layout, true, loaded[i].freeze)
+            result[i] = rec
+            i += 1
+          end
+        else
+          members = layout_or_members
+          while i < len
+            result[i] = model.send(:hydrate_trusted, raw_rows[i], persisted: true, loaded_associations: loaded[i].freeze, members:)
+            i += 1
+          end
+        end
+        result.freeze
       end
 
       private
@@ -111,34 +171,340 @@ module ValueRecord
         return records.dup.freeze if plan.empty?
 
         loaded = Array.new(records.size) { {} }
-        plan.each { |node| load_node(records, node, loaded) }
+        execute_plan_nodes(records, plan, loaded, source_kind: :records, source_layout: nil)
 
-        records.map.with_index do |record, i|
+        len = records.length
+        result = Array.new(len)
+        i = 0
+        while i < len
+          record = records[i]
           existing = record.loaded_associations
           additions = loaded[i]
           merged = existing.empty? ? additions.freeze : existing.merge(additions).freeze
-          model.send(:with_trusted_loaded_associations, record, merged)
-        end.freeze
+          result[i] = model.send(:with_trusted_loaded_associations, record, merged)
+          i += 1
+        end
+        result.freeze
       end
 
-      def load_node(records, node, loaded)
+      def execute_plan_nodes(sources, plan, loaded, source_kind:, source_layout:)
+        if plan.length >= 2
+          prepared = plan.map { |node| prepare_node(sources, node, loaded, source_kind:, source_layout:) }
+          # Group eligible single-batch = ANY siblings sharing one pipelining Adapter.
+          by_adapter = {}
+          prepared.each_with_index do |entry, idx|
+            next unless entry&.any_spec&.adapter&.respond_to?(:execute_raw_pipeline)
+
+            (by_adapter[entry.any_spec.adapter] ||= []) << idx
+          end
+
+          pipelined_rows = {}
+          by_adapter.each do |adapter, indices|
+            next unless indices.length >= 2
+
+            queries = indices.map do |idx|
+              spec = prepared[idx].any_spec
+              [spec.sql, [spec.bind], true, :select]
+            end
+            mapped_list = adapter.execute_raw_pipeline(queries) do |pg_result, q_idx|
+              spec = prepared[indices[q_idx]].any_spec
+              map_any_pg_result(spec, pg_result)
+            end
+            indices.each_with_index do |orig_idx, q_idx|
+              pipelined_rows[orig_idx] = mapped_list[q_idx]
+            end
+          end
+
+          prepared.each_with_index do |entry, idx|
+            next unless entry
+
+            if pipelined_rows.key?(idx)
+              attach_fetched_rows(entry.node, entry.keys, entry.equivalence, pipelined_rows[idx], loaded)
+            elsif entry.any_spec
+              rows = execute_any_query(entry.any_spec)
+              attach_fetched_rows(entry.node, entry.keys, entry.equivalence, rows, loaded)
+            else
+              load_prepared_node(entry, loaded)
+            end
+          end
+          return
+        end
+
+        plan.each do |node|
+          entry = prepare_node(sources, node, loaded, source_kind:, source_layout:)
+          next unless entry
+
+          if entry.any_spec
+            rows = execute_any_query(entry.any_spec)
+            attach_fetched_rows(entry.node, entry.keys, entry.equivalence, rows, loaded)
+          else
+            load_prepared_node(entry, loaded)
+          end
+        end
+      end
+
+      def prepare_node(sources, node, loaded, source_kind:, source_layout:)
         reflection = node.reflection
         owner_key = reflection.owner_key
-        keys = records.map { |record| record.to_h.fetch(owner_key) }
-        non_nil_keys = keys.compact
+        len = sources.length
+        keys = Array.new(len)
+        non_nil_keys = []
+        i = 0
+        if source_kind == :values
+          key_idx = source_layout.member_index.fetch(owner_key)
+          while i < len
+            val = sources[i][key_idx]
+            keys[i] = val
+            non_nil_keys << val unless val.nil?
+            i += 1
+          end
+        elsif source_kind == :hashes
+          while i < len
+            val = sources[i].fetch(owner_key)
+            keys[i] = val
+            non_nil_keys << val unless val.nil?
+            i += 1
+          end
+        else
+          while i < len
+            src = sources[i]
+            val = src.is_a?(Record) ? src.send(:attribute_fetch, owner_key) : src.to_h.fetch(owner_key)
+            keys[i] = val
+            non_nil_keys << val unless val.nil?
+            i += 1
+          end
+        end
+
         if non_nil_keys.empty?
-          loaded.each { |values| values[reflection.name] = reflection.has_many? ? EMPTY_COLLECTION : nil }
-          return
+          default_val = reflection.has_many? ? EMPTY_COLLECTION : nil
+          rname = reflection.name
+          i = 0
+          while i < len
+            loaded[i][rname] = default_val
+            i += 1
+          end
+          return nil
         end
 
         target_key = reflection.target_key
         equivalence = join_key_equivalence(reflection, owner_key, target_key, non_nil_keys)
-        distinct_keys = non_nil_keys.uniq { |key| normalize_join_key(key, equivalence) }
+        distinct_keys = if equivalence.nil?
+          dedup_plain_keys(non_nil_keys)
+        else
+          non_nil_keys.uniq { |key| normalize_join_key(key, equivalence) }
+        end
+
+        any_spec = if equivalence.nil? && distinct_keys.length <= @batch_size
+          build_any_query_spec(reflection, target_key, distinct_keys)
+        end
+
+        PreparedNode.new(node, keys, distinct_keys, equivalence, any_spec)
+      end
+
+      def dedup_plain_keys(keys)
+        seen = {}
+        out = []
+        i = 0
+        len = keys.length
+        while i < len
+          k = keys[i]
+          unless seen.key?(k)
+            seen[k] = true
+            out << k
+          end
+          i += 1
+        end
+        out
+      end
+
+      def build_any_query_spec(reflection, target_key, distinct_keys)
+        target_class = queryable_target_class(reflection)
+        return nil if alternate_table?(reflection, target_class)
+
+        executor = target_class.respond_to?(:query_executor) ? target_class.query_executor : nil
+        return nil unless executor.is_a?(Relation::Executor)
+
+        adapter = executor.adapter
+        return nil unless adapter.respond_to?(:execute_raw)
+        return nil if distinct_keys.any? { |k| ValueEquality.nan?(k) }
+
+        metadata = executor.schema_cache.fetch(reflection.table_name, primary_key: executor.primary_key)
+        col = metadata.column(target_key)
+        return nil unless col
+
+        type_info = ANY_ARRAY_TYPES[col.type_name]
+        return nil unless type_info
+        return nil unless col.base_sql_type.nil? || col.base_sql_type == type_info[2]
+
+        codec = Types.codec_for_model_column(target_class, col, executor.type_registry)
+        return nil unless Types.trusted_builtin_codec?(codec)
+
+        array_bind = encode_any_array(distinct_keys, codec, target_key, type_info[1])
+        quoter = Arel::Quoter.default
+        quoted_table = quoter.quote_table_name(reflection.table_name)
+        quoted_col = quoter.quote_column_name(target_key)
+        sql = +"SELECT " << quoted_table << ".* FROM " << quoted_table <<
+          " WHERE " << quoted_table << "." << quoted_col << " = ANY($1::" << type_info[0] << ")"
+        if reflection.has_many?
+          order_pk = target_primary_key(reflection, target_class)
+          sql << " ORDER BY " << quoted_table << "." << quoter.quote_column_name(order_pk) << " ASC" if order_pk
+        end
+        mapper = RowMapper.cached(model: target_class, table_metadata: metadata, registry: executor.type_registry, mode: :record)
+        AnyQuerySpec.new(
+          adapter:,
+          sql: sql.freeze,
+          bind: array_bind,
+          mapper:,
+          target_class:,
+          executor:,
+          table_name: reflection.table_name
+        )
+      rescue Schema::SchemaError, ConfigurationError, Types::UnknownTypeError
+        nil
+      end
+
+      def encode_any_array(keys, codec, field_name, quote_elem)
+        buf = +"{"
+        i = 0
+        len = keys.length
+        if quote_elem
+          while i < len
+            buf << "," unless i == 0
+            serialized = codec.serialize(keys[i], field: field_name)
+            if serialized.nil?
+              buf << "NULL"
+            else
+              str = serialized.is_a?(String) ? serialized : serialized.to_s
+              buf << '"'
+              buf << if str.include?("\\") || str.include?('"')
+                str.gsub("\\") { "\\\\" }.gsub('"') { '\"' }
+              else
+                str
+              end
+              buf << '"'
+            end
+            i += 1
+          end
+        else
+          while i < len
+            buf << "," unless i == 0
+            serialized = codec.serialize(keys[i], field: field_name)
+            buf << if serialized.nil?
+              "NULL"
+            elsif serialized.equal?(true)
+              "t"
+            elsif serialized.equal?(false)
+              "f"
+            elsif serialized.is_a?(String)
+              serialized
+            else
+              serialized.to_s
+            end
+            i += 1
+          end
+        end
+        buf << "}"
+      end
+
+      def execute_any_query(spec)
+        spec.adapter.execute_raw(spec.sql, [spec.bind], category: :select, preparable: true) do |pg_result|
+          map_any_pg_result(spec, pg_result)
+        end
+      end
+
+      def map_any_pg_result(spec, pg_result)
+        spec.mapper.map_pg_result(pg_result)
+      rescue IncompleteRecordError
+        fresh = spec.executor.schema_cache.reload(spec.table_name, primary_key: spec.executor.primary_key)
+        RowMapper.cached(
+          model: spec.target_class,
+          table_metadata: fresh,
+          registry: spec.executor.type_registry,
+          mode: :record
+        ).map_pg_result(pg_result)
+      end
+
+      def attach_fetched_rows(node, keys, equivalence, rows, loaded)
+        reflection = node.reflection
+        target_key = reflection.target_key
+        rname = reflection.name
+        child_plan = node.children
 
         if reflection.has_many?
-          load_collection(reflection, owner_key, target_key, keys, distinct_keys, equivalence, node.children, loaded)
+          unless child_plan.empty? || rows.empty?
+            rows = preload_plan(rows, reflection.target_class, child_plan)
+          end
+
+          grouped = {}
+          i = 0
+          len = rows.length
+          while i < len
+            child = rows[i]
+            k = child.is_a?(Record) ? child.send(:attribute_fetch, target_key) : child.to_h.fetch(target_key)
+            lookup = equivalence.nil? ? k : normalize_join_key(k, equivalence)
+            (grouped[lookup] ||= []) << child
+            i += 1
+          end
+          grouped.each_value(&:freeze)
+
+          i = 0
+          klen = keys.length
+          while i < klen
+            key = keys[i]
+            if key.nil?
+              loaded[i][rname] = EMPTY_COLLECTION
+            else
+              lookup = equivalence.nil? ? key : normalize_join_key(key, equivalence)
+              loaded[i][rname] = grouped.fetch(lookup, EMPTY_COLLECTION)
+            end
+            i += 1
+          end
         else
-          load_singular(reflection, owner_key, target_key, keys, distinct_keys, equivalence, node.children, loaded)
+          index = {}
+          target_class = reflection.target_class
+          i = 0
+          len = rows.length
+          while i < len
+            target = rows[i]
+            k = target.is_a?(Record) ? target.send(:attribute_fetch, target_key) : target.to_h.fetch(target_key)
+            lookup = equivalence.nil? ? k : normalize_join_key(k, equivalence)
+            if index.key?(lookup)
+              error = reflection.has_one? ? AmbiguousHasOneError : InvalidAssociationError
+              raise error, "multiple #{target_class} rows for #{reflection.owner_class}.#{rname}"
+            end
+            index[lookup] = target
+            i += 1
+          end
+
+          unless child_plan.empty? || index.empty?
+            preloaded = preload_plan(index.values, target_class, child_plan)
+            index = index.keys.zip(preloaded).to_h
+          end
+
+          i = 0
+          klen = keys.length
+          while i < klen
+            key = keys[i]
+            if key.nil?
+              loaded[i][rname] = nil
+            else
+              lookup = equivalence.nil? ? key : normalize_join_key(key, equivalence)
+              loaded[i][rname] = index[lookup]
+            end
+            i += 1
+          end
+        end
+      end
+
+      def load_prepared_node(entry, loaded)
+        node = entry.node
+        reflection = node.reflection
+        owner_key = reflection.owner_key
+        target_key = reflection.target_key
+        if reflection.has_many?
+          load_collection(reflection, owner_key, target_key, entry.keys, entry.distinct_keys, entry.equivalence, node.children, loaded)
+        else
+          load_singular(reflection, owner_key, target_key, entry.keys, entry.distinct_keys, entry.equivalence, node.children, loaded)
         end
       end
 

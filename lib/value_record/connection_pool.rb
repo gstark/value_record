@@ -4,8 +4,10 @@ require "weakref"
 
 module ValueRecord
   class ConnectionPool
-    OwnerToken = Struct.new(:thread)
-    private_constant :OwnerToken
+    OwnerToken = Struct.new(:thread, :weak_ref)
+    INTERRUPT_NEVER = {Object => :never}.freeze
+    INTERRUPT_IMMEDIATE = {Object => :immediate}.freeze
+    private_constant :OwnerToken, :INTERRUPT_NEVER, :INTERRUPT_IMMEDIATE
 
     def initialize(config, connector: nil)
       raise ConfigurationError, "Expected a ValueRecord::Config" unless config.is_a?(Config)
@@ -18,7 +20,7 @@ module ValueRecord
       @owners = {}
       @owner_refs = {}
       # Fiber[] storage is copied into child Fibers, so ownership is keyed by the Fiber itself.
-      @fiber_owners = ObjectSpace::WeakKeyMap.new
+      @fiber_tokens = ObjectSpace::WeakKeyMap.new
       @closed = false
       @pid = Process.pid
     end
@@ -26,49 +28,37 @@ module ValueRecord
     def with_connection
       raise ArgumentError, "A block is required" unless block_given?
 
-      existing_token = current_owner_token
-      current = if existing_token
-        @mutex.synchronize do
-          reset_on_fork!
-          ensure_open!
-          @owners[existing_token.object_id]
-        end
-      else
-        @mutex.synchronize do
-          reset_on_fork!
-          ensure_open!
-          nil
-        end
-      end
-      # Only the outer call owns the matching checkin.
-      return yield current if current
-
-      owner_token = OwnerToken.new(Thread.current)
-      owner_id = owner_token.object_id
       checkout_pid = Process.pid
+      reentrant = false
+      owner_id = nil
       connection = nil
       reserved = false
-      Thread.handle_interrupt(Object => :never) do
-        # Reserve capacity before doing driver I/O outside the lock.
-        connection = reserve(owner_id, owner_token)
+
+      Thread.handle_interrupt(INTERRUPT_NEVER) do
+        reentrant, owner_id, connection = acquire_or_reserve
+        return Thread.handle_interrupt(INTERRUPT_IMMEDIATE) { yield connection } if reentrant
+
         reserved = true
-        Thread.handle_interrupt(Object => :immediate) do
+        Thread.handle_interrupt(INTERRUPT_IMMEDIATE) do
+          need_store = connection.nil?
           if connection && !usable?(connection)
             discard(connection)
             connection = nil
+            need_store = true
           end
-          connection ||= open_connection
-          raise ConnectionError, "Connector returned no connection" unless connection
+          if need_store
+            connection = open_connection
+            raise ConnectionError, "Connector returned no connection" unless connection
 
-          @mutex.synchronize do
-            reset_on_fork!
-            ensure_open!
-            @owners[owner_id] = connection
+            @mutex.synchronize do
+              reset_on_fork!
+              ensure_open!
+              @owners[owner_id] = connection
+            end
           end
           yield connection
         end
       ensure
-        forget_owner_token(checkout_pid) if reserved
         checkin(connection, owner_id, checkout_pid) if reserved
       end
     end
@@ -78,12 +68,10 @@ module ValueRecord
     end
 
     def held_by_current_thread?
-      token = current_owner_token
-      return false unless token
-
       @mutex.synchronize do
         reset_on_fork!
-        !@owners[token.object_id].nil?
+        token = existing_fiber_token
+        !token.nil? && !@owners[token.object_id].nil?
       end
     end
 
@@ -123,18 +111,18 @@ module ValueRecord
 
     private
 
-    def current_owner_token
-      token = @mutex.synchronize do
-        reset_on_fork!
-        @fiber_owners[Fiber.current]
-      end
+    def existing_fiber_token
+      token = @fiber_tokens[Fiber.current]
       (token && token.thread.equal?(Thread.current)) ? token : nil
     end
 
-    def forget_owner_token(checkout_pid)
-      @mutex.synchronize do
-        @fiber_owners.delete(Fiber.current) if checkout_pid == Process.pid && @pid == Process.pid
-      end
+    def fiber_token
+      token = @fiber_tokens[Fiber.current]
+      return token if token && token.thread.equal?(Thread.current)
+
+      token = OwnerToken.new(Thread.current, nil)
+      token.weak_ref = WeakRef.new(token)
+      @fiber_tokens[Fiber.current] = token
     end
 
     # Without a scheduler, a Fiber blocked here also blocks every Fiber that could check a connection back in.
@@ -185,29 +173,43 @@ module ValueRecord
       @idle.clear
       @owners.clear
       @owner_refs.clear
-      @fiber_owners = ObjectSpace::WeakKeyMap.new
+      @fiber_tokens = ObjectSpace::WeakKeyMap.new
       @waiters.clear
     end
 
-    def reserve(owner_id, owner_token)
-      abandoned = []
+    def acquire_or_reserve
+      abandoned = nil
       begin
         @mutex.synchronize do
           reset_on_fork!
-          abandoned.concat(collect_abandoned_connections!)
-          deadline = monotonic_time + @config.checkout_timeout
+          ensure_open!
+          token = fiber_token
+          owner_id = token.object_id
+          if (current = @owners[owner_id])
+            return [true, owner_id, current]
+          end
+
+          unless @owner_refs.empty?
+            found = collect_abandoned_connections!
+            abandoned = found unless found.empty?
+          end
+          deadline = nil
           waiter = nil
           begin
             loop do
               ensure_open!
               break if can_acquire?(waiter)
 
-              abandoned.concat(collect_abandoned_connections!)
+              unless @owner_refs.empty?
+                found = collect_abandoned_connections!
+                (abandoned ||= []).concat(found) unless found.empty?
+              end
               break if can_acquire?(waiter)
               if held_by_sibling_fibers?
                 raise ConnectionError, "All pooled connections are held by other Fibers on the current thread"
               end
 
+              deadline ||= monotonic_time + @config.checkout_timeout
               remaining = deadline - monotonic_time
               raise ConnectionTimeoutError, "Connection checkout timed out" if remaining <= 0
 
@@ -215,18 +217,18 @@ module ValueRecord
                 waiter = ConditionVariable.new
                 @waiters << waiter
               end
-              Thread.handle_interrupt(Object => :immediate) do
+              Thread.handle_interrupt(INTERRUPT_IMMEDIATE) do
                 waiter.wait(@mutex, [remaining, 0.05].min)
               end
               reset_on_fork!
             end
             @waiters.shift if waiter && @waiters.first.equal?(waiter)
             waiter = nil
-            @owners[owner_id] = nil
-            @owner_refs[owner_id] = WeakRef.new(owner_token)
-            @fiber_owners[Fiber.current] = owner_token
+            conn = @idle.pop
+            @owners[owner_id] = conn
+            @owner_refs[owner_id] = token.weak_ref
             signal_next_waiter!
-            @idle.pop
+            [false, owner_id, conn]
           ensure
             if waiter
               @waiters.delete(waiter)
@@ -235,12 +237,12 @@ module ValueRecord
           end
         end
       ensure
-        abandoned.each { |conn| discard(conn) }
+        abandoned&.each { |conn| discard(conn) }
       end
     end
 
     def checkin(connection, owner_id, checkout_pid = @pid)
-      Thread.handle_interrupt(Object => :never) do
+      Thread.handle_interrupt(INTERRUPT_NEVER) do
         if checkout_pid != Process.pid
           @mutex.synchronize { reset_on_fork! }
           return
@@ -252,7 +254,7 @@ module ValueRecord
         forked = false
         begin
           if connection
-            Thread.handle_interrupt(Object => :immediate) do
+            Thread.handle_interrupt(INTERRUPT_IMMEDIATE) do
               reusable = usable?(connection)
             rescue IOError, SystemCallError
               reusable = false

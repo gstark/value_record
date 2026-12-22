@@ -79,12 +79,15 @@ module ValueRecord
 
   class RowMapper
     EMPTY_ROWS = [].freeze
+    EMPTY_ASSOCIATIONS = {}.freeze
     CACHE_LIMIT = 256
-    private_constant :EMPTY_ROWS, :CACHE_LIMIT
+    private_constant :EMPTY_ROWS, :EMPTY_ASSOCIATIONS, :CACHE_LIMIT
 
     PostOp = Data.define(:kind, :name, :index, :codec, :trusted_frozen, :base_kind)
     PgReadPlan = Data.define(
       :record,
+      :record_layout,
+      :pg_hydrator,
       :nfields,
       :result_field_names,
       :result_field_oids,
@@ -94,10 +97,13 @@ module ValueRecord
       :in_order,
       :names,
       :members,
+      :string_indices,
       :string_names,
       :string_codecs,
+      :timestamp_indices,
       :timestamp_names,
       :timestamp_codecs,
+      :date_indices,
       :date_names,
       :date_codecs,
       :other_ops,
@@ -154,10 +160,22 @@ module ValueRecord
         c_ops = {}
         codecs = {}
 
+        has_resolve_or_nil = registry.respond_to?(:resolve_or_nil)
         DECODERS.each do |decoder, (kind, *oids)|
           oids.each do |oid|
             codec = defaults.resolve_or_nil(oid:)
-            next unless codec && registry.resolve_or_nil(oid:).equal?(codec)
+            next unless codec
+
+            resolved = if has_resolve_or_nil
+              registry.resolve_or_nil(oid:)
+            else
+              begin
+                registry.resolve!(oid:)
+              rescue Types::UnknownTypeError
+                nil
+              end
+            end
+            next unless resolved.equal?(codec)
 
             type_map.add_coder(::PG::TextDecoder.const_get(decoder, false).new(oid:))
             c_ops[oid] = kind
@@ -174,6 +192,10 @@ module ValueRecord
 
     @mapper_mutex = Mutex.new
     @mapper_cache = {}.freeze
+
+    def self.pg_type_map_for(registry)
+      PgTypeMap.for_registry(registry)
+    end
 
     def self.cached(model: nil, table_metadata: nil, registry: Types.default_registry, mode: :auto)
       key = [model&.object_id, table_metadata&.object_id, registry.object_id, mode]
@@ -270,6 +292,105 @@ module ValueRecord
       end.freeze
     end
 
+    def map_pg_first(pg_result, persisted: true)
+      unless defined?(::PG::Result) && pg_result.instance_of?(::PG::Result) && !pg_result.instance_variable_get(:@vr_wire_encoding)
+        return map(RowMapper.extract_fallback_result(pg_result), persisted:).first
+      end
+
+      plan = resolve_pg_plan(pg_result)
+      return nil if pg_result.ntuples.zero?
+
+      pg_result.type_map = plan.type_map
+      if (hydrator = plan.pg_hydrator)
+        return hydrator.driver.send(hydrator.first_method, pg_result, plan.record_layout, persisted, self, plan.ordered_ops)
+      end
+
+      if plan.in_order
+        if plan.record && (layout = plan.record_layout) && layout.all_simple_ivars
+          nfields = plan.nfields
+          row = Array.new(nfields) { |c| pg_result.getvalue(0, c) }
+          post_process_pg_row!(
+            row,
+            plan.string_indices, plan.string_names, plan.string_codecs, plan.string_indices.length,
+            plan.timestamp_indices, plan.timestamp_names, plan.timestamp_codecs, plan.timestamp_indices.length,
+            plan.date_indices, plan.date_names, plan.date_codecs, plan.date_indices.length,
+            plan.other_ops, plan.other_ops.length
+          )
+          rec = @model.allocate
+          rec.send(layout.init_method, row, layout, persisted, EMPTY_ASSOCIATIONS)
+          return rec
+        end
+
+        pg_result.field_name_type = :symbol
+        hash = pg_result[0]
+        post_process_pg_hash!(
+          hash,
+          plan.string_names, plan.string_codecs, plan.string_names.length,
+          plan.timestamp_names, plan.timestamp_codecs, plan.timestamp_names.length,
+          plan.date_names, plan.date_codecs, plan.date_names.length,
+          plan.other_ops, plan.other_ops.length
+        )
+        hash.freeze
+        if plan.record
+          @model.send(:hydrate_trusted, hash, persisted:, members: plan.members)
+        else
+          proj = Projection.allocate
+          proj.send(:initialize_trusted, hash, plan.members)
+          proj
+        end
+      else
+        ordered_ops = plan.ordered_ops
+        op_count = ordered_ops.length
+        if plan.record && (layout = plan.record_layout) && layout.all_simple_ivars
+          values = Array.new(op_count)
+          i = 0
+          while i < op_count
+            op = ordered_ops[i]
+            values[i] = decode_pg_value(pg_result.getvalue(0, op.index), op)
+            i += 1
+          end
+          rec = @model.allocate
+          rec.send(layout.init_method, values, layout, persisted, EMPTY_ASSOCIATIONS)
+          return rec
+        end
+
+        hash = {}
+        i = 0
+        while i < op_count
+          op = ordered_ops[i]
+          hash[op.name] = decode_pg_value(pg_result.getvalue(0, op.index), op)
+          i += 1
+        end
+        hash.freeze
+        if plan.record
+          @model.send(:hydrate_trusted, hash, persisted:, members: plan.members)
+        else
+          Projection.send(:hydrate_trusted, hash, plan.members)
+        end
+      end
+    end
+
+    def map_pg_single_returning(pg_result, category:, persisted: true)
+      unless defined?(::PG::Result) && pg_result.instance_of?(::PG::Result) && !pg_result.instance_variable_get(:@vr_wire_encoding)
+        rows = map(RowMapper.extract_fallback_result(pg_result), persisted:)
+        raise Error, "Expected #{category.to_s.upcase} ... RETURNING * to return 1 row, got #{rows.size}" if rows.size > 1
+
+        return rows.first
+      end
+
+      plan = resolve_pg_plan(pg_result)
+      ntuples = pg_result.ntuples
+      return nil if ntuples.zero?
+      raise Error, "Expected #{category.to_s.upcase} ... RETURNING * to return 1 row, got #{ntuples}" if ntuples > 1
+
+      pg_result.type_map = plan.type_map
+      if (hydrator = plan.pg_hydrator)
+        return hydrator.driver.send(hydrator.first_method, pg_result, plan.record_layout, persisted, self, plan.ordered_ops)
+      end
+
+      map_pg_first(pg_result, persisted:)
+    end
+
     def map_pg_result(pg_result, persisted: true)
       unless defined?(::PG::Result) && pg_result.instance_of?(::PG::Result) && !pg_result.instance_variable_get(:@vr_wire_encoding)
         return map(RowMapper.extract_fallback_result(pg_result), persisted:)
@@ -280,10 +401,113 @@ module ValueRecord
       return EMPTY_ROWS if ntuples.zero?
 
       pg_result.type_map = plan.type_map
+      if (hydrator = plan.pg_hydrator)
+        return hydrator.driver.send(hydrator.batch_method, pg_result, plan.record_layout, persisted, self, plan.ordered_ops)
+      end
+
       if plan.in_order
         map_pg_in_order(pg_result, plan, persisted)
       else
         map_pg_reordered(pg_result, plan, ntuples, persisted)
+      end
+    end
+
+    def map_pg_raw_rows(pg_result)
+      unless defined?(::PG::Result) && pg_result.instance_of?(::PG::Result) && !pg_result.instance_variable_get(:@vr_wire_encoding)
+        return nil
+      end
+
+      plan = resolve_pg_plan(pg_result)
+      return nil unless plan.record
+
+      ntuples = pg_result.ntuples
+      layout = plan.record_layout
+      return [:values, layout, EMPTY_ROWS] if ntuples.zero?
+
+      pg_result.type_map = plan.type_map
+      if layout.all_simple_ivars && plan.in_order
+        if (hydrator = plan.pg_hydrator)
+          raw_rows = hydrator.driver.send(hydrator.raw_method, pg_result, self, plan.ordered_ops)
+          return [:values, layout, raw_rows]
+        end
+
+        string_indices = plan.string_indices
+        string_names = plan.string_names
+        string_codecs = plan.string_codecs
+        str_count = string_indices.length
+        timestamp_indices = plan.timestamp_indices
+        timestamp_names = plan.timestamp_names
+        timestamp_codecs = plan.timestamp_codecs
+        ts_count = timestamp_indices.length
+        date_indices = plan.date_indices
+        date_names = plan.date_names
+        date_codecs = plan.date_codecs
+        date_count = date_indices.length
+        other_ops = plan.other_ops
+        other_count = other_ops.length
+
+        raw_rows = Array.new(ntuples)
+        row_idx = 0
+        pg_result.each_row do |row|
+          post_process_pg_row!(
+            row,
+            string_indices, string_names, string_codecs, str_count,
+            timestamp_indices, timestamp_names, timestamp_codecs, ts_count,
+            date_indices, date_names, date_codecs, date_count,
+            other_ops, other_count
+          )
+          raw_rows[row_idx] = row
+          row_idx += 1
+        end
+        return [:values, layout, raw_rows]
+      end
+
+      hashes = if plan.in_order
+        map_pg_hashes_in_order(pg_result, plan)
+      else
+        ordered_ops = plan.ordered_ops
+        op_count = ordered_ops.length
+        Array.new(ntuples) do |row_idx|
+          hash = {}
+          i = 0
+          while i < op_count
+            op = ordered_ops[i]
+            val = pg_result.getvalue(row_idx, op.index)
+            hash[op.name] = decode_pg_value(val, op)
+            i += 1
+          end
+          hash.freeze
+        end.freeze
+      end
+      [:hashes, plan.members, hashes]
+    end
+
+    def map_pg_hashes(pg_result)
+      unless defined?(::PG::Result) && pg_result.instance_of?(::PG::Result) && !pg_result.instance_variable_get(:@vr_wire_encoding)
+        return map(RowMapper.extract_fallback_result(pg_result)).map(&:to_h).freeze
+      end
+
+      plan = resolve_pg_plan(pg_result)
+      ntuples = pg_result.ntuples
+      return EMPTY_ROWS if ntuples.zero?
+
+      pg_result.type_map = plan.type_map
+      if plan.in_order
+        map_pg_hashes_in_order(pg_result, plan)
+      else
+        ordered_ops = plan.ordered_ops
+        op_count = ordered_ops.length
+        Array.new(ntuples) do |row_idx|
+          hash = {}
+          i = 0
+          while i < op_count
+            op = ordered_ops[i]
+            val = pg_result.getvalue(row_idx, op.index)
+            hash[op.name] = decode_pg_value(val, op)
+            i += 1
+          end
+          hash.freeze
+        end.freeze
       end
     end
 
@@ -389,10 +613,13 @@ module ValueRecord
       end
 
       type_map_entry = PgTypeMap.for_registry(@registry)
+      string_indices = []
       string_names = []
       string_codecs = []
+      timestamp_indices = []
       timestamp_names = []
       timestamp_codecs = []
+      date_indices = []
       date_names = []
       date_codecs = []
       other_ops = []
@@ -418,12 +645,15 @@ module ValueRecord
         ordered_ops << op
         case kind
         when :string
+          string_indices << idx
           string_names << name
           string_codecs << codec
         when :timestamp
+          timestamp_indices << idx
           timestamp_names << name
           timestamp_codecs << codec
         when :date
+          date_indices << idx
           date_names << name
           date_codecs << codec
         when :ruby, :model_override
@@ -436,8 +666,12 @@ module ValueRecord
       else
         names
       end
+      record_layout = record ? @model.send(:layout_for_members, members) : nil
+      pg_hydrator = (record && record_layout&.all_simple_ivars) ? @model.send(:compile_pg_hydrator_for, record_layout, ordered_ops) : nil
       PgReadPlan.new(
         record:,
+        record_layout:,
+        pg_hydrator:,
         nfields:,
         result_field_names: raw_names,
         result_field_oids: oids,
@@ -447,10 +681,13 @@ module ValueRecord
         in_order: selected == names,
         names:,
         members:,
+        string_indices: string_indices.freeze,
         string_names: string_names.freeze,
         string_codecs: string_codecs.freeze,
+        timestamp_indices: timestamp_indices.freeze,
         timestamp_names: timestamp_names.freeze,
         timestamp_codecs: timestamp_codecs.freeze,
+        date_indices: date_indices.freeze,
         date_names: date_names.freeze,
         date_codecs: date_codecs.freeze,
         other_ops: other_ops.freeze,
@@ -458,7 +695,7 @@ module ValueRecord
       )
     end
 
-    def map_pg_in_order(pg_result, plan, persisted)
+    def map_pg_hashes_in_order(pg_result, plan)
       pg_result.field_name_type = :symbol
       string_names = plan.string_names
       string_codecs = plan.string_codecs
@@ -471,76 +708,198 @@ module ValueRecord
       date_count = date_names.length
       other_ops = plan.other_ops
       other_count = other_ops.length
+
+      rows = Array.new(pg_result.ntuples)
+      row_idx = 0
+      pg_result.each do |hash|
+        post_process_pg_hash!(hash, string_names, string_codecs, str_count, timestamp_names, timestamp_codecs, ts_count, date_names, date_codecs, date_count, other_ops, other_count)
+        rows[row_idx] = hash.freeze
+        row_idx += 1
+      end
+      rows.freeze
+    end
+
+    def post_process_pg_hash!(hash, string_names, string_codecs, str_count, timestamp_names, timestamp_codecs, ts_count, date_names, date_codecs, date_count, other_ops, other_count)
+      i = 0
+      while i < str_count
+        col = string_names[i]
+        val = hash[col]
+        unless val.nil?
+          if val.encoding.equal?(Encoding::UTF_8) && val.valid_encoding? && !val.include?("\0")
+            val.freeze
+          else
+            hash[col] = string_codecs[i].deserialize(val, field: col)
+          end
+        end
+        i += 1
+      end
+
+      i = 0
+      while i < ts_count
+        col = timestamp_names[i]
+        val = hash[col]
+        unless val.nil?
+          if val.instance_of?(Time)
+            utc = val.utc
+            hash[col] = if utc.year.between?(-4712, 294_276)
+              utc.freeze
+            else
+              timestamp_codecs[i].cast(utc, field: col)
+            end
+          else
+            hash[col] = decode_temporal(val, timestamp_codecs[i], col)
+          end
+        end
+        i += 1
+      end
+
+      i = 0
+      while i < date_count
+        col = date_names[i]
+        val = hash[col]
+        unless val.nil?
+          hash[col] = if val.instance_of?(::Date)
+            if val.start == ::Date::GREGORIAN && val.year.between?(-4712, 5_874_897)
+              val.freeze
+            else
+              date_codecs[i].cast(val, field: col)
+            end
+          else
+            decode_temporal(val, date_codecs[i], col)
+          end
+        end
+        i += 1
+      end
+
+      i = 0
+      while i < other_count
+        op = other_ops[i]
+        hash[op.name] = decode_pg_value(hash[op.name], op)
+        i += 1
+      end
+    end
+
+    def post_process_pg_row!(row, string_indices, string_names, string_codecs, str_count, timestamp_indices, timestamp_names, timestamp_codecs, ts_count, date_indices, date_names, date_codecs, date_count, other_ops, other_count)
+      i = 0
+      while i < str_count
+        idx = string_indices[i]
+        val = row[idx]
+        unless val.nil?
+          if val.encoding.equal?(Encoding::UTF_8) && val.valid_encoding? && !val.include?("\0")
+            val.freeze
+          else
+            row[idx] = string_codecs[i].deserialize(val, field: string_names[i])
+          end
+        end
+        i += 1
+      end
+
+      i = 0
+      while i < ts_count
+        idx = timestamp_indices[i]
+        val = row[idx]
+        unless val.nil?
+          if val.instance_of?(Time)
+            utc = val.utc
+            row[idx] = if utc.year.between?(-4712, 294_276)
+              utc.freeze
+            else
+              timestamp_codecs[i].cast(utc, field: timestamp_names[i])
+            end
+          else
+            row[idx] = decode_temporal(val, timestamp_codecs[i], timestamp_names[i])
+          end
+        end
+        i += 1
+      end
+
+      i = 0
+      while i < date_count
+        idx = date_indices[i]
+        val = row[idx]
+        unless val.nil?
+          row[idx] = if val.instance_of?(::Date)
+            if val.start == ::Date::GREGORIAN && val.year.between?(-4712, 5_874_897)
+              val.freeze
+            else
+              date_codecs[i].cast(val, field: date_names[i])
+            end
+          else
+            decode_temporal(val, date_codecs[i], date_names[i])
+          end
+        end
+        i += 1
+      end
+
+      i = 0
+      while i < other_count
+        op = other_ops[i]
+        row[op.index] = decode_pg_value(row[op.index], op)
+        i += 1
+      end
+    end
+
+    def map_pg_in_order(pg_result, plan, persisted)
       is_record = plan.record
+      if is_record && (layout = plan.record_layout) && layout.all_simple_ivars
+        string_indices = plan.string_indices
+        string_names = plan.string_names
+        string_codecs = plan.string_codecs
+        str_count = string_indices.length
+        timestamp_indices = plan.timestamp_indices
+        timestamp_names = plan.timestamp_names
+        timestamp_codecs = plan.timestamp_codecs
+        ts_count = timestamp_indices.length
+        date_indices = plan.date_indices
+        date_names = plan.date_names
+        date_codecs = plan.date_codecs
+        date_count = date_indices.length
+        other_ops = plan.other_ops
+        other_count = other_ops.length
+        init_method = layout.init_method
+        model = @model
+
+        rows = Array.new(pg_result.ntuples)
+        row_idx = 0
+        pg_result.each_row do |row|
+          post_process_pg_row!(
+            row,
+            string_indices, string_names, string_codecs, str_count,
+            timestamp_indices, timestamp_names, timestamp_codecs, ts_count,
+            date_indices, date_names, date_codecs, date_count,
+            other_ops, other_count
+          )
+          rec = model.allocate
+          rec.send(init_method, row, layout, persisted, EMPTY_ASSOCIATIONS)
+          rows[row_idx] = rec
+          row_idx += 1
+        end
+        return rows.freeze
+      end
+
+      pg_result.field_name_type = :symbol
+      string_names = plan.string_names
+      string_codecs = plan.string_codecs
+      str_count = string_names.length
+      timestamp_names = plan.timestamp_names
+      timestamp_codecs = plan.timestamp_codecs
+      ts_count = timestamp_names.length
+      date_names = plan.date_names
+      date_codecs = plan.date_codecs
+      date_count = date_names.length
+      other_ops = plan.other_ops
+      other_count = other_ops.length
       members = plan.members
       model = @model
 
       rows = Array.new(pg_result.ntuples)
       row_idx = 0
       pg_result.each do |hash|
-        i = 0
-        while i < str_count
-          col = string_names[i]
-          val = hash[col]
-          unless val.nil?
-            if val.encoding.equal?(Encoding::UTF_8) && val.valid_encoding? && !val.include?("\0")
-              val.freeze
-            else
-              hash[col] = string_codecs[i].deserialize(val, field: col)
-            end
-          end
-          i += 1
-        end
-
-        i = 0
-        while i < ts_count
-          col = timestamp_names[i]
-          val = hash[col]
-          unless val.nil?
-            if val.instance_of?(Time)
-              utc = val.utc
-              hash[col] = if utc.year.between?(-4712, 294_276)
-                utc.freeze
-              else
-                timestamp_codecs[i].cast(utc, field: col)
-              end
-            else
-              hash[col] = decode_temporal(val, timestamp_codecs[i], col)
-            end
-          end
-          i += 1
-        end
-
-        i = 0
-        while i < date_count
-          col = date_names[i]
-          val = hash[col]
-          unless val.nil?
-            hash[col] = if val.instance_of?(::Date)
-              if val.start == ::Date::GREGORIAN && val.year.between?(-4712, 5_874_897)
-                val.freeze
-              else
-                date_codecs[i].cast(val, field: col)
-              end
-            else
-              decode_temporal(val, date_codecs[i], col)
-            end
-          end
-          i += 1
-        end
-
-        i = 0
-        while i < other_count
-          op = other_ops[i]
-          hash[op.name] = decode_pg_value(hash[op.name], op)
-          i += 1
-        end
+        post_process_pg_hash!(hash, string_names, string_codecs, str_count, timestamp_names, timestamp_codecs, ts_count, date_names, date_codecs, date_count, other_ops, other_count)
 
         hash.freeze
         instance = if is_record
-          rec = model.allocate
-          rec.send(:initialize_trusted_fast, hash, persisted, members)
-          rec
+          model.send(:hydrate_trusted, hash, persisted:, members:)
         else
           proj = Projection.allocate
           proj.send(:initialize_trusted, hash, members)
@@ -556,6 +915,23 @@ module ValueRecord
       ordered_ops = plan.ordered_ops
       op_count = ordered_ops.length
       is_record = plan.record
+      if is_record && (layout = plan.record_layout) && layout.all_simple_ivars
+        init_method = layout.init_method
+        model = @model
+        return Array.new(ntuples) do |row_idx|
+          values = Array.new(op_count)
+          i = 0
+          while i < op_count
+            op = ordered_ops[i]
+            values[i] = decode_pg_value(pg_result.getvalue(row_idx, op.index), op)
+            i += 1
+          end
+          rec = model.allocate
+          rec.send(init_method, values, layout, persisted, EMPTY_ASSOCIATIONS)
+          rec
+        end.freeze
+      end
+
       members = plan.members
       model = @model
 

@@ -25,20 +25,42 @@ module ValueRecord
         columns = {}
         attributes = {}
         nil_equalities = {}
+        nil_inequalities = {}
+        asc_orders = {}
+        desc_orders = {}
         table_metadata.columns.each do |column|
-          columns[column.name] = column
-          columns[column.name.name] = column
-          attr = table[column.name].freeze
-          attributes[column.name] = attr
-          nil_eq = Arel::Nodes::Equality.new(attr, Arel::Nodes::Casted.new(nil, attr).freeze).freeze
-          nil_equalities[column.name] = nil_eq
-          nil_equalities[column.name.name] = nil_eq
+          col_sym = column.name
+          col_str = col_sym.name
+          columns[col_sym] = column
+          columns[col_str] = column
+          attr = table[col_sym].freeze
+          attributes[col_sym] = attr
+          casted_nil = Arel::Nodes::Casted.new(nil, attr).freeze
+          nil_eq = Arel::Nodes::Equality.new(attr, casted_nil).freeze
+          nil_neq = Arel::Nodes::NotEqual.new(attr, casted_nil).freeze
+          nil_equalities[col_sym] = nil_eq
+          nil_equalities[col_str] = nil_eq
+          nil_inequalities[col_sym] = nil_neq
+          nil_inequalities[col_str] = nil_neq
+          asc = Arel::Nodes::Ascending.new(attr).freeze
+          desc = Arel::Nodes::Descending.new(attr).freeze
+          asc_orders[col_sym] = asc
+          asc_orders[col_str] = asc
+          desc_orders[col_sym] = desc
+          desc_orders[col_str] = desc
         end
         @columns = columns.freeze
         @attributes = attributes.freeze
         @nil_equalities = nil_equalities.freeze
+        @nil_equality_lists = nil_equalities.transform_values { |node| [node].freeze }.freeze
+        @nil_inequalities = nil_inequalities.freeze
+        @asc_orders = asc_orders.freeze
+        @asc_order_lists = asc_orders.transform_values { |node| [node].freeze }.freeze
+        @desc_orders = desc_orders.freeze
         @type_registry = type_registry
         @codecs = {}
+        @bool_equalities = {}
+        @bool_equality_lists = {}
         if type_registry.respond_to?(:for_column)
           table_metadata.columns.each do |column|
             codec = begin
@@ -46,7 +68,16 @@ module ValueRecord
             rescue Types::UnknownTypeError
               nil
             end
-            @codecs[column.name] = codec if codec
+            if codec
+              @codecs[column.name] = codec
+              if codec.instance_of?(Types::BooleanCodec)
+                attr = @attributes[column.name]
+                t_eq = Arel::Nodes::Equality.new(attr, Arel::Nodes::BindParam.new(Arel::BindValue.new(name: column.name, value: true, type: codec)).freeze).freeze
+                f_eq = Arel::Nodes::Equality.new(attr, Arel::Nodes::BindParam.new(Arel::BindValue.new(name: column.name, value: false, type: codec)).freeze).freeze
+                @bool_equalities[column.name] = [f_eq, t_eq].freeze
+                @bool_equality_lists[column.name] = [[f_eq].freeze, [t_eq].freeze].freeze
+              end
+            end
           end
         elsif type_registry.respond_to?(:resolve_or_nil)
           table_metadata.columns.each do |column|
@@ -55,6 +86,8 @@ module ValueRecord
           end
         end
         @codecs.freeze
+        @bool_equalities.freeze
+        @bool_equality_lists.freeze
         @basic_handler = BasicObjectHandler.new(self)
         @array_handler = ArrayHandler.new(self)
         @range_handler = RangeHandler.new(self)
@@ -73,10 +106,33 @@ module ValueRecord
         @handlers.unshift([klass, handler])
       end
 
+      def known_column?(key)
+        @columns.key?(key)
+      end
+
+      def order_node_for(key, direction)
+        (direction == :asc) ? @asc_orders[key] : @desc_orders[key]
+      end
+
+      def asc_order_list_for(key)
+        @asc_order_lists[key]
+      end
+
+      def nil_inequality_for_key(key)
+        @nil_inequalities[key]
+      end
+
       def build_from_hash(attributes)
         if attributes.size == 1
           attributes.each do |key, value|
             column = column_for(key)
+            if !@custom_handlers
+              if value.nil?
+                return @nil_equality_lists[column.name]
+              elsif (value.equal?(true) || value.equal?(false)) && (pair = @bool_equality_lists[column.name])
+                return value ? pair[1] : pair[0]
+              end
+            end
             return [build(@attributes[column.name], value)]
           end
         end
@@ -87,6 +143,13 @@ module ValueRecord
           raise ArgumentError, "Duplicate column #{column.name}" if seen[column.name]
 
           seen[column.name] = true
+          if !@custom_handlers
+            if value.nil?
+              next @nil_equalities[column.name]
+            elsif (value.equal?(true) || value.equal?(false)) && (pair = @bool_equalities[column.name])
+              next value ? pair[1] : pair[0]
+            end
+          end
           build(@attributes[column.name], value)
         end
       end
@@ -114,6 +177,12 @@ module ValueRecord
       end
 
       def build_bind_attribute_with_codec(column_name, value, codec)
+        if Types.trusted_builtin_codec?(codec)
+          cast = codec.cast(value, field: column_name)
+          bind = Arel::BindValue.new(name: column_name, value: cast, type: codec)
+          return Arel::Nodes::BindParam.new(bind).freeze
+        end
+
         cast, bind_type = Types.prepare_bind(codec, value, field: column_name)
         frozen_cast = ValueFreezer.freeze_copy(cast)
         bind = Arel::BindValue.new(name: column_name, value: frozen_cast, type: bind_type)

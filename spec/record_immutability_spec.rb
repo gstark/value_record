@@ -250,8 +250,8 @@ RSpec.describe ValueRecord::Record, "immutability" do
   it "shares the initial snapshot's frozen attributes and preserves distinct histories across copies" do
     initial = {"payload" => {tags: [+"first"]}}
     original = model.send(:instantiate_snapshot, initial)
-    baseline = original.instance_variable_get(:@baseline)
-    expect(baseline).to equal(original.to_h)
+    baseline = original.instance_variable_get(:@__vr_baseline)
+    expect(baseline).to equal(original)
 
     changes = {payload: {tags: [+"second"]}}
     edited = model.send(:instantiate_snapshot, changes, baseline: baseline)
@@ -269,7 +269,7 @@ RSpec.describe ValueRecord::Record, "immutability" do
     expect(edited.payload).to eq(tags: ["second"])
     expect(revised).to eq(edited)
     [[original, "first"], [edited, "first"], [revised, "other"]].each do |record, expected|
-      saved = record.instance_variable_get(:@baseline)
+      saved = record.send(:baseline_to_h)
       expect(saved).to eq(payload: {tags: [expected]}).and be_frozen
       expect(saved[:payload]).to be_frozen
       expect(saved[:payload][:tags]).to be_frozen
