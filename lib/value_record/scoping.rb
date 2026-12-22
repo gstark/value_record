@@ -5,6 +5,11 @@ require "value_record/relation"
 
 module ValueRecord
   module Scoping
+    # Kernel puts these private methods on every object. The library never calls them
+    # on a model or a relation, so a scope can use the name.
+    KERNEL_NAMES_FOR_SCOPES = %i[open].freeze
+    private_constant :KERNEL_NAMES_FOR_SCOPES
+
     def relation_class
       return @relation_class if defined?(@relation_class)
 
@@ -93,6 +98,11 @@ module ValueRecord
     end
 
     def scope_conflict?(name)
+      if KERNEL_NAMES_FOR_SCOPES.include?(name)
+        return false if method(name).owner == Kernel
+
+        return !scopes.key?(name) || method(name).owner == singleton_class
+      end
       return true if Relation.method_defined?(name) || Relation.private_method_defined?(name)
       return true if Persistence.method_defined?(name) || Persistence.private_method_defined?(name)
       return false unless respond_to?(name, true)

@@ -278,4 +278,27 @@ RSpec.describe ValueRecord::Scoping do
     expect { child.scope(:active, -> { none }) }.to raise_error(ArgumentError, /active/)
     expect(child.active).to eq(:custom)
   end
+
+  it "permits a scope named open, which Ruby defines privately on every object" do
+    parent = Class.new(ValueRecord::Record) do
+      self.table_name = "users"
+      scope :open, -> { where(active: true) }
+    end
+    child = Class.new(parent) do
+      self.table_name = "users"
+      scope :open, -> { where(active: false) }
+    end
+
+    expect(parent.open).to be_a(ValueRecord::Relation)
+    expect(parent.limit(1).open.to_sql).to include(%("active" = ))
+    expect(child.open).not_to eq(parent.open)
+    expect { parent.scope(:open, -> { all }) }.to raise_error(ArgumentError, /already declared/)
+
+    own_method = Class.new(ValueRecord::Record) do
+      self.table_name = "users"
+      def self.open = :mine
+    end
+    expect { own_method.scope(:open, -> { all }) }.to raise_error(ArgumentError, /conflicts/)
+    expect { own_method.scope(:raise, -> { all }) }.to raise_error(ArgumentError, /conflicts/)
+  end
 end
