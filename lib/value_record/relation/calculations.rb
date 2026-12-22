@@ -702,7 +702,7 @@ module ValueRecord
       end
 
       def build_registry_decoder(codec, name)
-        if Types.trusted_builtin_codec?(codec)
+        if Types.frozen_codec?(codec)
           ->(raw) { codec.deserialize(raw, field: name) }
         else
           ->(raw) { ValueFreezer.freeze_copy(Types.call_codec_method(codec, :deserialize, raw, field: name)) }

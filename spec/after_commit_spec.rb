@@ -6,7 +6,7 @@ require "value_record"
 
 RSpec.describe "Adapter after_commit" do
   let(:adapter) do
-    ValueRecord::Adapter.from_config({dbname: ENV.fetch("VALUE_RECORD_TEST_DB"), pool_size: 1, checkout_timeout: 1},
+    ValueRecord::Adapter.from_config({dbname: ENV.fetch("VALUE_RECORD_TEST_DB", "value_record_test"), pool_size: 1, checkout_timeout: 1},
       connector: ->(_) { TestSupport::TestDatabase.connect })
   end
   let(:events) { [] }
@@ -159,7 +159,7 @@ RSpec.describe "Adapter after_commit" do
     adapter.transaction do
       adapter.after_commit { events << :outer }
       Fiber.new { adapter.after_commit { events << :fiber } }.resume
-      other = ValueRecord::Adapter.from_config({dbname: ENV.fetch("VALUE_RECORD_TEST_DB")})
+      other = ValueRecord::Adapter.from_config({dbname: ENV.fetch("VALUE_RECORD_TEST_DB", "value_record_test")})
       other.after_commit { events << :other }
       expect(events).to eq([:fiber, :other])
     ensure

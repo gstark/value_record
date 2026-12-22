@@ -247,7 +247,7 @@ module ValueRecord
       end
 
       def build_caster(key, codec)
-        trusted = defined?(Types) && Types.respond_to?(:trusted_builtin_codec?) && Types.trusted_builtin_codec?(codec)
+        trusted = defined?(Types) && Types.respond_to?(:frozen_codec?) && Types.frozen_codec?(codec)
         accepts_field = trusted || codec_accepts_field_keyword?(codec)
         Caster.new(key: key, codec: codec, accepts_field_keyword: accepts_field, trusted_frozen: trusted)
       end

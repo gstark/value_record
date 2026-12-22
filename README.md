@@ -207,6 +207,12 @@ codec.serialize(Time.new(2026, 1, 1, 9, 30, 0, "+05:30")) # => "09:30:00.000000"
 codec.serialize(codec.deserialize("24:00:00")) # => "24:00:00"
 ```
 
+### Custom codecs and frozen values
+
+The library copies and freezes each value of a custom codec. A codec whose `cast` and `deserialize`
+return deeply frozen values can define `returns_frozen_values?` as `true`. The library then keeps the
+value without a copy, which matters for large JSON documents.
+
 ## Projections, scalar readers, aggregates, and batching
 
 ### Partial selects and `ValueRecord::Projection`

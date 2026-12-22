@@ -161,6 +161,12 @@ module ValueRecord
       DEFAULT_REGISTRY
     end
 
+    # A custom codec can define returns_frozen_values? to promise deeply frozen
+    # results from cast and deserialize. The library then skips its own copy.
+    def self.frozen_codec?(codec)
+      trusted_builtin_codec?(codec) || (codec.respond_to?(:returns_frozen_values?) && codec.returns_frozen_values?)
+    end
+
     def self.trusted_builtin_codec?(codec)
       return false unless BUILTIN_CODEC_CLASSES.key?(codec.class)
       return BUILTIN_CODEC_CLASSES.key?(codec.element_codec.class) if codec.instance_of?(ArrayCodec)
@@ -200,7 +206,7 @@ module ValueRecord
     end
 
     def self.prepare_bind(codec, value, field:)
-      if trusted_builtin_codec?(codec)
+      if frozen_codec?(codec)
         return [codec.cast(value, field:), codec]
       end
       if codec.instance_of?(CastOverrideCodec)

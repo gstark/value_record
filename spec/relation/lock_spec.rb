@@ -6,7 +6,7 @@ require "value_record"
 
 RSpec.describe "Relation row locks" do
   let(:adapter) do
-    ValueRecord::Adapter.from_config({dbname: ENV.fetch("VALUE_RECORD_TEST_DB"), pool_size: 2},
+    ValueRecord::Adapter.from_config({dbname: ENV.fetch("VALUE_RECORD_TEST_DB", "value_record_test"), pool_size: 2},
       connector: ->(_) { TestSupport::TestDatabase.connect })
   end
   let(:model) do

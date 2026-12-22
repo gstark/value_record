@@ -303,7 +303,7 @@ module ValueRecord
       if codec.instance_of?(Types::TimestampTzCodec) || codec.instance_of?(Types::DateCodec)
         return decode_temporal(value, codec, name)
       end
-      return codec.deserialize(value, field: name) if Types.trusted_builtin_codec?(codec)
+      return codec.deserialize(value, field: name) if Types.frozen_codec?(codec)
 
       ValueFreezer.freeze_copy(Types.call_codec_method(codec, :deserialize, value, field: name))
     end
@@ -413,7 +413,7 @@ module ValueRecord
         override = column_override(name, oid)
 
         kind = (override && !override.equal?(codec)) ? :model_override : base_kind
-        trusted = kind != :model_override && (kind != :ruby || Types.trusted_builtin_codec?(codec))
+        trusted = kind != :model_override && (kind != :ruby || Types.frozen_codec?(codec))
         op = PostOp.new(kind:, name:, index: idx, codec:, trusted_frozen: trusted, base_kind:)
         ordered_ops << op
         case kind

@@ -43,7 +43,9 @@ module ValueRecord
         end
       end
 
-      private_constant :MAX_DEPTH, :DESERIALIZE_MAX_DEPTH, :FIXED_POINT_EXPONENT_LIMIT, :DecimalParser
+      # An escaped NUL, but not the text of a backslash followed by u0000.
+      ESCAPED_NUL = /(?<!\\)(?:\\\\)*\\u0000/
+      private_constant :ESCAPED_NUL, :MAX_DEPTH, :DESERIALIZE_MAX_DEPTH, :FIXED_POINT_EXPONENT_LIMIT, :DecimalParser
 
       def initialize(type_name = :jsonb)
         super
@@ -72,16 +74,7 @@ module ValueRecord
         return cast(value, field:) unless value.is_a?(String)
 
         parsed = parse_json(value, field:)
-        return JSON_NULL if parsed.nil?
-
-        normalize_value(
-          parsed,
-          field:,
-          visiting: {}.compare_by_identity,
-          memo: {}.compare_by_identity,
-          depth: 0,
-          max_depth: DESERIALIZE_MAX_DEPTH
-        )
+        parsed.nil? ? JSON_NULL : parsed
       end
 
       private
@@ -89,8 +82,9 @@ module ValueRecord
       def parse_json(value, field:)
         text = value.encode(Encoding::UTF_8)
         raise CastError.new(type_name:, field:) unless text.valid_encoding?
+        raise CastError.new(type_name:, field:) if type_name == :jsonb && ESCAPED_NUL.match?(text)
 
-        JSON.parse(text, decimal_class: DecimalParser, max_nesting: DESERIALIZE_MAX_DEPTH, allow_duplicate_key: true)
+        JSON.parse(text, freeze: true, decimal_class: DecimalParser, max_nesting: DESERIALIZE_MAX_DEPTH, allow_duplicate_key: true)
       rescue JSON::JSONError, EncodingError, ArgumentError, ::RangeError
         # Parser exceptions can echo raw JSON payloads.
         raise CastError.new(type_name:, field:), cause: nil
