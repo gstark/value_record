@@ -379,6 +379,7 @@ end
 ### Bulk writes
 
 - `update_all` and `delete_all` require a `WHERE` filter by default. To intentionally affect every row in a table, pass `allow_unfiltered: true`. Relations with `joins`, `limit`, `offset`, `order`, `distinct`, `select`, `group`, `having`, or `lock` raise `ArgumentError` with zero SQL.
+- `update_all` also takes a `ValueRecord::SqlExpression` as a value, such as `update_all(hits: ValueRecord::SqlExpression.new("hits + ?", 1))`. PostgreSQL computes it from the stored row, so two updates at once both count.
 - `insert_all` skips unique-constraint conflicts (`ON CONFLICT DO NOTHING`); `insert_all!` raises on conflict and rolls back multi-batch inserts.
 - `upsert_all(rows, unique_by: ...)` updates writable columns on conflict with an explicit unique constraint or index, preserves `created_at`, and increments `lock_version` when present.
 - `insert_all`, `insert_all!`, and `upsert_all` return a frozen `ValueRecord::BulkInsertResult` (`inserted_count` / `count`, `rows`, `empty?`).

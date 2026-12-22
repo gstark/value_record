@@ -55,7 +55,7 @@ module ValueRecord
 
       def compile_update(table:, assignments:, where: nil, returning: nil, types: EMPTY_TYPES)
         Nodes::UpdateStatement.validate_assignments!(assignments)
-        if simple_table?(table) && (where.nil? || where.is_a?(Hash))
+        if simple_table?(table) && (where.nil? || where.is_a?(Hash)) && assignments.none? { |_, value| value.is_a?(Nodes::BoundSqlLiteral) }
           return compile_direct_update(table, assignments, where, returning, types)
         end
 
@@ -275,6 +275,8 @@ module ValueRecord
       def bound_fields(table, fields, types)
         fields.map do |column, value|
           name = column.is_a?(Symbol) ? column.name : column.to_s
+          next [table[name], value] if value.is_a?(Nodes::BoundSqlLiteral)
+
           bind = BindValue.wrap(value, name: name, type: types[name.to_sym])
           [table[name], Nodes::BindParam.new(bind)]
         end

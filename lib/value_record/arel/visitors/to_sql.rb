@@ -406,6 +406,8 @@ module ValueRecord
 
         def visit_Arel_Nodes_Assignment(o, collector)
           visit(o.left, collector) << " = "
+          return visit(o.right, collector) if o.right.is_a?(Nodes::BoundSqlLiteral)
+
           visit_write_value(o.right, collector)
         end
 

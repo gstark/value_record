@@ -10,6 +10,9 @@ module ValueRecord
       # A positional Hash contains only assignments, including any column
       # named allow_unfiltered. Only the keyword option permits a full-table write.
       #
+      # update_all also takes a SqlExpression as a value, for an update that must
+      # compute from the stored row in one statement.
+      #
       # Bulk writes have no snapshot to check. update_all neither increments the
       # version nor touches timestamps automatically. With optimistic locking
       # enabled, the configured locking column cannot be assigned explicitly.
@@ -50,6 +53,8 @@ module ValueRecord
           if column.identity == :always
             raise ArgumentError, "Cannot update GENERATED ALWAYS AS IDENTITY column #{name.inspect}"
           end
+
+          next [name, value] if value.is_a?(Arel::Nodes::BoundSqlLiteral)
 
           codec = Types.codec_for_model_column(model, column, @executor.type_registry)
           cast, bind_type = Types.prepare_bind(codec, value, field: name)
