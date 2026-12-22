@@ -158,7 +158,7 @@ module ValueRecord
       end
 
       def first(limit = nil)
-        if limit.nil? && !explicitly_keyless_model? && point_template_eligible?
+        if limit.nil? && !implicit_order_column && !explicitly_keyless_model? && point_template_eligible?
           record = @executor.execute_first(self)
           raise_missing_primary_key! if record.equal?(:missing_pk)
           return record
@@ -434,8 +434,18 @@ module ValueRecord
       def ordered_for_finder
         return self unless order_values.empty?
 
-        pk = resolve_primary_key!
-        order(pk => :asc)
+        order(finder_order_columns.to_h { |column| [column, :asc] })
+      end
+
+      def implicit_order_column
+        @model.implicit_order_column if @model.respond_to?(:implicit_order_column)
+      end
+
+      def finder_order_columns
+        column = implicit_order_column
+        return [resolve_primary_key!] unless column
+
+        [column, resolve_primary_key].compact.uniq
       end
 
       def capped_limit(count)

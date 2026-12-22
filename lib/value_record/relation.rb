@@ -17,6 +17,23 @@ module ValueRecord
     SAFE_IDENTIFIER = /\A[[:alpha:]_][[:alnum:]_$]*\z/
     private_constant :SAFE_IDENTIFIER
 
+    module LockClause
+      IDENTIFIER = "[[:alpha:]_][[:alnum:]_$]*"
+      GRAMMAR = /\AFOR\s+(?:UPDATE|NO\s+KEY\s+UPDATE|SHARE|KEY\s+SHARE)(?:\s+OF\s+#{IDENTIFIER}(?:\s*,\s*#{IDENTIFIER})*)?(?:\s+(?:NOWAIT|SKIP\s+LOCKED))?\z/i
+      private_constant :IDENTIFIER, :GRAMMAR
+
+      def self.normalize(value)
+        return nil if value.nil? || value.equal?(false)
+        return "FOR UPDATE" if value.equal?(true)
+        unless value.instance_of?(String) && GRAMMAR.match?(value)
+          raise ArgumentError, "invalid lock clause"
+        end
+
+        value.dup.freeze
+      end
+    end
+    private_constant :LockClause
+
     module EagerLoadSpec
       extend AssociationLookup
 
@@ -396,6 +413,7 @@ module ValueRecord
         limit_value
         offset_value
         distinct_value
+        lock_value
         null_relation
       ].freeze
       private_constant :MEMBERS
@@ -432,6 +450,7 @@ module ValueRecord
         having_clause: WhereClause.empty,
         offset_value: nil,
         distinct_value: nil,
+        lock_value: nil,
         null_relation: false
       )
         unless where_clause.is_a?(WhereClause)
@@ -473,6 +492,7 @@ module ValueRecord
         @order_values = freeze_node_array(order_values)
         @limit_value = limit_value
         @offset_value = offset_value
+        @lock_value = LockClause.normalize(lock_value)
         @distinct_value = distinct_value
         @null_relation = null_relation
         freeze
@@ -497,6 +517,7 @@ module ValueRecord
           limit_value: changes.fetch(:limit_value, @limit_value),
           offset_value: changes.fetch(:offset_value, @offset_value),
           distinct_value: changes.fetch(:distinct_value, @distinct_value),
+          lock_value: changes.fetch(:lock_value, @lock_value),
           null_relation: changes.fetch(:null_relation, @null_relation)
         )
       end
@@ -544,6 +565,7 @@ module ValueRecord
           limit_value: @limit_value,
           offset_value: @offset_value,
           distinct_value: @distinct_value,
+          lock_value: @lock_value,
           null_relation: @null_relation
         }
       end
@@ -552,7 +574,7 @@ module ValueRecord
         [
           @where_clause, @select_values, @joins_values, @includes_values,
           @preload_values, @group_values, @having_clause, @order_values,
-          @limit_value, @offset_value, @distinct_value, @null_relation
+          @limit_value, @offset_value, @distinct_value, @lock_value, @null_relation
         ]
       end
 
@@ -575,6 +597,7 @@ module ValueRecord
           @limit_value == other.limit_value &&
           @offset_value == other.offset_value &&
           @distinct_value == other.distinct_value &&
+          @lock_value == other.lock_value &&
           @null_relation == other.null_relation
       end
 
@@ -591,6 +614,7 @@ module ValueRecord
           @limit_value.eql?(other.limit_value) &&
           @offset_value.eql?(other.offset_value) &&
           @distinct_value.eql?(other.distinct_value) &&
+          @lock_value.eql?(other.lock_value) &&
           @null_relation.eql?(other.null_relation)
       end
 
@@ -598,7 +622,7 @@ module ValueRecord
         [
           self.class, @where_clause, @select_values, @joins_values,
           @includes_values, @preload_values, @group_values, @having_clause,
-          @order_values, @limit_value, @offset_value, @distinct_value, @null_relation
+          @order_values, @limit_value, @offset_value, @distinct_value, @lock_value, @null_relation
         ].hash
       end
 
@@ -724,6 +748,7 @@ module ValueRecord
     def limit_value = @state.limit_value
     def offset_value = @state.offset_value
     def distinct_value = @state.distinct_value
+    def lock_value = @state.lock_value
     def null_relation? = @state.null_relation
 
     def all
@@ -816,7 +841,7 @@ module ValueRecord
     end
 
     def reverse_order
-      return order(resolve_primary_key! => :desc) if order_values.empty?
+      return order(finder_order_columns.to_h { |column| [column, :desc] }) if order_values.empty?
 
       with_state(@state.replace_order_values(order_values.map { |node| freeze_node(node.reverse) }.freeze))
     end
@@ -833,6 +858,17 @@ module ValueRecord
       raise ArgumentError, "distinct must be true or false" if value.nil?
 
       with_state(@state.with(distinct_value: value))
+    end
+
+    def lock(clause = true)
+      with_state(@state.with(lock_value: clause))
+    end
+
+    def validate_lock!
+      return unless lock_value
+      if distinct_value || !group_values.empty? || !having_clause.empty? || select_values.any? { |node| aggregate_expression?(node) }
+        raise ArgumentError, "locks cannot be combined with distinct, group, having or aggregates"
+      end
     end
 
     def compiled_query
@@ -961,6 +997,7 @@ module ValueRecord
     def with_state(new_state)
       instance = self.class.allocate
       instance.send(:initialize_spawned, @model, @table, new_state, @executor, @predicate_builder)
+      instance.validate_lock!
       instance
     end
 
@@ -1080,6 +1117,9 @@ module ValueRecord
     end
 
     def build_table_predicates(table, conditions, builder)
+      if conditions.values.any? { |value| value.is_a?(Relation) && value.lock_value }
+        raise ArgumentError, "locked relations cannot be used as subqueries"
+      end
       conditions.each_key { |column| validate_query_column(column) }
       if builder.nil?
         conditions.map do |column, value|
@@ -1149,6 +1189,9 @@ module ValueRecord
       when Arel::Nodes::SqlLiteral
         raise ArgumentError, "raw Arel::Nodes::SqlLiteral is not supported in select; use ValueRecord::SqlExpression instead"
       when Symbol, String
+        qualified = qualified_column(item)
+        return qualified if qualified
+
         name = validate_select_identifier(item, role: "column")
         @table[-name].freeze
       when Arel::Nodes::As
@@ -1358,6 +1401,9 @@ module ValueRecord
       when Arel::Nodes::SqlLiteral
         raise ArgumentError, "raw Arel::Nodes::SqlLiteral is not supported in group; use ValueRecord::SqlExpression instead"
       when Symbol, String
+        qualified = qualified_column(item)
+        return qualified if qualified
+
         name = validate_identifier_for(item, clause: "group", role: "column")
         @table[-name].freeze
       when Arel::Attributes::Attribute
@@ -1374,6 +1420,9 @@ module ValueRecord
     end
 
     def build_aliased_column(source, alias_name)
+      qualified = qualified_column(source)
+      return build_aliased_node(qualified, alias_name) if qualified
+
       source_name = validate_select_identifier(source, role: "column")
       build_aliased_node(@table[-source_name].freeze, alias_name)
     end
@@ -1404,6 +1453,17 @@ module ValueRecord
       name
     end
 
+    def qualified_column(value)
+      return unless value.instance_of?(String) && value.include?(".")
+
+      parts = value.split(".", -1)
+      unless parts.size == 2 && parts.all? { |part| SAFE_IDENTIFIER.match?(part) }
+        raise ArgumentError, "invalid qualified column"
+      end
+
+      freeze_node(Arel::Table.new(parts.first)[parts.last])
+    end
+
     def build_order_nodes(args, kwargs)
       return build_hash_order_nodes(kwargs) if args.empty? && !kwargs.empty?
 
@@ -1413,6 +1473,13 @@ module ValueRecord
         case arg
         when Symbol
           nodes << build_order_node(arg, :asc)
+        when String
+          attribute = qualified_column(arg)
+          raise ArgumentError, "order strings must be qualified columns" unless attribute
+
+          nodes << freeze_node(attribute.asc)
+        when Arel::Nodes::BoundSqlLiteral
+          nodes << freeze_node(arg.asc)
         when Hash
           nodes.concat(build_hash_order_nodes(arg))
         when Arel::Nodes::Ordering
@@ -1440,6 +1507,8 @@ module ValueRecord
       end
 
       case node.expr
+      when Arel::Nodes::BoundSqlLiteral
+        nil
       when Arel::Attributes::Attribute
         validate_expression_attribute(node.expr, clause: "order", allow_star: false)
       when Arel::Nodes::Function
@@ -1459,9 +1528,12 @@ module ValueRecord
     end
 
     def build_order_node(column, direction)
-      column_name = validate_query_column(column)
+      attribute = qualified_column(column)
+      unless attribute
+        column_name = validate_query_column(column)
+        attribute = @table[column_name.frozen? ? column_name : -column_name].freeze
+      end
       normalized_direction = validate_order_direction(direction)
-      attribute = @table[column_name.frozen? ? column_name : -column_name].freeze
 
       if normalized_direction == :asc
         Arel::Nodes::Ascending.new(attribute).freeze

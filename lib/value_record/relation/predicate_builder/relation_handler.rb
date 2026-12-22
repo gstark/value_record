@@ -10,6 +10,8 @@ module ValueRecord
     class PredicateBuilder
       class RelationHandler
         def call(attribute, relation)
+          raise ArgumentError, "locked relations cannot be used as subqueries" if relation.lock_value
+
           manager = Executor.build_select_manager(relation)
           manager.projections = [projection(relation)]
           attribute.in(manager)

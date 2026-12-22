@@ -84,6 +84,7 @@ module ValueRecord
 
       def bulk_predicate(allow_unfiltered)
         unsupported = []
+        unsupported << :lock if lock_value
         unsupported << :joins unless joins_values.empty?
         unsupported << :limit unless limit_value.nil?
         unsupported << :offset unless offset_value.nil?

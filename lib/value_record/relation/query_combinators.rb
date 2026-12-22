@@ -15,11 +15,13 @@ module ValueRecord
         group: :group_values,
         having: :having_clause,
         order: :order_values,
+        lock: :lock_value,
         limit: :limit_value,
         offset: :offset_value,
         distinct: :distinct_value
       }.freeze
       STRUCTURAL_CLAUSES = {
+        lock: :lock_value,
         limit: :limit_value,
         order: :order_values,
         select: :select_values,
@@ -86,6 +88,7 @@ module ValueRecord
             group_values: merged_groups,
             having_clause: merged_having,
             order_values: merged_orders,
+            lock_value: incoming.lock_value || lock_value,
             limit_value: incoming.limit_value || limit_value,
             offset_value: incoming.offset_value || offset_value,
             distinct_value: incoming.distinct_value.nil? ? distinct_value : incoming.distinct_value,

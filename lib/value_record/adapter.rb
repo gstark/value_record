@@ -15,7 +15,7 @@ module ValueRecord
     RETRYABLE_PREPARED_CATEGORIES = %i[select schema].freeze
     SELECT_SQL_PATTERN = /\A\s*SELECT\b/i
     Transaction = Struct.new(:rollback_only, :savepoint_count, :connection, :pid, :thread, :search_path_touched,
-      :backend_pid, :schema_cache_entries)
+      :backend_pid, :schema_cache_entries, :after_commit_blocks)
     TxMarker = Data.define(:frame_ref, :provider_id, :poisoned)
     private_constant :TxMarker
     SAVEPOINT_MUTEX = Mutex.new
@@ -289,6 +289,17 @@ module ValueRecord
       transaction_stack
     end
 
+    def after_commit(&block)
+      raise ArgumentError, "A block is required" unless block
+
+      if (stack = transaction_stack)
+        (stack.last.after_commit_blocks ||= []) << block
+      else
+        block.call
+      end
+      nil
+    end
+
     # Joined blocks share a rollback decision. A joined Rollback returns nil
     # immediately, but the enclosing transaction rolls back when it exits.
     def transaction(requires_new: false, isolation: nil, &block)
@@ -306,7 +317,8 @@ module ValueRecord
         return run_transaction(stack, connection: conn, savepoint: next_savepoint_name(conn), &block)
       end
 
-      with_connection do |connection|
+      committed_blocks = []
+      value = with_connection do |connection|
         external_tx = external_transaction_active?(connection)
         if external_tx && isolation
           raise TransactionError, "Cannot change isolation in a nested transaction"
@@ -320,11 +332,13 @@ module ValueRecord
         begin
           reset_savepoint_counter(connection) unless external_tx
           savepoint = external_tx ? next_savepoint_name(connection) : nil
-          run_transaction(stack, connection:, savepoint:, isolation: (external_tx ? nil : isolation), &block)
+          run_transaction(stack, connection:, savepoint:, isolation: (external_tx ? nil : isolation), committed_blocks:, &block)
         ensure
           @tx_mutex.synchronize { @tx_stacks.delete(Fiber.current) }
         end
       end
+      run_after_commit_blocks(committed_blocks)
+      value
     end
 
     def subscribe(subscriber = nil, &block)
@@ -616,7 +630,17 @@ module ValueRecord
       frame.rollback_only = true unless completed
     end
 
-    def run_transaction(stack, connection:, savepoint: nil, isolation: nil)
+    def run_after_commit_blocks(blocks)
+      first_error = nil
+      blocks.each do |block|
+        block.call
+      rescue Exception => error # standard:disable Lint/RescueException -- Every registered block must run after a successful commit.
+        first_error ||= error
+      end
+      raise first_error if first_error
+    end
+
+    def run_transaction(stack, connection:, savepoint: nil, isolation: nil, committed_blocks: nil)
       tx_pid = Process.pid
       ensure_float_precision(connection) unless savepoint
       started = false
@@ -700,6 +724,10 @@ module ValueRecord
         raise TransactionError, "PostgreSQL transaction was lost before COMMIT"
       end
       merge_savepoint_schema_cache(frame, stack.last) if savepoint && frame.schema_cache_entries
+      if frame.after_commit_blocks
+        destination = stack.last ? (stack.last.after_commit_blocks ||= []) : committed_blocks
+        destination.concat(frame.after_commit_blocks)
+      end
 
       value
     ensure

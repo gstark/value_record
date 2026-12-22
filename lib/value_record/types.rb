@@ -12,6 +12,7 @@ require "value_record/types/json_codec"
 require "value_record/types/registry"
 require "value_record/types/text_codec"
 require "value_record/types/timestamp_tz_codec"
+require "value_record/types/time_of_day_codec"
 require "value_record/types/uuid_codec"
 require "value_record/value_freezer"
 
@@ -25,13 +26,14 @@ module ValueRecord
     TEXT_CODEC = TextCodec.new(:text)
     BOOLEAN_CODEC = BooleanCodec.new(:boolean)
     DATE_CODEC = DateCodec.new(:date)
+    TIME_CODEC = TimeOfDayCodec.new(:time)
     TIMESTAMPTZ_CODEC = TimestampTzCodec.new(:timestamptz)
     TIMESTAMP_CODEC = TimestampTzCodec.new(:timestamp)
     UUID_CODEC = UuidCodec.new(:uuid)
     JSON_CODEC = JsonCodec.new(:json)
     JSONB_CODEC = JsonCodec.new(:jsonb)
     private_constant :SMALLINT_CODEC, :INTEGER_CODEC, :BIGINT_CODEC, :DECIMAL_CODEC, :FLOAT_CODEC,
-      :TEXT_CODEC, :BOOLEAN_CODEC, :DATE_CODEC, :TIMESTAMPTZ_CODEC, :TIMESTAMP_CODEC,
+      :TEXT_CODEC, :BOOLEAN_CODEC, :DATE_CODEC, :TIME_CODEC, :TIMESTAMPTZ_CODEC, :TIMESTAMP_CODEC,
       :UUID_CODEC, :JSON_CODEC, :JSONB_CODEC
 
     DEFAULT_REGISTRY = Registry.new
@@ -43,6 +45,7 @@ module ValueRecord
       .register(codec: TEXT_CODEC, type_name: %w[text varchar bpchar char name citext], oid: [25, 1043, 1042, 18, 19])
       .register(codec: BOOLEAN_CODEC, type_name: %w[boolean bool], oid: 16)
       .register(codec: DATE_CODEC, oid: 1082)
+      .register(codec: TIME_CODEC, type_name: ["time", "time without time zone"], oid: 1083)
       .register(codec: TIMESTAMPTZ_CODEC, type_name: ["timestamptz", "timestamp with time zone"], oid: 1184)
       .register(codec: TIMESTAMP_CODEC, type_name: ["timestamp", "timestamp without time zone"], oid: 1114)
       .register(codec: UUID_CODEC, oid: 2950)
@@ -59,6 +62,7 @@ module ValueRecord
       .register(codec: ArrayCodec.new(element_codec: FLOAT_CODEC, type_name: :_float8), oid: 1022)
       .register(codec: ArrayCodec.new(element_codec: DECIMAL_CODEC, type_name: :_numeric), oid: 1231)
       .register(codec: ArrayCodec.new(element_codec: DATE_CODEC, type_name: :_date), oid: 1182)
+      .register(codec: ArrayCodec.new(element_codec: TIME_CODEC, type_name: :_time), oid: 1183)
       .register(codec: ArrayCodec.new(element_codec: TIMESTAMP_CODEC, type_name: :_timestamp), oid: 1115)
       .register(codec: ArrayCodec.new(element_codec: TIMESTAMPTZ_CODEC, type_name: :_timestamptz), oid: 1185)
       .register(codec: ArrayCodec.new(element_codec: UUID_CODEC, type_name: :_uuid), oid: 2951)
@@ -75,6 +79,7 @@ module ValueRecord
       JsonCodec => true,
       TextCodec => true,
       TimestampTzCodec => true,
+      TimeOfDayCodec => true,
       UuidCodec => true
     }.freeze
     private_constant :BUILTIN_CODEC_CLASSES

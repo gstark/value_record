@@ -33,6 +33,20 @@ module ValueRecord
       end
     end
 
+    def implicit_order_column
+      return @implicit_order_column if defined?(@implicit_order_column)
+      return superclass.implicit_order_column if respond_to?(:superclass) && superclass.respond_to?(:implicit_order_column)
+
+      nil
+    end
+
+    def implicit_order_column=(value)
+      valid = value.nil? || ((value.is_a?(Symbol) || value.instance_of?(String)) && ColumnName.valid?(value.to_s))
+      raise ArgumentError, "implicit_order_column must be a valid column name or nil" unless valid
+
+      @implicit_order_column = value&.to_sym
+    end
+
     def schema_cache
       return @schema_cache if defined?(@schema_cache) && !@schema_cache.nil?
 
@@ -271,6 +285,7 @@ module ValueRecord
     def limit(value) = all.limit(value)
     def offset(value) = all.offset(value)
     def distinct(value = true) = all.distinct(value)
+    def lock(clause = true) = all.lock(clause)
     def find(*ids) = all.find(*ids)
     def find_each(...) = all.find_each(...)
     def find_in_batches(...) = all.find_in_batches(...)

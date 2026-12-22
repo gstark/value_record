@@ -10,7 +10,7 @@ Runtime dependencies are `pg` (`>= 1.5, < 2.0`) and `bigdecimal`. ValueRecord ha
 - **Composable, lazy relations.** `ValueRecord::Relation` objects are deeply frozen and reusable. Building a relation runs zero SQL until you materialize rows, read scalars, compute an aggregate, or execute a bulk write.
 - **Explicit associations.** `preload` and `includes` load associations in batched queries and attach frozen values to each snapshot. Reading an unloaded association raises `ValueRecord::Associations::AssociationNotLoadedError` with zero SQL.
 - **Explicit SQL and write boundaries.** Raw SQL strings are rejected in `where`, `select`, and `order` (`ArgumentError`, zero SQL); bound expressions use `ValueRecord::SqlExpression`. Unfiltered `update_all` and `delete_all` require `allow_unfiltered: true`.
-- **No hidden lifecycle magic.** There are no callbacks, model validations, `default_scope`, or implicit timestamp mutations.
+- **No hidden lifecycle magic.** There are no persistence callbacks, model validations, `default_scope`, or implicit timestamp mutations.
 
 ## Installation and requirements
 
@@ -142,7 +142,7 @@ User.none
 
 ### Safe SQL expression boundary
 
-Raw SQL strings passed to `where`, `select`, or `order` raise `ArgumentError` with zero SQL executed. Wrap trusted SQL fragments in `ValueRecord::SqlExpression` and pass all values as positional (`?`) or named (`:name`) binds:
+Raw SQL fragments passed to `where`, `select`, or `order` raise `ArgumentError` with zero SQL executed. Wrap trusted SQL fragments in `ValueRecord::SqlExpression` and pass all values as positional (`?`) or named (`:name`) binds:
 
 ```ruby
 summary_expr = ValueRecord::SqlExpression.new("COALESCE(bio, ?) AS summary", "none")
@@ -151,6 +151,60 @@ User.select(:id, summary_expr).where(active: true).order(:id).to_a
 User.where(
   ValueRecord::SqlExpression.new("LOWER(first_name) = :name", name: "sam")
 ).to_a
+```
+
+### Qualified columns and ordering expressions
+
+`order`, `reorder`, `select`, `reselect`, `pluck`, `pick`, and `group` accept
+`"table.column"`. Each part must be a plain identifier. Both parts are quoted.
+A symbol still names one column. The table can be joined after the clause is built.
+PostgreSQL reports a missing table. Qualified scalar reads use PostgreSQL codecs;
+joined model enums and declared attribute types do not apply.
+
+`order` also accepts a `ValueRecord::SqlExpression`. Its default direction is
+ascending. Use `.asc` or `.desc` to specify the direction. `reverse_order` and
+`last` reverse it. Values remain bound parameters.
+
+```ruby
+User.order("companies.name" => :desc)
+  .joins(:company)
+  .pluck("companies.name", "users.email")
+
+priority = ValueRecord::SqlExpression.new("CASE WHEN first_name = ? THEN 0 ELSE 1 END", "Sam")
+User.order(priority, :id).pluck(:email)
+User.order(priority.desc, :id).first
+```
+
+### Implicit finder order
+
+Set `implicit_order_column` to opt in to a finder order. The setting is inherited
+and defaults to `nil`. A subclass can set it back to `nil`.
+When there is no explicit order, `first`, `last`, their count forms, and
+`reverse_order` use this column followed by the primary key. A model without a
+primary key uses the column alone. `take`, `find`, `find_by`, `to_a`, and keyset
+batches keep their existing behavior.
+
+```ruby
+User.implicit_order_column = :created_at
+User.first(2)
+User.last
+User.implicit_order_column = nil
+```
+
+### PostgreSQL time of day
+
+PostgreSQL `time` (`time without time zone`) and `time[]` decode automatically.
+The codec returns frozen UTC `Time` values on 2000-01-01 with microseconds.
+`24:00:00` returns 2000-01-02 midnight UTC and writes back as `24:00:00`.
+Other `Time` and `DateTime` inputs use their wall-clock fields; the date and zone
+are ignored. Strings accept `HH:MM`, `HH:MM:SS`, and fractional seconds.
+Precision below a microsecond is truncated. `timetz` is unsupported.
+
+```ruby
+codec = ValueRecord::Types.default_registry.resolve!(:time)
+codec.deserialize("09:30:00.123456") # => 2000-01-01 09:30:00.123456 UTC
+codec.serialize(Time.new(2026, 1, 1, 9, 30, 0, "+05:30")) # => "09:30:00.000000"
+codec.serialize(codec.deserialize("24:00:00")) # => "24:00:00"
 ```
 
 ## Projections, scalar readers, aggregates, and batching
@@ -318,7 +372,7 @@ end
 
 ### Bulk writes
 
-- `update_all` and `delete_all` require a `WHERE` filter by default. To intentionally affect every row in a table, pass `allow_unfiltered: true`. Relations with `joins`, `limit`, `offset`, `order`, `distinct`, `select`, `group`, or `having` raise `ArgumentError` with zero SQL.
+- `update_all` and `delete_all` require a `WHERE` filter by default. To intentionally affect every row in a table, pass `allow_unfiltered: true`. Relations with `joins`, `limit`, `offset`, `order`, `distinct`, `select`, `group`, `having`, or `lock` raise `ArgumentError` with zero SQL.
 - `insert_all` skips unique-constraint conflicts (`ON CONFLICT DO NOTHING`); `insert_all!` raises on conflict and rolls back multi-batch inserts.
 - `upsert_all(rows, unique_by: ...)` updates writable columns on conflict with an explicit unique constraint or index, preserves `created_at`, and increments `lock_version` when present.
 - `insert_all`, `insert_all!`, and `upsert_all` return a frozen `ValueRecord::BulkInsertResult` (`inserted_count` / `count`, `rows`, `empty?`).
@@ -352,9 +406,29 @@ User.upsert_all(
 
 See [doc/examples/lifecycle.rb](doc/examples/lifecycle.rb) for a complete single-record write walkthrough.
 
+### Row locks
+
+`Model.lock` and `relation.lock` add `FOR UPDATE`. Pass `false` or `nil` to remove
+it. A string must match `FOR (UPDATE | NO KEY UPDATE | SHARE | KEY SHARE)` with
+optional `OF name[, name...]` and optional `NOWAIT` or `SKIP LOCKED`. Names must
+be plain identifiers. Keywords are case insensitive.
+
+A lock lasts only until its transaction ends. The library does not require an
+open transaction. All relation readers and keyset batches retain the lock.
+With `preload` or `includes`, only the root query is locked. Locks cannot be
+combined with `distinct`, `group`, `having`, aggregates, predicate subqueries,
+`update_all`, or `delete_all`.
+
+```ruby
+adapter.transaction do
+  user = User.lock("FOR UPDATE NOWAIT").find(42)
+  User.update!(user.with(bio: "Reviewed"))
+end
+```
+
 ## Transactions, savepoints, and snapshot semantics
 
-`adapter.transaction` checks out one connection for the thread and shares it across all models using that adapter. Pass `isolation:` (`:read_committed`, `:repeatable_read`, or `:serializable`) on an outer transaction, raise `ValueRecord::Rollback` to roll back cleanly and return `nil`, and use `requires_new: true` inside a transaction for a PostgreSQL savepoint.
+`adapter.transaction` checks out one connection for the fiber and shares it across all models using that adapter. Pass `isolation:` (`:read_committed`, `:repeatable_read`, or `:serializable`) on an outer transaction, raise `ValueRecord::Rollback` to roll back cleanly and return `nil`, and use `requires_new: true` inside a transaction for a PostgreSQL savepoint.
 
 Returned `ValueRecord::Record` and `ValueRecord::BulkInsertResult` objects are immutable snapshots of each statement's result. Rolling back a transaction or savepoint never mutates or invalidates an already-returned Ruby value, and ValueRecord never retries transaction blocks implicitly.
 
@@ -376,6 +450,31 @@ end
 ```
 
 See [doc/transactions_and_snapshots.md](doc/transactions_and_snapshots.md) for joined-transaction rollback rules and connection cleanup details.
+
+### After-commit blocks
+
+`adapter.after_commit` requires a block and returns `nil`. It runs at once outside
+a transaction. Inside a transaction, it runs after the outermost commit on this
+adapter and fiber. A savepoint rollback discards its blocks. An outer rollback,
+failed commit, or lost connection discards all blocks for that transaction.
+
+Blocks run in registration order after transaction state is cleared and the
+connection is returned to the pool. A block can open another transaction.
+If a block raises, the remaining blocks still run and the first error is raised.
+The database work stays committed. The transaction return value stays unchanged
+when all blocks succeed. This is a transaction feature, not a persistence callback.
+
+For a borrowed connection with an existing transaction, blocks run when ValueRecord
+releases its outermost savepoint. The owner has not necessarily committed yet.
+
+```ruby
+completed = []
+adapter.transaction do
+  User.update!(42, bio: "Reviewed")
+  adapter.after_commit { completed << :reviewed }
+end
+completed.first # => :reviewed
+```
 
 ## Query instrumentation
 

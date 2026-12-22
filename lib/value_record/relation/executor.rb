@@ -170,6 +170,7 @@ module ValueRecord
           raise ArgumentError, "relation must be a ValueRecord::Relation"
         end
 
+        relation.validate_lock!
         table = relation.table
         manager = Arel::SelectManager.new(table)
         projections = relation.select_values.empty? ? [table[STAR]] : relation.select_values
@@ -186,6 +187,7 @@ module ValueRecord
         manager.order(*relation.order_values) unless relation.order_values.empty?
         manager.take(relation.limit_value) unless relation.limit_value.nil?
         manager.skip(relation.offset_value) unless relation.offset_value.nil?
+        manager.lock(Arel.sql(relation.lock_value)) if relation.lock_value
         manager
       end
 

@@ -11,7 +11,7 @@ module ValueRecord
         "smallint", "int2", "integer", "int4", "bigint", "int8",
         "decimal", "numeric", "float", "float4", "real", "float8", "double precision",
         "text", "varchar", "character varying", "bpchar", "character", "char", '"char"', "name", "citext",
-        "boolean", "bool", "date", "timestamptz", "timestamp with time zone",
+        "boolean", "bool", "date", "time", "time without time zone", "timestamptz", "timestamp with time zone",
         "timestamp", "timestamp without time zone", "uuid", "json", "jsonb"
       ].to_h { |name| [name, true] }.freeze
       private_constant :DYNAMIC_CACHE_LIMIT, :BUILTIN_TYPE_NAMES

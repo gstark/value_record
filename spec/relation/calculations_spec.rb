@@ -111,7 +111,7 @@ RSpec.describe ValueRecord::Relation::Calculations do
         queries = adapter.count_queries(include_schema: true) do
           expect { user_class.group("company_id; DROP TABLE users") }.to raise_error(ArgumentError)
           expect { user_class.group("company_id, active") }.to raise_error(ArgumentError)
-          expect { user_class.group("users.company_id") }.to raise_error(ArgumentError)
+          expect { user_class.group("public.users.company_id") }.to raise_error(ArgumentError)
           expect { user_class.group("") }.to raise_error(ArgumentError)
           expect { user_class.group(ValueRecord::Arel.sql("company_id")) }.to raise_error(ArgumentError)
           expect { user_class.group(nil) }.to raise_error(ArgumentError)

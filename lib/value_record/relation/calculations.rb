@@ -158,6 +158,8 @@ module ValueRecord
       end
 
       def calculate(operation, column_name)
+        raise ArgumentError, "locked relations cannot be aggregated" if lock_value
+
         target = resolve_calculation_target(operation, column_name)
 
         if null_relation? || limit_value == 0

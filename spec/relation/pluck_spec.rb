@@ -133,7 +133,7 @@ RSpec.describe ValueRecord::Relation, "scalar reads" do
 
     it "validates every argument before querying or returning an empty result" do
       raw = ValueRecord::Arel.sql("email")
-      invalid = ["id, email", "id; DROP TABLE users", "users.id", "", raw, nil, 1, [:id], {id: :key},
+      invalid = ["id, email", "id; DROP TABLE users", "public.users.id", "", raw, nil, 1, [:id], {id: :key},
         User.arel_table[:id].as("bad alias"), ValueRecord::Arel::Nodes::NamedFunction.new("LOWER", [raw])]
       queries = @adapter.count_queries(include_schema: true) do
         [User.all, User.none, User.limit(0)].each do |scope|

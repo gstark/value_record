@@ -193,6 +193,12 @@ saved_partial = User.update!(partial)
 
 ## Deferred APIs
 
+This section records the original first slice. The current library also supports
+transactions, savepoints, adapter after-commit blocks, row locks, PostgreSQL time,
+qualified column strings, bound ordering expressions, and optional implicit finder
+ordering. See the README for these contracts. The permanent boundaries below
+remain in force.
+
 The following APIs are outside the first public slice:
 
 - **Associations and eager loading.** `belongs_to`, `has_many`, `has_one`, `includes`, `preload`, and `eager_load`. When added later, associations will load explicitly and reading an association will never issue SQL.
