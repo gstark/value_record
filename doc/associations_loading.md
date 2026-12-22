@@ -8,7 +8,7 @@ Both `Relation#preload(*associations)` and `Relation#includes(*associations)` at
 
 - **Query strategy**: 1 primary `SELECT` for the base model, followed by 1 batched `SELECT ... WHERE fk IN ($1, ...)` query per distinct association level (chunked by batch size; no N+1 queries and no implicit `LEFT OUTER JOIN` column aliasing).
 - **Immutability & zero chain-time SQL**: Calling `preload` or `includes` returns a new deeply frozen `ValueRecord::Relation`, snapshots mutable arguments, validates every association name and nested path against declared reflections immediately with 0 SQL, and leaves `to_sql` / `compiled_query` unchanged.
-- **Frozen snapshots**: Returned records have `record.association_loaded?(name) == true` and deeply frozen association values (`nil` for unmatched `belongs_to`/`has_one`, frozen `Array` of frozen records in ascending primary-key order for `has_many`). Reading loaded associations runs 0 SQL.
+- **Frozen snapshots**: Returned records have `record.association_loaded?(name) == true` and deeply frozen association values (`nil` for unmatched `belongs_to`/`has_one`, frozen `Array` of frozen records in ascending primary-key order for `has_many`, or in its declared `order:` and then the primary key). Reading loaded associations runs 0 SQL.
 - **Deduplication**: Repeated or overlapping paths across chained `preload`, `includes`, and `merge` calls (for example `User.preload(:company, :posts).includes(:company, posts: :author)`) are merged into a single spec tree before preloading so each association level is queried once.
 - **Short-circuiting**:
   - `relation.none` runs 0 queries and returns `[].freeze`.

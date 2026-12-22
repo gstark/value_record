@@ -2,7 +2,7 @@
 
 module ValueRecord
   module Associations
-    class Reflection < Data.define(:macro, :name, :owner_class, :class_name, :explicit_table_name, :foreign_key, :primary_key)
+    class Reflection < Data.define(:macro, :name, :owner_class, :class_name, :explicit_table_name, :foreign_key, :primary_key, :order)
       def belongs_to?
         macro == :belongs_to
       end

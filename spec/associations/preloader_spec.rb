@@ -153,6 +153,37 @@ RSpec.describe ValueRecord::Associations::Preloader do
       expect(capture.count).to eq(0)
     end
 
+    it "keeps the declared order of a has_many, sorted by PostgreSQL, with the primary key last" do
+      User.has_many :posts, order: :title
+      User.has_many :newest, class_name: "Post", order: [:published, :title]
+
+      @adapter.transaction do
+        rows = [["zeta", true], ["Alpha", true], ["alpha", false], ["b-1", false], ["alpha", true]]
+        rows.each_with_index do |(title, published), index|
+          @adapter.execute("INSERT INTO posts (id, user_id, title, published, created_at, updated_at) " \
+            "VALUES ($1, 46, $2, $3, now(), now())", [100 - index, title, published])
+        end
+
+        loaded = nil
+        capture = @adapter.capture_queries { loaded = User.where(id: 46).preload(:posts, :newest).to_a.first }
+
+        expect(capture.count).to eq(3)
+        expect(loaded.association(:posts).map(&:id)).to eq(Post.where(user_id: 46).order(:title, :id).to_a.map(&:id))
+        expect(loaded.association(:newest).map(&:id)).to eq(Post.where(user_id: 46).order(:published, :title, :id).to_a.map(&:id))
+        raise ValueRecord::Rollback
+      end
+    end
+
+    it "refuses an order on a single association" do
+      expect { User.belongs_to :other, class_name: "User", order: :id }
+        .to raise_error(ValueRecord::Associations::InvalidAssociationError, /unsupported association option\(s\): order/)
+    end
+
+    it "reports an order column that the table does not have" do
+      User.has_many :posts, order: :missing
+      expect { User.where(id: 42).preload(:posts).to_a }.to raise_error(ValueRecord::InvalidStatementError)
+    end
+
     it "loads has_many alongside belongs_to in one query per association" do
       User.has_many :posts
       [User, Company, Post].each(&:table_metadata)

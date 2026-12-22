@@ -17,9 +17,10 @@ module ValueRecord
       end
 
       %i[belongs_to has_one has_many].each do |macro|
-        define_method(macro) do |name, class_name: nil, table_name: nil, foreign_key: nil, primary_key: nil, **unsupported|
-          reject_unsupported_options!(unsupported) unless unsupported.empty?
-          declare_association(macro, name, class_name:, table_name:, foreign_key:, primary_key:)
+        define_method(macro) do |name, class_name: nil, table_name: nil, foreign_key: nil, primary_key: nil, **options|
+          order = options.delete(:order) if macro == :has_many
+          reject_unsupported_options!(options) unless options.empty?
+          declare_association(macro, name, class_name:, table_name:, foreign_key:, primary_key:, order:)
         end
       end
 
@@ -63,7 +64,7 @@ module ValueRecord
 
       private
 
-      def declare_association(macro, name, class_name:, table_name:, foreign_key:, primary_key:)
+      def declare_association(macro, name, class_name:, table_name:, foreign_key:, primary_key:, order:)
         name = identifier!(name, "association name")
         if associations.key?(name)
           raise InvalidAssociationError, "association #{name.inspect} is already declared on #{self}"
@@ -75,7 +76,8 @@ module ValueRecord
         reflection = Reflection.new(macro:, name:, owner_class: self, class_name: -class_name,
           explicit_table_name: table_name && -table_name,
           foreign_key: (foreign_key.nil? ? nil : identifier!(foreign_key, :foreign_key)),
-          primary_key: (primary_key.nil? ? nil : identifier!(primary_key, :primary_key)))
+          primary_key: (primary_key.nil? ? nil : identifier!(primary_key, :primary_key)),
+          order: Array(order).map { |column| identifier!(column, :order) }.freeze)
         @associations = (@associations || {}).merge(name => reflection).freeze
         reflection
       end

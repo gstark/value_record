@@ -314,6 +314,13 @@ rescue ValueRecord::Associations::AssociationNotLoadedError => error
 end
 ```
 
+A `has_many` is in primary-key order. Declare another order with column names, and PostgreSQL sorts the rows with the collation of each column. The order applies to preloading only:
+
+```ruby
+has_many :posts, order: :title
+has_many :comments, order: [:pinned, :created_at]
+```
+
 Because preloaded values are deeply frozen snapshots, you can traverse an entire loaded graph offline after calling `adapter.close` (see [doc/examples/offline_preloaded_graph.rb](doc/examples/offline_preloaded_graph.rb)).
 
 **Explicit join rule:** `includes` and `preload` never infer a SQL `LEFT OUTER JOIN` from `where` conditions. Filtering on an included table without an explicit `.joins(...)` or `.left_joins(...)` raises `ArgumentError` with zero SQL. Pair them explicitly when you want both parent filtering and preloaded children:

@@ -188,6 +188,7 @@ module ValueRecord
         fetched = []
         keys.each_slice(@batch_size) do |batch|
           relation = target_batch(base_relation, reflection, target_key, batch, equivalence)
+          relation = relation.order(*reflection.order) unless reflection.order.empty?
           relation = relation.order(order_pk => :asc) if order_pk
           fetched.concat(relation.to_a)
         end
