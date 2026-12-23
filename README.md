@@ -14,7 +14,7 @@ Runtime dependencies are `pg` (`>= 1.5, < 2.0`) and `bigdecimal`. ValueRecord ha
 
 ## Installation and requirements
 
-- **Ruby:** `>= 3.2.0` (CI tests Ruby 3.2 and 3.4)
+- **Ruby:** `>= 3.3.0` (CI tests Ruby 3.3 and 3.4)
 - **PostgreSQL:** PostgreSQL 17 in CI
 - **Runtime gems:** `pg` (`>= 1.5, < 2.0`) and `bigdecimal`
 

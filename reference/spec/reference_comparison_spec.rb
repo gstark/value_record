@@ -201,10 +201,16 @@ RSpec.describe ReferenceComparison::Comparator do
   describe "explicit eager loading" do
     it "loads companies and posts for five users in three queries" do
       result = run_pair(:included_users, schema: 3, queries: 3)
-      expect_differences(result, :sql)
-      sql = result.reference.fetch("queries").map { |query| query.fetch("sql") }
-      sql[2] += ' ORDER BY "posts"."id" ASC'
-      expect(result.candidate.fetch("queries").map { |query| query.fetch("sql") }).to eq(sql)
+      expect_differences(result, :sql, :binds)
+      reference, candidate = [result.reference, result.candidate].map { |output| output.fetch("queries") }
+      expect(candidate.map { |query| query.fetch("sql") }).to eq([
+        reference.dig(0, "sql"),
+        'SELECT "companies".* FROM "companies" WHERE "companies"."id" = ANY($1::int8[])',
+        'SELECT "posts".* FROM "posts" WHERE "posts"."user_id" = ANY($1::int8[]) ORDER BY "posts"."id" ASC'
+      ])
+      # Rails binds each key. ValueRecord binds the same keys as one array.
+      expect(candidate.drop(1).map { |query| query.fetch("binds") })
+        .to eq(reference.drop(1).map { |query| [{"type" => "Array", "value" => query.fetch("binds")}] })
       expected = [
         [42, 1, "North Press", [1, 2]], [43, 1, "North Press", [3]],
         [44, 2, "Oak Studio", [4]], [45, 2, "Oak Studio", []], [46, nil, nil, []]
@@ -220,8 +226,8 @@ RSpec.describe ReferenceComparison::Comparator do
         expect(output.dig("queries", 0, "sql")).to start_with("SELECT DISTINCT ").and end_with(join)
         expect(output.dig("queries", 0, "binds")).to eq([typed(true)])
       end
-      expect(result.candidate.dig("queries", 1, "sql")).to end_with('WHERE "posts"."user_id" IN ($1, $2) ORDER BY "posts"."id" ASC')
-      expect(result.candidate.dig("queries", 1, "binds")).to eq([typed(42), typed(43)])
+      expect(result.candidate.dig("queries", 1, "sql")).to end_with('WHERE "posts"."user_id" = ANY($1::int8[]) ORDER BY "posts"."id" ASC')
+      expect(result.candidate.dig("queries", 1, "binds")).to eq([typed([42, 43])])
       expect(result.candidate.fetch("calculation")).to eql(typed([[42, [1, 2]], [43, [3]]]))
       expect(result.reference.fetch("calculation")).to eql(typed([[42, [1]], [43, [3]]]))
     end

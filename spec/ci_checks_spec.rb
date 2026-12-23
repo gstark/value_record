@@ -37,14 +37,14 @@ RSpec.describe "CI checks" do
     expect(workflow.dig("concurrency", "group")).to be_a(String).and include("github.ref")
   end
 
-  it "runs the normal test job across Ruby 3.2 and 3.4 with PostgreSQL 17 and without reference.gemfile" do
+  it "runs the normal test job across Ruby 3.3 and 3.4 with PostgreSQL 17 and without reference.gemfile" do
     workflow = load_workflow
     job = workflow.dig("jobs", "test")
 
     expect(job).to be_a(Hash)
     expect(job["runs-on"]).to eq("ubuntu-latest")
     expect(job.dig("strategy", "fail-fast")).to be(false)
-    expect(job.dig("strategy", "matrix", "ruby")).to eq(["3.2", "3.4"])
+    expect(job.dig("strategy", "matrix", "ruby")).to eq(["3.3", "3.4"])
 
     postgres = job.dig("services", "postgres")
     expect(postgres).to be_a(Hash)
@@ -195,9 +195,9 @@ RSpec.describe "CI checks" do
   it "fails the isolation check non-zero when an active_record feature is loaded" do
     tmpdir = Dir.mktmpdir("value_record_isolation_check_")
     begin
-      %w[Gemfile Gemfile.lock Rakefile value_record.gemspec spec].each do |entry|
-        File.symlink(File.join(repo_root, entry), File.join(tmpdir, entry))
-      end
+      # .bundle and vendor exist when the gems are in vendor/bundle, as in CI.
+      entries = %w[Gemfile Gemfile.lock Rakefile value_record.gemspec spec .bundle vendor] & Dir.children(repo_root)
+      entries.each { |entry| File.symlink(File.join(repo_root, entry), File.join(tmpdir, entry)) }
 
       FileUtils.mkdir_p(File.join(tmpdir, "lib"))
       File.symlink(File.join(repo_root, "lib", "value_record"), File.join(tmpdir, "lib", "value_record"))

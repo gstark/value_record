@@ -55,6 +55,12 @@ module ReferenceComparison
         serialized_binds << binds if category == :select && !schema
         super
       end
+
+      def execute_raw_pipeline(queries)
+        # The adapter sends a single query through #execute_raw.
+        queries.each { |_, binds| serialized_binds << binds } if queries.length > 1
+        super
+      end
     end
 
     # Existence checks compile directly, bypassing the relation executor.
@@ -87,42 +93,64 @@ module ReferenceComparison
 
     module RecordingPointTemplates
       def execute_find_by_pk(relation, id)
-        metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
-        resolved = RecordingCompiler.with_suppressed_template do
-          @point_templates.resolve_find(relation.model || @model, relation.table, metadata, @type_registry, @compiler)
-        end
-        if resolved
-          pk, pk_codec, find_sql, = resolved
+        record_template(:with_find, relation) do |pk, pk_codec, find_sql|
           cast = pk_codec.cast(id, field: pk)
-          unless cast.nil?
-            bind = ValueRecord::Arel::BindValue.new(name: pk, value: cast, type: pk_codec)
-            RecordingCompiler.queries << ValueRecord::Arel::CompiledQuery.new(sql: find_sql, binds: [bind].freeze)
-          end
+          next if cast.nil?
+
+          bind = ValueRecord::Arel::BindValue.new(name: pk, value: cast, type: pk_codec)
+          RecordingCompiler.queries << ValueRecord::Arel::CompiledQuery.new(sql: find_sql, binds: [bind].freeze)
         end
         super
       end
 
       def execute_first(relation)
-        metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
-        resolved = RecordingCompiler.with_suppressed_template do
-          @point_templates.resolve_first(relation.model || @model, relation.table, metadata, @type_registry, @compiler)
-        end
-        if resolved
-          RecordingCompiler.queries << ValueRecord::Arel::CompiledQuery.new(sql: resolved.first, binds: [].freeze)
+        record_template(:with_first, relation) do |first_sql|
+          RecordingCompiler.queries << ValueRecord::Arel::CompiledQuery.new(sql: first_sql, binds: [].freeze)
         end
         super
       end
 
       def execute_take(relation)
-        metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
-        resolved = RecordingCompiler.with_suppressed_template do
-          @point_templates.resolve_take(relation.model || @model, relation.table, metadata, @type_registry, @compiler)
+        record_template(:with_take, relation) do |take_sql|
+          RecordingCompiler.queries << ValueRecord::Arel::CompiledQuery.new(sql: take_sql, binds: [].freeze)
         end
-        RecordingCompiler.queries << ValueRecord::Arel::CompiledQuery.new(sql: resolved.first, binds: [].freeze)
         super
+      end
+
+      private
+
+      # A simple relation bypasses the compiler. Record what the compiler makes
+      # of it, so that #run also proves that both give the same query.
+      def compile_simple_relation(relation)
+        super&.tap do
+          RecordingCompiler.queries << @compiler.compile_with_bind_values(self.class.build_select_manager(relation))
+        end
+      end
+
+      # Yields nothing when the table has no primary key.
+      def record_template(method, relation, &block)
+        metadata = @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
+        RecordingCompiler.with_suppressed_template do
+          @point_templates.public_send(method, relation.model || @model, relation.table, metadata, @type_registry, @compiler, &block)
+        end
       end
     end
     ValueRecord::Relation::Executor.prepend(RecordingPointTemplates)
+
+    # The preloader writes its own SQL, with all keys in a single array bind.
+    ArrayBind = Data.define(:value, :value_for_database)
+
+    module RecordingPreloads
+      private
+
+      def build_any_query_spec(_reflection, _target_key, distinct_keys)
+        super&.tap do |spec|
+          bind = ArrayBind.new(value: distinct_keys, value_for_database: spec.bind)
+          RecordingCompiler.queries << ValueRecord::Arel::CompiledQuery.from_trusted(spec.sql, [bind].freeze, true)
+        end
+      end
+    end
+    ValueRecord::Associations::Preloader.prepend(RecordingPreloads)
 
     def initialize(connection)
       @adapter = RecordingAdapter.from_connection(connection)
