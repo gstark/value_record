@@ -14,8 +14,8 @@ Run the full multi-trial suite against an isolated temporary PostgreSQL database
 
 ```bash
 TMPDB="value_record_test_bench"
-trap 'VALUE_RECORD_TEST_DB="$TMPDB" mise x ruby@3.4.13 -- ruby -Ispec -rsupport/test_database -e "TestSupport::TestDatabase.drop!"' EXIT
-VALUE_RECORD_TEST_DB="$TMPDB" TRIALS=5 mise x ruby@3.4.13 -- bundle exec ruby -Ilib -Ispec benchmarks/record_benchmark.rb
+trap 'VALUE_RECORD_TEST_DB="$TMPDB" mise x ruby@4.0.10 -- ruby -Ispec -rsupport/test_database -e "TestSupport::TestDatabase.drop!"' EXIT
+VALUE_RECORD_TEST_DB="$TMPDB" TRIALS=5 mise x ruby@4.0.10 -- bundle exec ruby -Ilib -Ispec benchmarks/record_benchmark.rb
 ```
 
 Pass `--json` (or `OUTPUT_JSON=1`) for machine-readable output, or `SKIP_AR=1` (or `--skip-ar`) when `gemfiles/reference.gemfile` is not installed.

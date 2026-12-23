@@ -5,7 +5,7 @@ This document specifies the first public slice of ValueRecord. Every example bel
 Run the executable contract directly with pure Ruby:
 
 ```bash
-mise x ruby@3.4.13 -- ruby doc/examples/first_public_api.rb
+mise x ruby@4.0.10 -- ruby doc/examples/first_public_api.rb
 ```
 
 ## Scope

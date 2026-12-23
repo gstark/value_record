@@ -10,7 +10,7 @@ Gem::Specification.new do |spec|
   spec.homepage = "https://github.com/gstark/value_record"
   spec.metadata["source_code_uri"] = spec.homepage
   spec.license = "MIT"
-  spec.required_ruby_version = ">= 3.3.0"
+  spec.required_ruby_version = ">= 4.0"
   spec.files = (Dir.glob("lib/**/*.rb") + ["README.md", "LICENSE.txt", "THIRD_PARTY_NOTICES.md"]).sort
   spec.require_paths = ["lib"]
 

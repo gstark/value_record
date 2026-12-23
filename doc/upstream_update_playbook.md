@@ -69,16 +69,16 @@ Always run against an isolated temporary PostgreSQL database and drop it on exit
 
 ```bash
 TMPDB="value_record_test_upstream_verify"
-trap 'VALUE_RECORD_TEST_DB="$TMPDB" mise x ruby@3.4.13 -- ruby -Ispec -rsupport/test_database -e "TestSupport::TestDatabase.drop!"' EXIT
+trap 'VALUE_RECORD_TEST_DB="$TMPDB" mise x ruby@4.0.10 -- ruby -Ispec -rsupport/test_database -e "TestSupport::TestDatabase.drop!"' EXIT
 
 # 1. Syntax (-wc), StandardRB lint, full RSpec suite, and fresh-process isolation checks
-VALUE_RECORD_TEST_DB="$TMPDB" mise x ruby@3.4.13 -- bundle exec rake
+VALUE_RECORD_TEST_DB="$TMPDB" mise x ruby@4.0.10 -- bundle exec rake
 
 # 2. Differential parity against Active Record 8.1.4.1 in an isolated bundle
-VALUE_RECORD_TEST_DB="$TMPDB" mise x ruby@3.4.13 -- bundle exec rspec reference/spec
+VALUE_RECORD_TEST_DB="$TMPDB" mise x ruby@4.0.10 -- bundle exec rspec reference/spec
 
 # 3. Gem build, packaged notice check, and runtime dependency allowlist (bigdecimal, pg only)
-mise x ruby@3.4.13 -- gem build value_record.gemspec && rm -f value_record-*.gem
+mise x ruby@4.0.10 -- gem build value_record.gemspec && rm -f value_record-*.gem
 
 # 4. Whitespace and diff hygiene
 git diff --check

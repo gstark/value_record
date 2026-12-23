@@ -37,14 +37,14 @@ RSpec.describe "CI checks" do
     expect(workflow.dig("concurrency", "group")).to be_a(String).and include("github.ref")
   end
 
-  it "runs the normal test job across Ruby 3.3 and 3.4 with PostgreSQL 17 and without reference.gemfile" do
+  it "runs the normal test job on Ruby 4.0 with PostgreSQL 17 and without reference.gemfile" do
     workflow = load_workflow
     job = workflow.dig("jobs", "test")
 
     expect(job).to be_a(Hash)
     expect(job["runs-on"]).to eq("ubuntu-latest")
     expect(job.dig("strategy", "fail-fast")).to be(false)
-    expect(job.dig("strategy", "matrix", "ruby")).to eq(["3.3", "3.4"])
+    expect(job.dig("strategy", "matrix", "ruby")).to eq(["4.0"])
 
     postgres = job.dig("services", "postgres")
     expect(postgres).to be_a(Hash)
@@ -120,7 +120,7 @@ RSpec.describe "CI checks" do
     setup_ruby = steps.find { |step| step["uses"] == "ruby/setup-ruby@v1" }
     expect(setup_ruby).not_to be_nil
     expect(setup_ruby["with"]).to include(
-      "ruby-version" => "3.4",
+      "ruby-version" => "4.0",
       "bundler-cache" => true
     )
 

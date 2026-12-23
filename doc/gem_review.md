@@ -45,7 +45,7 @@ Local checks used Ruby 3.4.13 and PostgreSQL 17.12.
 | `bundle exec rspec spec/gem_package_review_spec.rb` | 7 examples passed |
 | `bundle exec rspec reference/spec` | 149 examples passed |
 
-The CI workflow specifies Ruby 3.3 and 3.4 with PostgreSQL 17. The separate Rails comparison job uses Ruby 3.4 with PostgreSQL 17.
+The CI workflow specifies Ruby 4.0 with PostgreSQL 17. The separate Rails comparison job also uses Ruby 4.0 with PostgreSQL 17.
 
 ## Release status
 

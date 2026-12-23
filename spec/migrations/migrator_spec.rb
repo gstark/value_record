@@ -1,6 +1,5 @@
 # frozen_string_literal: true
 
-require "pathname"
 require "securerandom"
 require "spec_helper"
 require "stringio"

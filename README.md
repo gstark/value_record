@@ -14,7 +14,7 @@ Runtime dependencies are `pg` (`>= 1.5, < 2.0`) and `bigdecimal`. ValueRecord ha
 
 ## Installation and requirements
 
-- **Ruby:** `>= 3.3.0` (CI tests Ruby 3.3 and 3.4)
+- **Ruby:** `>= 4.0` (CI tests Ruby 4.0)
 - **PostgreSQL:** PostgreSQL 17 in CI
 - **Runtime gems:** `pg` (`>= 1.5, < 2.0`) and `bigdecimal`
 
@@ -917,8 +917,8 @@ Using single-pass `PG::Result` hydration with lazy per-result C decoders, precom
 
 ```bash
 TMPDB="value_record_test_bench"
-trap 'VALUE_RECORD_TEST_DB="$TMPDB" mise x ruby@3.4.13 -- ruby -Ispec -rsupport/test_database -e "TestSupport::TestDatabase.drop!"' EXIT
-VALUE_RECORD_TEST_DB="$TMPDB" TRIALS=5 mise x ruby@3.4.13 -- bundle exec ruby -Ilib -Ispec benchmarks/record_benchmark.rb
+trap 'VALUE_RECORD_TEST_DB="$TMPDB" mise x ruby@4.0.10 -- ruby -Ispec -rsupport/test_database -e "TestSupport::TestDatabase.drop!"' EXIT
+VALUE_RECORD_TEST_DB="$TMPDB" TRIALS=5 mise x ruby@4.0.10 -- bundle exec ruby -Ilib -Ispec benchmarks/record_benchmark.rb
 ```
 
 </details>
