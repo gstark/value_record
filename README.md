@@ -587,6 +587,7 @@ migrator.check_pending!
 - `migrate(target: 20260101000001)` moves up or down to that version.
 - `rollback(steps: 2)` reverts the last two applied versions.
 - `check_pending!` raises `PendingMigrationError` if any files are pending.
+  It raises `BaselineError` if the database is behind `baseline_version:`.
 
 The migrator clears the adapter's default `ValueRecord::Schema::Cache` after
 each migration and at the end of the run. Pass any additional caches in

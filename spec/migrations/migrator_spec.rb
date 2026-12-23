@@ -479,6 +479,18 @@ RSpec.describe ValueRecord::Migrations::Migrator do
       end
     end
 
+    it "reports a database behind the configured baseline_version as pending, also with no files" do
+      in_sandbox do |adapter, directory|
+        migrator = described_class.new(adapter, paths: directory, baseline_version: 10)
+
+        expect { migrator.check_pending! }.to raise_error(ValueRecord::Migrations::BaselineError, /behind baseline 10/)
+        expect(table?(adapter, "schema_migrations")).to be(false)
+
+        record_versions(adapter, "10")
+        expect(migrator.check_pending!).to be_nil
+      end
+    end
+
     it "runs a baseline! migration on an empty database and skips it when it is recorded" do
       in_sandbox do |adapter, directory|
         write_baseline(directory)

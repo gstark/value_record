@@ -97,6 +97,7 @@ module ValueRecord
       end
 
       def check_pending!
+        verify_baseline_version(recorded_versions)
         pending = pending_migrations
         return if pending.empty?
 
