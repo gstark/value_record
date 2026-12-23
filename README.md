@@ -513,6 +513,175 @@ capture.transaction_events.size
 adapter.count_queries { User.find(42) }
 ```
 
+## Schema files and migrations
+
+Load the migration API explicitly. This does not load Rake or open a connection.
+
+```ruby
+require "value_record/migrations"
+
+ValueRecord::Migrations::Generator.generate("CreateProjects", path: "db/migrate")
+```
+
+### Write a migration
+
+The generator creates a file such as `db/migrate/20260101000001_create_projects.rb`.
+Use `execute` for PostgreSQL statements. Put the reverse operation in `down`.
+
+```ruby
+class CreateProjects < ValueRecord::Migrations::Migration
+  def up
+    execute("CREATE TABLE projects (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), name text NOT NULL)")
+  end
+
+  def down
+    execute("DROP TABLE projects")
+  end
+end
+```
+
+Each migration runs in a transaction by default. PostgreSQL requires
+`CREATE INDEX CONCURRENTLY` to run outside a transaction. Put it in a separate
+migration with `disable_ddl_transaction!`.
+
+```ruby
+class IndexProjectsOnName < ValueRecord::Migrations::Migration
+  disable_ddl_transaction!
+
+  def up
+    execute("CREATE INDEX CONCURRENTLY projects_name ON projects (name)")
+  end
+
+  def down
+    execute("DROP INDEX CONCURRENTLY projects_name")
+  end
+end
+```
+
+A library can use the same PostgreSQL connection. For example, a migration
+that uses DecentJob can apply a fixed schema version in `up`. A migration
+without a `down` method cannot roll back.
+
+```ruby
+class InstallDecentJob < ValueRecord::Migrations::Migration
+  def up
+    DecentJob::Schema.apply(connection.raw_connection, through: 11)
+  end
+end
+```
+
+### Run migrations
+
+Use an open adapter from your application. The migrator uses a PostgreSQL
+advisory lock to serialize migration runs. It reads and writes the same
+`schema_migrations` table as Active Record.
+
+```ruby
+migrator = ValueRecord::Migrations::Migrator.new(adapter, paths: "db/migrate", output: $stdout)
+migrator.status.each { |entry| puts [entry.status, entry.version, entry.name].join(" ") }
+migrator.migrate if migrator.pending?
+migrator.check_pending!
+```
+
+- `migrate` applies pending files in numeric version order.
+- `migrate(target: 20260101000001)` moves up or down to that version.
+- `rollback(steps: 2)` reverts the last two applied versions.
+- `check_pending!` raises `PendingMigrationError` if any files are pending.
+
+The migrator clears the adapter's default `ValueRecord::Schema::Cache` after
+each migration and at the end of the run. Pass any additional caches in
+`schema_caches:` to the migrator or to `Schema.load`.
+
+### Set a baseline for an existing application
+
+Recorded versions can have no matching file. The migrator cannot revert
+those versions. If you remove old migrations, set `baseline_version:` to
+the version that must already be present before new migrations run.
+
+```ruby
+ValueRecord::Migrations::Migrator.new(
+  adapter, paths: "db/migrate", baseline_version: 20260101000001
+).migrate
+```
+
+For a baseline that can build an empty database, put `baseline!` in the
+migration class instead. It runs when there are no recorded versions.
+It skips a recorded baseline and raises `BaselineError` if other versions
+exist but the baseline is missing.
+
+### Dump and load a schema
+
+`Schema.dump` uses `pg_dump --schema-only`. It removes version banners,
+owner and privilege statements, and top-level `psql` commands. It appends
+the recorded migration versions in numeric order. Commit the normalized
+`db/structure.sql` with your migrations.
+
+```ruby
+ValueRecord::Migrations::Schema.dump(adapter, path: "db/structure.sql")
+```
+
+Load the file into an empty database. The loader runs SQL directly through
+`pg`, so production needs neither `psql` nor `pg_dump`. Only load trusted
+SQL. You can also pass `sql:` in place of `path:`.
+
+```ruby
+ValueRecord::Migrations::Schema.load(empty_adapter, path: "db/structure.sql")
+```
+
+Register a dumper before the dump to include a library's version rows.
+`dump_table_rows` qualifies the table name and returns `nil` for a missing
+or empty table. Choose a unique sort key for stable output.
+
+```ruby
+ValueRecord::Migrations::Schema.register_dumper(:decent_job) do |db|
+  ValueRecord::Migrations::Schema.dump_table_rows(db, "decent_job_schema_migrations", order_by: "version")
+end
+```
+
+Registered dumpers run in name order. Pass `include_registered: false`
+to skip them. Pass `extra_dumpers:` for additional callables that run
+only for this dump. Each callable receives the adapter and returns SQL
+or `nil`. Use schema-qualified names because `pg_dump` clears the search path.
+
+### Create or drop a database
+
+Use a PostgreSQL role with the required privileges. The server must have
+the requested locale. For example, create a disposable database and drop
+it after use.
+
+```ruby
+config = ValueRecord::Config.new(dbname: "projects_test")
+ValueRecord::Migrations::Database.create(config, encoding: "UTF8", collation: "en_US.UTF-8")
+# Close all connections to the disposable database before you drop it.
+ValueRecord::Migrations::Database.drop(config)
+```
+
+### Install the Rake tasks
+
+Add Rake to the application bundle. Put this opt-in setup in your Rakefile.
+The callable reads the configuration when a task needs the database.
+
+```ruby
+require "value_record/migrations/tasks"
+
+ValueRecord::Migrations::Tasks.install(
+  config: -> { ENV.fetch("DATABASE_URL") },
+  migrations_path: "db/migrate",
+  schema_path: "db/structure.sql",
+  dump_schema: false
+)
+```
+
+- `db:create` and `db:drop` manage the database.
+- `db:migration[CreateProjects]` generates a migration. You can also set `NAME`.
+- `db:migrate` accepts an optional `VERSION`. Both `db:migrate:up` and `db:migrate:down` require it.
+- `db:rollback` accepts `STEP` and defaults to one migration.
+- `db:migrate:status` lists versions. `db:abort_if_pending_migrations` checks for pending files.
+- `db:schema:dump` writes the schema. `db:schema:load` loads it.
+
+Set `dump_schema: true` to dump after `db:migrate` and `db:rollback`.
+The default lets both tasks run without `pg_dump`.
+
 ## Intentional differences from Active Record
 
 ValueRecord matches Active Record 8.1.4.1 behavior across supported query methods while making explicit departures for immutability, safety, and zero hidden I/O. The full 129-case comparison lives in [doc/compatibility_audit.md](doc/compatibility_audit.md), and full benchmark methodology lives in [doc/benchmarks.md](doc/benchmarks.md).

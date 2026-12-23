@@ -196,8 +196,9 @@ saved_partial = User.update!(partial)
 This section records the original first slice. The current library also supports
 transactions, savepoints, adapter after-commit blocks, row locks, PostgreSQL time,
 qualified column strings, bound ordering expressions, and optional implicit finder
-ordering. See the README for these contracts. The permanent boundaries below
-remain in force.
+ordering. It also supports opt-in schema files and migrations through
+`require "value_record/migrations"`. See the README for these contracts.
+The permanent boundaries below remain in force.
 
 The following APIs are outside the first public slice:
 
@@ -210,7 +211,6 @@ The following APIs are outside the first public slice:
 - **Transactions.** Explicit transaction blocks and savepoints.
 - **Optimistic locking enforcement.** Stale-update detection via a version column.
 - **Raw SQL expressions.** String `where` or `order` fragments, `Arel.sql`, and `find_by_sql`.
-- **Migrations and DDL.** Schema creation, alterations, and migrations.
 
 Three exclusions are permanent design boundaries rather than temporary deferrals:
 

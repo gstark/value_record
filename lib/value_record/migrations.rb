@@ -8,6 +8,7 @@ require "value_record/migrations/generator"
 require "value_record/migrations/migration"
 require "value_record/migrations/migration_file"
 require "value_record/migrations/migrator"
+require "value_record/migrations/schema"
 
 module ValueRecord
   module Migrations

@@ -33,7 +33,8 @@ RSpec.describe "ValueRecord::Migrations isolation", :isolation do
 
   it "exposes the public migration classes and one error hierarchy" do
     check_in_fresh_ruby "value_record/migrations", <<~'RUBY'
-      names = %i[Connection Database Generator Migration MigrationFile Migrator]
+      names = %i[Connection Database Generator Migration MigrationFile Migrator Schema]
+      abort "Loaded tasks" if ValueRecord::Migrations.const_defined?(:Tasks, false)
       errors = %i[
         DuplicateVersionError DuplicateClassNameError IrreversibleMigrationError UnknownVersionError BaselineError
         PendingMigrationError DatabaseError SchemaDumpError SchemaLoadError
@@ -44,6 +45,16 @@ RSpec.describe "ValueRecord::Migrations isolation", :isolation do
       errors.each do |name|
         abort "Wrong parent: #{name}" unless ValueRecord::Migrations.const_get(name).superclass == ValueRecord::Migrations::Error
       end
+    RUBY
+  end
+
+  it "loads tasks with rake but without pg, Rails or Sequel" do
+    check_in_fresh_ruby "value_record/migrations/tasks", <<~'RUBY'
+      forbidden = %w[pg rails active_record activerecord active_model activemodel active_support activesupport sequel]
+      leaked = $LOADED_FEATURES.grep(%r{/(?:#{Regexp.union(forbidden)})(?:/|\.rb\z|-\d)})
+      abort "Unexpected features: #{leaked.inspect}" unless leaked.empty?
+      abort "Missing tasks" unless defined?(Rake) && defined?(ValueRecord::Migrations::Tasks)
+      abort "Loaded a driver or framework" if defined?(PG) || defined?(Rails) || defined?(ActiveRecord) || defined?(Sequel)
     RUBY
   end
 end
