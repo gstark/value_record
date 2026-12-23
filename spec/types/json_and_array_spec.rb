@@ -717,7 +717,7 @@ RSpec.describe "JSON and Array codecs" do
       expect(updated.tags).to eql(["beta", "gamma"])
       expect(record.payload).to eql({"role" => "admin", "flags" => [true, false]})
       expect(record.tags).to eql(["alpha", "NULL", nil])
-      expect(updated.instance_variable_get(:@baseline)).to eql(
+      expect(updated.send(:baseline_to_h)).to eql(
         id: 7,
         payload: {"role" => "admin", "flags" => [true, false]},
         tags: ["alpha", "NULL", nil]

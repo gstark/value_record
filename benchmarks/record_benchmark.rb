@@ -308,7 +308,7 @@ module ValueRecordBenchmarks
       RUBY
 
       stdout, stderr, status = Bundler.with_unbundled_env do
-        Open3.capture3({"RUBYOPT" => ""}, RbConfig.ruby, "-I#{File.join(ROOT, "lib")}", "-e", script)
+        Open3.capture3({"RUBYOPT" => ""}, RbConfig.ruby, *yjit_flags, "-I#{File.join(ROOT, "lib")}", "-e", script)
       end
       raise "ValueRecord startup measurement failed: #{stderr}" unless status.success?
 
@@ -1204,11 +1204,15 @@ module ValueRecordBenchmarks
       )
       env = {"BUNDLE_GEMFILE" => gemfile, "RUBYOPT" => ""}
       stdout, stderr, status = Bundler.with_unbundled_env do
-        Open3.capture3(env, RbConfig.ruby, "-I#{File.join(ROOT, "spec")}", "-I#{ROOT}", worker, payload)
+        Open3.capture3(env, RbConfig.ruby, *yjit_flags, "-I#{File.join(ROOT, "spec")}", "-I#{ROOT}", worker, payload)
       end
       raise "Active Record benchmark worker failed: #{stderr}" unless status.success?
 
       JSON.parse(stdout)
+    end
+
+    def yjit_flags
+      (defined?(RubyVM::YJIT) && RubyVM::YJIT.enabled?) ? ["--yjit"] : []
     end
 
     def evaluate_invariants(vr_metrics, ar_metrics)

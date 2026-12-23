@@ -47,6 +47,8 @@ module ValueRecord
       def initialize
         @table_cache = {}
         @column_cache = {}
+        @table_snapshot = nil
+        @column_snapshot = nil
         @mutex = Mutex.new
       end
 
@@ -54,7 +56,12 @@ module ValueRecord
         return name.to_s if name.is_a?(Nodes::SqlLiteral)
 
         key = name.is_a?(Symbol) ? name.name : name.to_s
-        cached = lookup_cache(@table_cache, key)
+        snap = @table_snapshot
+        if snap && (hit = snap[key])
+          return hit
+        end
+
+        cached = lookup_cache(@table_cache, key, :@table_snapshot)
         return cached if cached
 
         quoted = if key.include?(".")
@@ -62,7 +69,7 @@ module ValueRecord
         else
           quote_identifier(key)
         end
-        store_cache(@table_cache, key, quoted)
+        store_cache(@table_cache, key, quoted, :@table_snapshot)
       end
 
       def quote_column_name(name)
@@ -71,10 +78,15 @@ module ValueRecord
         key = name.is_a?(Symbol) ? name.name : name.to_s
         return "*" if key == "*"
 
-        cached = lookup_cache(@column_cache, key)
+        snap = @column_snapshot
+        if snap && (hit = snap[key])
+          return hit
+        end
+
+        cached = lookup_cache(@column_cache, key, :@column_snapshot)
         return cached if cached
 
-        store_cache(@column_cache, key, quote_identifier(key))
+        store_cache(@column_cache, key, quote_identifier(key), :@column_snapshot)
       end
 
       def quote(value)
@@ -145,22 +157,27 @@ module ValueRecord
         %("#{escaped}").freeze
       end
 
-      def lookup_cache(cache, key)
+      def lookup_cache(cache, key, snapshot_ivar)
         @mutex.synchronize do
           value = cache[key]
-          if value && cache.size > LRU_PROMOTE_THRESHOLD
-            cache.delete(key)
-            cache[key.is_a?(String) ? -key : key] = value
+          if value
+            if cache.size > LRU_PROMOTE_THRESHOLD
+              cache.delete(key)
+              cache[key.is_a?(String) ? -key : key] = value
+            elsif instance_variable_get(snapshot_ivar).nil?
+              instance_variable_set(snapshot_ivar, cache.dup.freeze)
+            end
           end
           value
         end
       end
 
-      def store_cache(cache, key, quoted)
+      def store_cache(cache, key, quoted, snapshot_ivar)
         @mutex.synchronize do
           cache.delete(key)
           cache.shift while cache.size >= CACHE_LIMIT
           cache[key.is_a?(String) ? -key : key] = quoted
+          instance_variable_set(snapshot_ivar, nil)
         end
         quoted
       end

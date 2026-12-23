@@ -50,7 +50,8 @@ module ValueRecord
           remaining -= batch.size if remaining
           break if batch.size < size || remaining == 0
 
-          value = batch.last.to_h.fetch(pk)
+          last_row = batch.last
+          value = last_row.is_a?(Record) ? last_row.send(:attribute_fetch, pk) : last_row.to_h.fetch(pk)
           break if last && value == last.value_before_type_cast
 
           cursor = finder_bind(pk, value)

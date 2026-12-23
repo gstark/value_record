@@ -59,7 +59,7 @@ RSpec.describe ValueRecord::Associations::Preloader do
         described_class.new.preload(User.order(id: :desc).to_a, "company")
       end
       expect(capture.count).to eq(2)
-      expect(capture.application_events.last.sql).to end_with('"companies"."id" IN ($1, $2)')
+      expect(capture.application_events.last.sql).to end_with('"companies"."id" = ANY($1::int8[])')
       users = capture.result
       expect(users.map(&:id)).to eq([46, 45, 44, 43, 42])
 
@@ -174,6 +174,24 @@ RSpec.describe ValueRecord::Associations::Preloader do
       end
     end
 
+    it "keeps the rows that a model's own `all` permits, for one association and for many" do
+      User.has_many :posts
+      Post.define_singleton_method(:all) { super().where(published: true) }
+      Company.define_singleton_method(:all) { super().where(name: "Another") }
+      users = User.where(id: 42)
+      expected = Post.where(user_id: 42).to_a.map(&:id)
+      expect(expected).to eq([1])
+
+      [users.preload(:posts), users.preload(:posts, :company)].each do |relation|
+        expect(relation.to_a.first.association(:posts).map(&:id)).to eq(expected)
+      end
+
+      [users.preload(:company), users.preload(:posts, :company)].each do |relation|
+        expect(relation.to_a.first.association(:company)).to be_nil
+      end
+      expect(described_class.preload(users.to_a, [:posts, :company]).first.association(:posts).map(&:id)).to eq(expected)
+    end
+
     it "refuses an order on a single association" do
       expect { User.belongs_to :other, class_name: "User", order: :id }
         .to raise_error(ValueRecord::Associations::InvalidAssociationError, /unsupported association option\(s\): order/)
@@ -250,7 +268,8 @@ RSpec.describe ValueRecord::Associations::Preloader do
         end
 
         expect(capture.count).to eq(1)
-        expect(capture.events.first.bind_count).to eq(4)
+        expect(capture.events.first.bind_count).to eq(1)
+        expect(capture.events.first.sql).to end_with('"profiles"."contact" = ANY($1::text[])')
         expect(capture.result.map(&:id)).to eq([46, 45, 44, 43, 42])
         expect(capture.result.map { |user| user.association(:contact_profile)&.id }).to eq([nil, nil, 2, nil, 1])
       end

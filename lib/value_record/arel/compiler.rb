@@ -13,7 +13,16 @@ module ValueRecord
 
     # Immutable compiled PostgreSQL statement with ordered positional bind values.
     CompiledQuery = Data.define(:sql, :binds, :preparable) do
-      def initialize(sql:, binds:, preparable: true)
+      def self.from_trusted(sql, binds, preparable = true)
+        new(sql: sql, binds: binds, preparable: !!preparable, trusted: true)
+      end
+
+      def initialize(sql:, binds:, preparable: true, trusted: false)
+        if trusted
+          super(sql: sql, binds: binds, preparable: !!preparable)
+          return
+        end
+
         frozen_sql = sql.frozen? ? sql : sql.dup.freeze
         frozen_binds = if binds.empty?
           EMPTY_BINDS
@@ -49,6 +58,7 @@ module ValueRecord
           @unwrap = unwrap
           @retryable = true
           @preparable = true
+          @trusted_binds = true
         end
 
         def <<(str)
@@ -59,7 +69,11 @@ module ValueRecord
         def add_bind(bind)
           binds = (@binds ||= [])
           index = binds.length
-          binds << unwrap_bind(bind)
+          unwrapped = unwrap_bind(bind)
+          if @trusted_binds
+            @trusted_binds = trusted_bind_value?(bind, unwrapped)
+          end
+          binds << unwrapped
           @sql << (PLACEHOLDERS[index] || "$#{index + 1}")
           self
         end
@@ -74,14 +88,24 @@ module ValueRecord
         end
 
         def to_compiled_query
-          CompiledQuery.new(
-            sql: @sql.freeze,
-            binds: @binds ? @binds.freeze : EMPTY_BINDS,
-            preparable: @preparable != false
-          )
+          frozen_sql = @sql.freeze
+          frozen_binds = @binds ? @binds.freeze : EMPTY_BINDS
+          if @trusted_binds
+            CompiledQuery.from_trusted(frozen_sql, frozen_binds, @preparable != false)
+          else
+            CompiledQuery.new(sql: frozen_sql, binds: frozen_binds, preparable: @preparable != false)
+          end
         end
 
         private
+
+        def trusted_bind_value?(raw_bind, unwrapped)
+          return true if unwrapped.nil? || unwrapped.equal?(true) || unwrapped.equal?(false) || unwrapped.is_a?(Integer) || unwrapped.is_a?(Float)
+          return true if unwrapped.is_a?(BindValue)
+          return false unless raw_bind.is_a?(BindValue) && unwrapped.instance_of?(String) && unwrapped.frozen?
+
+          defined?(Types) && Types.trusted_builtin_codec?(raw_bind.type)
+        end
 
         def unwrap_bind(bind)
           return bind unless @unwrap

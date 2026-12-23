@@ -34,13 +34,13 @@ module ValueRecord
         end
 
         @locking_column = model.locking_column
-        @baseline = snapshot&.instance_variable_get(:@baseline)
+        @snapshot = snapshot
         @registry = model.type_registry
         @schema_cache = model.schema_cache || Schema::Cache.for_adapter(@adapter)
         @primary_key_override = primary_key_override(model)
-        if snapshot && locking_column && @baseline&.fetch(locking_column, nil).nil?
+        if snapshot && locking_column && snapshot.send(:baseline_fetch_or_nil, locking_column).nil?
           # Diagnose nullable columns on loaded rows without querying for incomplete snapshots.
-          unless @baseline&.key?(locking_column) && @schema_cache.respond_to?(:cached?) &&
+          unless snapshot.send(:baseline_key?, locking_column) && @schema_cache.respond_to?(:cached?) &&
               @schema_cache.cached?(@table_name, primary_key: @primary_key_override)
             raise ArgumentError, "Missing baseline version for #{@model}. " \
               "Optimistic locking requires a NOT NULL integer column for #{locking_column.inspect}."
@@ -92,7 +92,7 @@ module ValueRecord
 
       def snapshot_conditions
         pk = primary_key!
-        id = @baseline&.fetch(pk, nil)
+        id = @snapshot&.send(:baseline_fetch_or_nil, pk)
         raise MissingPrimaryKeyError, "Missing primary key for #{@model}" if id.nil?
 
         pk_bind = bind(pk, id, assignment: false)
@@ -100,7 +100,9 @@ module ValueRecord
 
         where = {pk => pk_bind}
         if locking_column
-          version = bind(locking_column, @baseline.fetch(locking_column), assignment: false)
+          raise ArgumentError, "Missing baseline version for #{@model}" unless @snapshot&.send(:baseline_key?, locking_column)
+
+          version = bind(locking_column, @snapshot.send(:baseline_value, locking_column), assignment: false)
           raise ArgumentError, "Missing baseline version for #{@model}" if version.value.nil?
 
           where[locking_column] = version
@@ -208,6 +210,234 @@ module ValueRecord
     end
     private_constant :InsertTarget
 
+    class WriteModelPlan
+      TEMPLATE_LIMIT = 64
+      InsertTemplate = Data.define(:sql, :cols, :codecs)
+      UpdateTemplate = Data.define(:sql, :cols, :codecs)
+      private_constant :TEMPLATE_LIMIT, :InsertTemplate, :UpdateTemplate
+
+      attr_reader :model, :table_name, :metadata, :registry, :explicit_types, :locking_column,
+        :schema_cache, :pk_override,
+        :mapper, :pk, :pk_codec, :lock_codec, :pk_not_unique, :delete_by_pk_sql, :delete_by_pk_and_lock_sql
+
+      def initialize(model:, table_name:, metadata:, registry:, explicit_types:, locking_column:, schema_cache:, pk_override:)
+        @model = model
+        @table_name = table_name
+        @metadata = metadata
+        @registry = registry
+        @explicit_types = explicit_types
+        @locking_column = locking_column
+        @schema_cache = schema_cache
+        @pk_override = pk_override
+        validate_locking_column! if locking_column
+
+        @mapper = RowMapper.cached(model:, table_metadata: metadata, registry:, mode: :record)
+        @mapper.validate_record_codecs!
+        @pk = metadata.primary_key
+        @pk_not_unique = @pk ? (metadata.view? || metadata.column(@pk)&.unique == false) : false
+        @pk_codec = @pk ? Types.codec_for_model_column(model, metadata.column(@pk), registry) : nil
+        @lock_codec = locking_column ? Types.codec_for_model_column(model, metadata.column(locking_column), registry) : nil
+        @pk_template_safe = !@pk.nil? && !@pk_codec.nil? &&
+          !@pk_codec.respond_to?(:unboundable?) &&
+          (@lock_codec.nil? || !@lock_codec.respond_to?(:unboundable?))
+
+        @quoter = Arel::Quoter.default
+        @quoted_table = @quoter.quote_table_name(table_name)
+        @insert_codecs = {}
+        @insert_templates = {}
+        @last_insert_template = nil
+        @update_templates = {}
+        @last_update_template = nil
+        @mutex = Mutex.new
+
+        if @pk_template_safe
+          qpk = quote_col(@pk)
+          @delete_by_pk_sql = "DELETE FROM #{@quoted_table} WHERE #{@quoted_table}.#{qpk} = $1 RETURNING *".freeze
+          if locking_column
+            qlock = quote_col(locking_column)
+            @delete_by_pk_and_lock_sql = "DELETE FROM #{@quoted_table} WHERE #{@quoted_table}.#{qpk} = $1 AND #{@quoted_table}.#{qlock} = $2 RETURNING *".freeze
+          end
+        end
+      end
+
+      def pk_template_safe?
+        @pk_template_safe
+      end
+
+      def match_insert_template(hash)
+        tmpl = @last_insert_template
+        return tmpl if tmpl && hash_matches_cols?(hash, tmpl.cols)
+
+        keys = hash.keys
+        return nil unless keys.all? { |k| k.is_a?(Symbol) && !k.empty? }
+
+        cached = @mutex.synchronize { @insert_templates[keys] }
+        if cached
+          @last_insert_template = cached
+          return cached
+        end
+
+        build_insert_template(keys)
+      end
+
+      def match_update_template(changes_hash)
+        tmpl = @last_update_template
+        return tmpl if tmpl && hash_matches_cols?(changes_hash, tmpl.cols)
+
+        keys = changes_hash.keys
+        cached = @mutex.synchronize { @update_templates[keys] }
+        if cached
+          @last_update_template = cached
+          return cached
+        end
+
+        build_update_template(keys)
+      end
+
+      def execute_insert(adapter, sql, binds)
+        row = execute_raw_single(adapter, sql, binds, category: :insert, persisted: true)
+        if row.nil?
+          raise StatementError, "Expected INSERT ... RETURNING * to return 1 row, got 0. " \
+            "Check for a BEFORE INSERT trigger, INSTEAD OF trigger, or rule that suppressed or redirected the insert. " \
+            "Side effects may have committed unless create! ran inside a transaction."
+        end
+
+        row
+      end
+
+      def execute_single_write(adapter, sql, binds, category:, persisted: true)
+        if @pk_not_unique
+          unless adapter.respond_to?(:transaction)
+            raise ConfigurationError, "Single-row writes on a non-unique primary key require an adapter supporting #transaction"
+          end
+
+          adapter.transaction(requires_new: true) do
+            execute_raw_single(adapter, sql, binds, category:, persisted:)
+          end
+        else
+          execute_raw_single(adapter, sql, binds, category:, persisted:)
+        end
+      end
+
+      private
+
+      def execute_raw_single(adapter, sql, binds, category:, persisted:)
+        mapper = @mapper
+        adapter.execute_raw(sql, binds, category:, preparable: true) do |pg_result|
+          mapper.map_pg_single_returning(pg_result, category:, persisted:)
+        rescue IncompleteRecordError
+          fresh = @schema_cache.reload(@table_name, primary_key: @pk_override)
+          RowMapper.cached(model: @model, table_metadata: fresh, registry: @registry, mode: :record)
+            .map_pg_single_returning(pg_result, category:, persisted:)
+        end
+      rescue ConstraintViolation => error
+        WriteSupport.raise_constraint_violation(error)
+      end
+
+      def hash_matches_cols?(hash, cols)
+        return false unless hash.size == cols.length
+
+        i = 0
+        hash.each_key do |k|
+          return false unless k.equal?(cols[i])
+
+          i += 1
+        end
+        true
+      end
+
+      def build_insert_template(keys)
+        frozen_keys = keys.dup.freeze
+        codecs = frozen_keys.map { |name| insert_codec!(name) }.freeze
+        sql = +"INSERT INTO " << @quoted_table << " ("
+        i = 0
+        len = frozen_keys.length
+        while i < len
+          sql << ", " unless i == 0
+          sql << quote_col(frozen_keys[i])
+          i += 1
+        end
+        sql << ") VALUES ("
+        i = 0
+        while i < len
+          sql << ", " unless i == 0
+          sql << "$#{i + 1}"
+          i += 1
+        end
+        sql << ") RETURNING *"
+        tmpl = InsertTemplate.new(sql: sql.freeze, cols: frozen_keys, codecs:)
+        @mutex.synchronize do
+          @insert_templates.clear if @insert_templates.size >= TEMPLATE_LIMIT
+          @insert_templates[frozen_keys] = tmpl
+        end
+        @last_insert_template = tmpl
+      end
+
+      def build_update_template(keys)
+        frozen_keys = keys.dup.freeze
+        codecs = frozen_keys.map { |name| insert_codec!(name) }.freeze
+        sql = +"UPDATE " << @quoted_table << " SET "
+        idx = 0
+        i = 0
+        len = frozen_keys.length
+        while i < len
+          sql << ", " unless i == 0
+          idx += 1
+          sql << quote_col(frozen_keys[i]) << " = $" << idx.to_s
+          i += 1
+        end
+        if @locking_column
+          idx += 1
+          sql << ", " << quote_col(@locking_column) << " = $" << idx.to_s
+        end
+        idx += 1
+        sql << " WHERE " << @quoted_table << "." << quote_col(@pk) << " = $" << idx.to_s
+        if @locking_column
+          idx += 1
+          sql << " AND " << @quoted_table << "." << quote_col(@locking_column) << " = $" << idx.to_s
+        end
+        sql << " RETURNING *"
+        tmpl = UpdateTemplate.new(sql: sql.freeze, cols: frozen_keys, codecs:)
+        @mutex.synchronize do
+          @update_templates.clear if @update_templates.size >= TEMPLATE_LIMIT
+          @update_templates[frozen_keys] = tmpl
+        end
+        @last_update_template = tmpl
+      end
+
+      def insert_codec!(name)
+        cached = @mutex.synchronize { @insert_codecs[name] }
+        return cached if cached
+
+        column = @metadata.column(name) ||
+          raise(ArgumentError, "Unknown column #{name.inspect} for table #{@metadata.qualified_name.inspect}")
+        if column.generated?
+          raise ArgumentError, "Cannot supply database-generated column #{name.inspect} for table #{@metadata.qualified_name.inspect}"
+        end
+        if column.identity == :always
+          raise ArgumentError, "Cannot supply GENERATED ALWAYS AS IDENTITY column #{name.inspect} for table #{@metadata.qualified_name.inspect}"
+        end
+        codec = Types.codec_for_model_column(@model, column, @registry)
+        @mutex.synchronize { @insert_codecs[name] = codec }
+      end
+
+      def quote_col(name)
+        str = name.is_a?(Symbol) ? name.name : name.to_s
+        quoted = @quoter.quote_column_name(str)
+        (str == "*" && quoted == "*") ? '"*"' : quoted
+      end
+
+      def validate_locking_column!
+        column = @metadata.column(@locking_column)
+        return if column && !column.nullable? && %w[int2 int4 int8].include?(column.type_name) &&
+          !column.primary_key? && !column.identity? && !column.generated?
+
+        raise ConfigurationError, "Invalid locking column #{@locking_column.inspect} for table #{@metadata.qualified_name.inspect}. " \
+          "Optimistic locking requires a writable NOT NULL integer column outside the primary key."
+      end
+    end
+    private_constant :WriteModelPlan
+
     class Inserter
       def initialize(model)
         @model = model
@@ -307,6 +537,29 @@ module ValueRecord
     end
 
     def create!(attributes = UNSPECIFIED, **kwargs)
+      raw = if attributes.equal?(UNSPECIFIED)
+        kwargs
+      elsif kwargs.empty? && attributes.is_a?(Hash)
+        attributes
+      end
+
+      if raw && !raw.empty? && (current_adapter = adapter) && current_adapter.respond_to?(:execute_raw)
+        plan = resolve_write_model_plan(current_adapter)
+        if plan && (tmpl = plan.match_insert_template(raw))
+          cols = tmpl.cols
+          codecs = tmpl.codecs
+          len = cols.length
+          binds = Array.new(len)
+          i = 0
+          while i < len
+            col = cols[i]
+            binds[i] = Types.serialize_once(codecs[i], raw[col], field: col)
+            i += 1
+          end
+          return plan.execute_insert(current_adapter, tmpl.sql, binds)
+        end
+      end
+
       Inserter.new(self).call(attributes, kwargs)
     end
 
@@ -315,6 +568,10 @@ module ValueRecord
     # in the same statement so older snapshots become stale.
     # Both forms reject explicit changes to the locking column.
     def update!(target, attributes = UNSPECIFIED, **kwargs)
+      if attributes.equal?(UNSPECIFIED) && kwargs.empty? && target.instance_of?(self)
+        return fast_update_snapshot(target)
+      end
+
       Updater.new(self).call(target, attributes, kwargs)
     end
 
@@ -323,6 +580,10 @@ module ValueRecord
     # delete!(id) has no baseline and deletes by primary key alone.
     # Returns a deeply frozen, unpersisted snapshot of the deleted row from RETURNING *.
     def delete!(target)
+      if target.instance_of?(self) && (current_adapter = adapter) && current_adapter.respond_to?(:execute_raw)
+        return fast_delete_snapshot(target, current_adapter)
+      end
+
       Deleter.new(self).call(target)
     end
 
@@ -360,6 +621,155 @@ module ValueRecord
     # - lock_version (integer column, if present) always increments ("table"."lock_version" + 1) and is rejected in update_only:.
     def upsert_all(rows, unique_by:, update_only: nil, returning: nil, batch_size: nil)
       Upserter.new(self).call(rows, unique_by:, update_only:, returning:, batch_size:)
+    end
+
+    private
+
+    def resolve_write_model_plan(current_adapter)
+      tname = respond_to?(:table_name) ? table_name.to_s : nil
+      return nil if tname.nil? || tname.empty?
+
+      cache = schema_cache || Schema::Cache.for_adapter(current_adapter)
+      pk_override = write_primary_key_override
+      metadata = cache.fetch(tname, primary_key: pk_override)
+      registry = type_registry
+      explicit_types = respond_to?(:explicit_attribute_types) ? explicit_attribute_types : nil
+      lock_col = locking_column
+
+      cached = @write_model_plan if defined?(@write_model_plan)
+      if cached && cached.metadata.equal?(metadata) && cached.registry.equal?(registry) &&
+          cached.explicit_types.equal?(explicit_types) && cached.locking_column == lock_col &&
+          cached.table_name == tname && cached.schema_cache.equal?(cache) && cached.pk_override == pk_override
+        return cached
+      end
+
+      plan = WriteModelPlan.new(
+        model: self,
+        table_name: tname,
+        metadata:,
+        registry:,
+        explicit_types:,
+        locking_column: lock_col,
+        schema_cache: cache,
+        pk_override:
+      )
+      @write_model_plan = plan
+    end
+
+    def write_primary_key_override
+      return nil unless respond_to?(:primary_key)
+      if respond_to?(:primary_key_explicit?)
+        return nil unless primary_key_explicit?
+
+        return primary_key.nil? ? false : primary_key
+      end
+
+      pk = primary_key
+      return nil if pk.nil? || pk == :id
+
+      pk
+    end
+
+    def fast_update_snapshot(record)
+      raise RecordNotPersistedError, "cannot update an unsaved #{self}" unless record.persisted?
+
+      record_changes = record.changes
+      return send(:rebaseline_unchanged, record) if record_changes.empty?
+
+      lock_col = locking_column
+      if lock_col && record_changes.key?(lock_col)
+        raise ArgumentError, "Cannot change locking column #{lock_col.inspect} on #{self}"
+      end
+      raise MissingPrimaryKeyError, "Primary key is not defined for #{self}" unless primary_key
+
+      current_adapter = adapter
+      return Updater.new(self).call(record) unless current_adapter&.respond_to?(:execute_raw)
+
+      return Updater.new(self).call(record) if lock_col && record.send(:baseline_fetch_or_nil, lock_col).nil?
+
+      plan = resolve_write_model_plan(current_adapter)
+      return Updater.new(self).call(record) unless plan&.pk_template_safe?
+
+      pk = plan.pk
+      raise ImmutablePrimaryKeyError, "cannot change primary key #{pk.inspect} on #{self}" if record_changes.key?(pk)
+
+      id = record.send(:baseline_fetch_or_nil, pk)
+      raise MissingPrimaryKeyError, "Missing primary key for #{self}" if id.nil?
+
+      pk_serialized = Types.serialize_once(plan.pk_codec, id, field: pk)
+      raise MissingPrimaryKeyError, "Missing primary key for #{self}" if pk_serialized.nil?
+
+      tmpl = plan.match_update_template(record_changes)
+      cols = tmpl.cols
+      codecs = tmpl.codecs
+      len = cols.length
+      binds = Array.new(len + (lock_col ? 3 : 1))
+      i = 0
+      while i < len
+        col = cols[i]
+        binds[i] = Types.serialize_once(codecs[i], record_changes[col][1], field: col)
+        i += 1
+      end
+      if lock_col
+        base_ver = record.send(:baseline_value, lock_col)
+        ver_serialized = Types.serialize_once(plan.lock_codec, base_ver, field: lock_col)
+        raise ArgumentError, "Missing baseline version for #{self}" if ver_serialized.nil?
+
+        next_ver = Integer(ver_serialized.to_s, 10) + 1
+        binds[len] = Types.serialize_once(plan.lock_codec, next_ver, field: lock_col)
+        binds[len + 1] = pk_serialized
+        binds[len + 2] = ver_serialized
+      else
+        binds[len] = pk_serialized
+      end
+
+      row = plan.execute_single_write(current_adapter, tmpl.sql, binds, category: :update)
+      if row.nil?
+        write_target = InsertTarget.new(self, snapshot: record)
+        write_target.raise_write_miss!(:update, write_target.snapshot_conditions)
+      end
+
+      row.instance_of?(self) ? row : send(:from_write_row, record, row.to_h)
+    end
+
+    def fast_delete_snapshot(record, current_adapter)
+      raise RecordNotPersistedError, "cannot delete an unsaved #{self}" unless record.persisted?
+      if respond_to?(:primary_key) && primary_key.nil?
+        raise MissingPrimaryKeyError, "Primary key is not defined for #{self}"
+      end
+
+      lock_col = locking_column
+      return Deleter.new(self).call(record) if lock_col && record.send(:baseline_fetch_or_nil, lock_col).nil?
+
+      plan = resolve_write_model_plan(current_adapter)
+      return Deleter.new(self).call(record) unless plan&.pk_template_safe?
+
+      pk = plan.pk
+      id = record.send(:baseline_fetch_or_nil, pk)
+      raise MissingPrimaryKeyError, "Missing primary key for #{self}" if id.nil?
+
+      pk_serialized = Types.serialize_once(plan.pk_codec, id, field: pk)
+      raise MissingPrimaryKeyError, "Missing primary key for #{self}" if pk_serialized.nil?
+
+      if lock_col
+        base_ver = record.send(:baseline_value, lock_col)
+        ver_serialized = Types.serialize_once(plan.lock_codec, base_ver, field: lock_col)
+        raise ArgumentError, "Missing baseline version for #{self}" if ver_serialized.nil?
+
+        sql = plan.delete_by_pk_and_lock_sql
+        binds = [pk_serialized, ver_serialized]
+      else
+        sql = plan.delete_by_pk_sql
+        binds = [pk_serialized]
+      end
+
+      row = plan.execute_single_write(current_adapter, sql, binds, category: :delete, persisted: false)
+      if row.nil?
+        write_target = InsertTarget.new(self, snapshot: record)
+        write_target.raise_write_miss!(:delete, write_target.snapshot_conditions)
+      end
+
+      row
     end
   end
 end

@@ -64,7 +64,14 @@ module ValueRecord
         return EMPTY_RESULT if null_relation? || limit_value == 0
 
         executor = resolve_calculation_executor!
-        compiled = with_state(@state.with(select_values: columns)).compiled_query
+        compiled = with_state(@state.replace_select_values(columns)).compiled_query
+        adapter = executor.adapter
+        if adapter.is_a?(Adapter) && adapter.respond_to?(:execute_raw)
+          return adapter.execute_raw(compiled.sql, compiled.binds, category: :select, preparable: compiled.preparable?) do |pg_result|
+            decode_plucked_pg_result(executor, pg_result, columns)
+          end
+        end
+
         result = execute_calculation_query(executor, compiled, preparable: compiled.preparable?)
         return EMPTY_RESULT if result.empty?
 
@@ -84,8 +91,172 @@ module ValueRecord
 
       private
 
+      def decode_plucked_pg_result(executor, pg_result, columns)
+        unless defined?(::PG::Result) && pg_result.instance_of?(::PG::Result) && !pg_result.instance_variable_get(:@vr_wire_encoding)
+          result = RowMapper.extract_fallback_result(pg_result)
+          return EMPTY_RESULT if result.empty?
+
+          return decode_plucked_rows(executor, result, columns)
+        end
+
+        ntuples = pg_result.ntuples
+        return EMPTY_RESULT if ntuples.zero?
+
+        nfields = pg_result.nfields
+        result_cols = Array.new(nfields) { |i| Result::Column.new(pg_result.fname(i).freeze, pg_result.ftype(i), 0, -1) }
+        nodes = resolve_plucked_nodes_from_columns(executor, result_cols, columns)
+        type_map_entry = RowMapper.pg_type_map_for(executor.type_registry)
+        c_ops_by_oid = type_map_entry.c_ops_by_oid
+        codecs_by_oid = type_map_entry.codecs_by_oid
+
+        kinds = Array.new(nfields)
+        post_codecs = Array.new(nfields)
+        post_names = Array.new(nfields)
+        decoders = Array.new(nfields)
+        column_coders = nil
+        needs_post = false
+
+        i = 0
+        while i < nfields
+          node = nodes[i]
+          oid = result_cols[i].oid
+          field = model_attribute_field(node)
+          override = field ? @model.explicit_attribute_types[field] : nil
+          name = field || field_name_for_node(node, result_cols[i].name.to_sym)
+          post_names[i] = name
+
+          if !override && (c_op = c_ops_by_oid[oid])
+            kinds[i] = c_op
+            post_codecs[i] = codecs_by_oid[oid]
+            needs_post = true unless c_op == :direct
+          else
+            if c_ops_by_oid.key?(oid)
+              column_coders ||= type_map_entry.type_map.build_column_map(pg_result).coders.dup
+              column_coders[i] = nil
+            end
+            kinds[i] = :decoder
+            decoders[i] = build_node_decoder(executor, node, oid, fallback_name: result_cols[i].name.to_sym)
+            needs_post = true
+          end
+          i += 1
+        end
+
+        pg_result.type_map = column_coders ? ::PG::TypeMapByColumn.new(column_coders) : type_map_entry.type_map
+
+        if nfields == 1
+          vals = pg_result.column_values(0)
+          if needs_post
+            post_process_plucked_column!(vals, kinds[0], post_codecs[0], post_names[0], decoders[0])
+          end
+          return vals.freeze
+        end
+
+        rows = pg_result.values
+        r = 0
+        while r < ntuples
+          row = rows[r]
+          if needs_post
+            c = 0
+            while c < nfields
+              kind = kinds[c]
+              unless kind == :direct
+                val = row[c]
+                row[c] = post_process_plucked_cell(val, kind, post_codecs[c], post_names[c], decoders[c])
+              end
+              c += 1
+            end
+          end
+          row.freeze
+          r += 1
+        end
+        rows.freeze
+      end
+
+      def post_process_plucked_column!(vals, kind, codec, name, decoder)
+        i = 0
+        len = vals.length
+        case kind
+        when :string
+          while i < len
+            val = vals[i]
+            unless val.nil?
+              if val.encoding.equal?(Encoding::UTF_8) && val.valid_encoding? && !val.include?("\0")
+                val.freeze
+              else
+                vals[i] = codec.deserialize(val, field: name)
+              end
+            end
+            i += 1
+          end
+        when :timestamp
+          while i < len
+            val = vals[i]
+            unless val.nil?
+              vals[i] = post_process_plucked_timestamp(val, codec, name)
+            end
+            i += 1
+          end
+        when :date
+          while i < len
+            val = vals[i]
+            unless val.nil?
+              vals[i] = post_process_plucked_date(val, codec, name)
+            end
+            i += 1
+          end
+        when :decoder
+          while i < len
+            vals[i] = decoder.call(vals[i])
+            i += 1
+          end
+        end
+      end
+
+      def post_process_plucked_cell(val, kind, codec, name, decoder)
+        case kind
+        when :string
+          return nil if val.nil?
+          if val.encoding.equal?(Encoding::UTF_8) && val.valid_encoding? && !val.include?("\0")
+            val.freeze
+          else
+            codec.deserialize(val, field: name)
+          end
+        when :timestamp
+          val.nil? ? nil : post_process_plucked_timestamp(val, codec, name)
+        when :date
+          val.nil? ? nil : post_process_plucked_date(val, codec, name)
+        when :decoder
+          decoder.call(val)
+        else
+          val
+        end
+      end
+
+      def post_process_plucked_timestamp(val, codec, name)
+        if val.instance_of?(Time)
+          utc = val.utc
+          utc.year.between?(-4712, 294_276) ? utc.freeze : codec.cast(utc, field: name)
+        else
+          val = codec.deserialize(val, field: name) if val.is_a?(String)
+          codec.cast(val, field: name)
+        end
+      end
+
+      def post_process_plucked_date(val, codec, name)
+        if val.instance_of?(::Date)
+          if val.start == ::Date::GREGORIAN && val.year.between?(-4712, 5_874_897)
+            val.freeze
+          else
+            codec.cast(val, field: name)
+          end
+        else
+          val = codec.deserialize(val, field: name) if val.is_a?(String)
+          codec.cast(val, field: name)
+        end
+      end
+
       def decode_plucked_rows(executor, result, columns)
-        nodes = resolve_plucked_nodes(executor, result, columns)
+        nodes = resolve_plucked_nodes_from_columns(executor, result.column_types, columns)
         decoders = result.column_types.map.with_index do |column, index|
           build_node_decoder(executor, nodes[index], column.oid, fallback_name: column.name.to_sym)
         end
@@ -100,8 +271,7 @@ module ValueRecord
         end.freeze
       end
 
-      def resolve_plucked_nodes(executor, result, columns)
-        result_columns = result.column_types
+      def resolve_plucked_nodes_from_columns(executor, result_columns, columns)
         return result_columns.map { |col| @table[col.name] } if columns.empty?
 
         unwrapped = columns.map { |node| unwrap_alias_node(node) }

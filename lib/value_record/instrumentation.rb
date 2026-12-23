@@ -100,6 +100,10 @@ module ValueRecord
         emit_query_event(sql, bind_count, category, duration_ms, affected_rows, error)
       end
 
+      def record_event(sql, bind_count, category, duration_ms, affected_rows, error = nil)
+        emit_query_event(sql, bind_count, category, duration_ms, affected_rows, error)
+      end
+
       private
 
       def emit_query_event(sql, bind_count, category, duration_ms, affected_rows, error)

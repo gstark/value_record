@@ -83,6 +83,8 @@ module ValueRecord
         @default_schema = -default_schema.to_s unless default_schema.nil?
         @entries = {}
         @fast_entries = {}
+        @entries_snapshot = nil
+        @fast_snapshot = nil
         @in_flight = {}
         @generation = 0
         @mutex = Mutex.new
@@ -92,23 +94,40 @@ module ValueRecord
       def fetch(table_name, schema: nil, primary_key: nil)
         sp_key = current_search_path_key(table_name, schema)
         tx_stack = active_transaction_stack
-        if tx_stack.nil? && sp_key.nil? && schema.nil? && primary_key.nil?
+        has_tx_overlays = tx_stack && tx_stack_has_overlays?(tx_stack)
+        if !has_tx_overlays && sp_key.nil? && schema.nil? && primary_key.nil? && @pid == Process.pid
           fast_key = table_name.is_a?(Symbol) ? table_name.name : table_name
           if fast_key.is_a?(String)
+            snap = @fast_snapshot
+            if snap && (hit = snap[fast_key])
+              return hit
+            end
+
             hit = @mutex.synchronize do
               reset_on_fork!
-              @fast_entries[fast_key]
+              found = @fast_entries[fast_key]
+              @fast_snapshot = @fast_entries.dup.freeze if found && @fast_snapshot.nil?
+              found
             end
             return hit if hit
           end
         end
 
         key = normalize_key(table_name, schema, primary_key, sp_key)
-        return fetch_in_transaction(tx_stack, key, sp_key) if tx_stack
+        return fetch_in_transaction(tx_stack, key, sp_key, has_tx_overlays) if tx_stack
+
+        if @pid == Process.pid
+          snap = @entries_snapshot
+          if snap && (hit = snap[key])
+            return hit
+          end
+        end
 
         hit = @mutex.synchronize do
           reset_on_fork!
-          @entries[key]
+          found = @entries[key]
+          @entries_snapshot = @entries.dup.freeze if found && @entries_snapshot.nil?
+          found
         end
         return hit if hit
 
@@ -177,6 +196,13 @@ module ValueRecord
       def cached?(table_name, schema: nil, primary_key: nil)
         tx_stack = active_transaction_stack
         if tx_stack.nil?
+          snap = @entries_snapshot
+          if snap
+            return false if snap.empty?
+
+            key = normalize_key(table_name, schema, primary_key, current_search_path_key(table_name, schema))
+            return snap.key?(key)
+          end
           return false if @mutex.synchronize { @entries.empty? }
 
           key = normalize_key(table_name, schema, primary_key, current_search_path_key(table_name, schema))
@@ -184,9 +210,14 @@ module ValueRecord
         end
 
         key = normalize_key(table_name, schema, primary_key, current_search_path_key(table_name, schema))
-        tx_hit, tx_invalidated = lookup_in_transaction(tx_stack, key)
-        return true if tx_hit
-        return false if tx_invalidated
+        if tx_stack_has_overlays?(tx_stack)
+          tx_hit, tx_invalidated = lookup_in_transaction(tx_stack, key)
+          return true if tx_hit
+          return false if tx_invalidated
+        end
+
+        snap = @entries_snapshot
+        return snap.key?(key) if snap
 
         @mutex.synchronize { @entries.key?(key) }
       end
@@ -202,6 +233,8 @@ module ValueRecord
 
         @mutex.synchronize do
           @generation += 1
+          @entries_snapshot = nil
+          @fast_snapshot = nil
           @entries.delete_if do |key, metadata|
             if self.class.key_matches?(key, target_schema, target_name, all_primary_keys, target_pk, resolved_schema: metadata.schema)
               key_schema, key_name, key_pk = key
@@ -232,6 +265,8 @@ module ValueRecord
         @mutex.synchronize do
           @entries.clear
           @fast_entries.clear
+          @entries_snapshot = nil
+          @fast_snapshot = nil
           @in_flight.clear
           @generation += 1
         end
@@ -256,6 +291,16 @@ module ValueRecord
         overlays[object_id] ||= TxOverlay.new
       end
 
+      def tx_stack_has_overlays?(tx_stack)
+        i = tx_stack.length - 1
+        while i >= 0
+          return true if tx_stack[i].schema_cache_entries
+
+          i -= 1
+        end
+        false
+      end
+
       def lookup_in_transaction(tx_stack, key)
         cache_id = object_id
         tx_stack.reverse_each do |frame|
@@ -271,14 +316,25 @@ module ValueRecord
         [nil, false]
       end
 
-      def fetch_in_transaction(tx_stack, key, sp_key)
-        tx_hit, tx_invalidated = lookup_in_transaction(tx_stack, key)
-        return tx_hit if tx_hit
+      def fetch_in_transaction(tx_stack, key, sp_key, has_tx_overlays = true)
+        tx_invalidated = false
+        if has_tx_overlays
+          tx_hit, tx_invalidated = lookup_in_transaction(tx_stack, key)
+          return tx_hit if tx_hit
+        end
 
         unless tx_invalidated
+          if @pid == Process.pid
+            snap = @entries_snapshot
+            if snap && (hit = snap[key])
+              return hit
+            end
+          end
           hit = @mutex.synchronize do
             reset_on_fork!
-            @entries[key]
+            found = @entries[key]
+            @entries_snapshot = @entries.dup.freeze if found && @entries_snapshot.nil?
+            found
           end
           return hit if hit
         end
@@ -299,8 +355,12 @@ module ValueRecord
 
       def store_entry!(key, metadata)
         @entries[key] = metadata
+        @entries_snapshot = nil
         key_schema, key_name, key_pk = key
-        @fast_entries[key_name] = metadata if key_pk.nil? && key_schema == @default_schema
+        if key_pk.nil? && key_schema == @default_schema
+          @fast_entries[key_name] = metadata
+          @fast_snapshot = nil
+        end
       end
 
       def fetch_direct(key, resolved_schema, name, normalized_pk, generation)

@@ -7,7 +7,9 @@ module ValueRecord
 
       def initialize(schema:, name:, columns:, relation_kind:, primary_key:, oid: nil)
         @cache_token = Object.new.freeze
-        super(schema: -schema, name: -name, columns: columns.dup.freeze, relation_kind:, primary_key:, oid:)
+        frozen_columns = columns.dup.freeze
+        @columns_by_name = frozen_columns.each_with_object({}) { |col, map| map[col.name] = col }.freeze
+        super(schema: -schema, name: -name, columns: frozen_columns, relation_kind:, primary_key:, oid:)
       end
 
       def qualified_name
@@ -19,8 +21,7 @@ module ValueRecord
       end
 
       def column(name)
-        key = name.to_sym
-        columns.find { |column| column.name == key }
+        @columns_by_name[name.is_a?(Symbol) ? name : name.to_sym]
       end
 
       def column!(name)

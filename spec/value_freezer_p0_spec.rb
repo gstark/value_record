@@ -98,7 +98,7 @@ RSpec.describe ValueRecord::ValueFreezer do
   it "copies unfrozen records in direct and nested attributes" do
     child = model.new(1).dup
     values = [+"one"]
-    child.instance_variable_set(:@attributes, {v: values})
+    child.instance_variable_set(:@v, values)
     direct = model.new(child).v
     nested = ValueRecord::Projection.new(v: [child]).v.first
     values.first.clear

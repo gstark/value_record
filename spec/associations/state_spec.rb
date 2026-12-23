@@ -21,7 +21,7 @@ RSpec.describe ValueRecord::Record, "association state" do
     expect(loaded).to eq(original)
     expect(loaded).to eql(original)
     expect(loaded.hash).to eq(original.hash)
-    expect(loaded.to_h).to equal(original.to_h)
+    expect(loaded.to_h).to eq(original.to_h)
     expect(loaded.members).to eq(original.members)
     expect(loaded.deconstruct).to eq(original.deconstruct)
     expect(loaded.deconstruct_keys(nil)).to eq(original.to_h)
@@ -29,7 +29,7 @@ RSpec.describe ValueRecord::Record, "association state" do
     expect(loaded.changes).to eq(original.changes)
     expect(loaded.changed?).to be(original.changed?)
     expect(loaded.persisted?).to be(original.persisted?)
-    expect(loaded.instance_variable_get(:@baseline)).to equal(original.instance_variable_get(:@baseline))
+    expect(loaded.instance_variable_get(:@__vr_baseline)).to equal(original.instance_variable_get(:@__vr_baseline))
   end
 
   before do
@@ -221,7 +221,7 @@ RSpec.describe ValueRecord::Record, "association state" do
   it "never traverses a cycle for equality, hashing, inspection, attributes or changes" do
     User.belongs_to :manager, class_name: "User"
     cyclic = user.dup
-    cyclic.instance_variable_set(:@loaded_associations, {manager: cyclic}.freeze)
+    cyclic.instance_variable_set(:@__vr_loaded_associations, {manager: cyclic}.freeze)
     cyclic.freeze
 
     expect(cyclic.association(:manager)).to equal(cyclic)

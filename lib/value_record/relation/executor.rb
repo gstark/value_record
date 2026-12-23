@@ -25,41 +25,63 @@ module ValueRecord
         def initialize
           @entries = {}.freeze
           @mutex = Mutex.new
+          @last_entry = nil
         end
 
-        def resolve_find(model, table, metadata, registry, compiler)
-          entry, mapper = fetch_entry(model, table, metadata, registry)
-          return nil unless entry.pk && entry.pk_codec
+        def with_find(model, table, metadata, registry, compiler)
+          explicit_types = explicit_types_for(model)
+          entry = @last_entry
+          mapper = matched_entry_mapper(entry, model, table, metadata, registry, explicit_types)
+          unless mapper
+            entry, mapper = fetch_entry_with_types(model, table, metadata, registry, explicit_types)
+            @last_entry = entry
+          end
+          return :missing_pk unless entry.pk && entry.pk_codec
 
           sql = entry.find_sql
           unless sql
             bind = Arel::Nodes::BindParam.new(Arel::BindValue.wrap(1, name: entry.pk))
             sql = compiler.compile(table.from.project(table[STAR]).where(table[entry.pk].eq(bind)).take(1)).sql
             entry, mapper = update_entry(model, table, metadata, registry) { |current| current.with(find_sql: sql) }
+            @last_entry = entry
           end
-          [entry.pk, entry.pk_codec, entry.find_sql, mapper]
+          yield entry.pk, entry.pk_codec, entry.find_sql, mapper
         end
 
-        def resolve_first(model, table, metadata, registry, compiler)
-          entry, mapper = fetch_entry(model, table, metadata, registry)
-          return nil unless entry.pk
+        def with_first(model, table, metadata, registry, compiler)
+          explicit_types = explicit_types_for(model)
+          entry = @last_entry
+          mapper = matched_entry_mapper(entry, model, table, metadata, registry, explicit_types)
+          unless mapper
+            entry, mapper = fetch_entry_with_types(model, table, metadata, registry, explicit_types)
+            @last_entry = entry
+          end
+          return :missing_pk unless entry.pk
 
           sql = entry.first_sql
           unless sql
             sql = compiler.compile(table.from.project(table[STAR]).order(table[entry.pk].asc).take(1)).sql
             entry, mapper = update_entry(model, table, metadata, registry) { |current| current.with(first_sql: sql) }
+            @last_entry = entry
           end
-          [entry.first_sql, mapper]
+          yield entry.first_sql, mapper
         end
 
-        def resolve_take(model, table, metadata, registry, compiler)
-          entry, mapper = fetch_entry(model, table, metadata, registry)
+        def with_take(model, table, metadata, registry, compiler)
+          explicit_types = explicit_types_for(model)
+          entry = @last_entry
+          mapper = matched_entry_mapper(entry, model, table, metadata, registry, explicit_types)
+          unless mapper
+            entry, mapper = fetch_entry_with_types(model, table, metadata, registry, explicit_types)
+            @last_entry = entry
+          end
           sql = entry.take_sql
           unless sql
             sql = compiler.compile(table.from.project(table[STAR]).take(1)).sql
             entry, mapper = update_entry(model, table, metadata, registry) { |current| current.with(take_sql: sql) }
+            @last_entry = entry
           end
-          [entry.take_sql, mapper]
+          yield entry.take_sql, mapper
         end
 
         private
@@ -89,8 +111,7 @@ module ValueRecord
           refs[:mapper]
         end
 
-        def fetch_entry(model, table, metadata, registry)
-          explicit_types = explicit_types_for(model)
+        def fetch_entry_with_types(model, table, metadata, registry, explicit_types)
           key = cache_key(model, table, metadata, registry, explicit_types)
           cached = @entries[key]
           if (mapper = matched_entry_mapper(cached, model, table, metadata, registry, explicit_types))
@@ -228,6 +249,16 @@ module ValueRecord
       end
 
       def compile(relation)
+        if @compiler.equal?(Arel::Compiler.relation_default) &&
+            relation.joins_values.empty? &&
+            relation.group_values.empty? &&
+            relation.having_clause.empty? &&
+            relation.lock_value.nil? &&
+            !relation.null_relation?
+          compiled = compile_simple_relation(relation)
+          return compiled if compiled
+        end
+
         @compiler.compile(self.class.build_select_manager(relation))
       end
 
@@ -265,6 +296,22 @@ module ValueRecord
           registry: @type_registry,
           mode: mode
         )
+        if !eager_loads.empty? && mode == :record && @adapter.respond_to?(:execute_raw)
+          raw_result = execute_mapped_raw_rows(
+            compiled.sql,
+            compiled.binds,
+            mapper,
+            preparable: compiled.preparable?,
+            relation:, metadata:, mode:
+          )
+          if raw_result
+            raw_kind, layout_or_members, raw_rows = raw_result
+            return EMPTY_RESULT if raw_rows.empty?
+
+            return Associations::Preloader.preload_from_raw_rows(target_model, raw_kind, layout_or_members, raw_rows, eager_loads)
+          end
+        end
+
         records = execute_mapped(
           compiled.sql,
           compiled.binds,
@@ -285,48 +332,228 @@ module ValueRecord
       def execute_find_by_pk(relation, id)
         metadata = table_metadata(relation)
         target_model = relation.model || @model
-        resolved = @point_templates.resolve_find(target_model, relation.table, metadata, @type_registry, @compiler)
-        return :missing_pk unless resolved
+        @point_templates.with_find(target_model, relation.table, metadata, @type_registry, @compiler) do |pk, pk_codec, find_sql, mapper|
+          bound = begin
+            if pk_codec.respond_to?(:unboundable?)
+              cast, type = Types.prepare_bind(pk_codec, id, field: pk)
+              return nil if cast.nil? || pk_codec.unboundable?(cast)
 
-        pk, pk_codec, find_sql, mapper = resolved
-        bound = begin
-          if pk_codec.respond_to?(:unboundable?)
-            cast, type = Types.prepare_bind(pk_codec, id, field: pk)
-            return nil if cast.nil? || pk_codec.unboundable?(cast)
-
-            Arel::BindValue.serialize_value(type, cast, pk)
-          else
-            Types.serialize_once(pk_codec, id, field: pk)
+              Arel::BindValue.serialize_value(type, cast, pk)
+            else
+              Types.serialize_once(pk_codec, id, field: pk)
+            end
+          rescue Types::RangeError
+            return nil
           end
-        rescue Types::RangeError
-          return nil
-        end
-        return nil if bound.nil?
+          return nil if bound.nil?
 
-        execute_mapped(find_sql, [bound], mapper, preparable: true, relation:, metadata:).first
+          execute_mapped_first(find_sql, [bound], mapper, preparable: true, relation:, metadata:)
+        end
       end
 
       def execute_first(relation)
         metadata = table_metadata(relation)
         target_model = relation.model || @model
-        resolved = @point_templates.resolve_first(target_model, relation.table, metadata, @type_registry, @compiler)
-        return :missing_pk unless resolved
-
-        first_sql, mapper = resolved
-        execute_mapped(first_sql, EMPTY_BINDS, mapper, preparable: true, relation:, metadata:).first
+        @point_templates.with_first(target_model, relation.table, metadata, @type_registry, @compiler) do |first_sql, mapper|
+          execute_mapped_first(first_sql, EMPTY_BINDS, mapper, preparable: true, relation:, metadata:)
+        end
       end
 
       def execute_take(relation)
         metadata = table_metadata(relation)
         target_model = relation.model || @model
-        take_sql, mapper = @point_templates.resolve_take(target_model, relation.table, metadata, @type_registry, @compiler)
-        execute_mapped(take_sql, EMPTY_BINDS, mapper, preparable: true, relation:, metadata:).first
+        @point_templates.with_take(target_model, relation.table, metadata, @type_registry, @compiler) do |take_sql, mapper|
+          execute_mapped_first(take_sql, EMPTY_BINDS, mapper, preparable: true, relation:, metadata:)
+        end
       end
 
       private
 
+      def compile_simple_relation(relation)
+        table = relation.table
+        return nil unless table.instance_of?(Arel::Table) && table.table_alias.nil? && !table.name.is_a?(Arel::Nodes::Node)
+
+        quoter = Arel::Quoter.default
+        quoted_table = quoter.quote_table_name(table.name)
+        sql = (relation.distinct_value == true) ? +"SELECT DISTINCT " : +"SELECT "
+
+        selects = relation.select_values
+        if selects.empty?
+          sql << quoted_table << ".*"
+        else
+          i = 0
+          len = selects.length
+          while i < len
+            node = selects[i]
+            return nil unless node.instance_of?(Arel::Attributes::Attribute) && node.relation.equal?(table)
+
+            sql << ", " unless i == 0
+            sql << quoted_table << "." << quoter.quote_column_name(node.name)
+            i += 1
+          end
+        end
+
+        sql << " FROM " << quoted_table
+
+        binds = nil
+        untrusted_binds = false
+        predicates = relation.where_clause.predicates
+        unless predicates.empty?
+          sql << " WHERE "
+          i = 0
+          len = predicates.length
+          while i < len
+            sql << " AND " unless i == 0
+            pred = predicates[i]
+            case pred
+            when Arel::Nodes::Equality
+              res = append_simple_comparison(sql, pred, table, quoted_table, quoter, " = ", " IS NULL", binds ||= [])
+            when Arel::Nodes::NotEqual
+              res = append_simple_comparison(sql, pred, table, quoted_table, quoter, " != ", " IS NOT NULL", binds ||= [])
+            when Arel::Nodes::GreaterThan
+              res = append_simple_comparison(sql, pred, table, quoted_table, quoter, " > ", nil, binds ||= [])
+            when Arel::Nodes::GreaterThanOrEqual
+              res = append_simple_comparison(sql, pred, table, quoted_table, quoter, " >= ", nil, binds ||= [])
+            when Arel::Nodes::LessThan
+              res = append_simple_comparison(sql, pred, table, quoted_table, quoter, " < ", nil, binds ||= [])
+            when Arel::Nodes::LessThanOrEqual
+              res = append_simple_comparison(sql, pred, table, quoted_table, quoter, " <= ", nil, binds ||= [])
+            when Arel::Nodes::Between
+              res = append_simple_between(sql, pred, table, quoted_table, quoter, binds ||= [])
+            else
+              return nil
+            end
+            return nil unless res
+
+            untrusted_binds = true if res.equal?(:untrusted)
+            i += 1
+          end
+        end
+
+        orders = relation.order_values
+        unless orders.empty?
+          sql << " ORDER BY "
+          i = 0
+          len = orders.length
+          while i < len
+            sql << ", " unless i == 0
+            ord = orders[i]
+            if ord.instance_of?(Arel::Nodes::Ascending) && ord.expr.instance_of?(Arel::Attributes::Attribute) && ord.expr.relation.equal?(table)
+              sql << quoted_table << "." << quoter.quote_column_name(ord.expr.name) << " ASC"
+            elsif ord.instance_of?(Arel::Nodes::Descending) && ord.expr.instance_of?(Arel::Attributes::Attribute) && ord.expr.relation.equal?(table)
+              sql << quoted_table << "." << quoter.quote_column_name(ord.expr.name) << " DESC"
+            else
+              return nil
+            end
+            i += 1
+          end
+        end
+
+        unless relation.limit_value.nil?
+          sql << " LIMIT " << relation.limit_value.to_s
+        end
+        unless relation.offset_value.nil?
+          sql << " OFFSET " << relation.offset_value.to_s
+        end
+
+        frozen_sql = sql.freeze
+        frozen_binds = (binds.nil? || binds.empty?) ? EMPTY_BINDS : binds.freeze
+        if untrusted_binds
+          Arel::CompiledQuery.new(sql: frozen_sql, binds: frozen_binds, preparable: true)
+        else
+          Arel::CompiledQuery.from_trusted(frozen_sql, frozen_binds, true)
+        end
+      end
+
+      def append_simple_between(sql, pred, table, quoted_table, quoter, binds)
+        left = pred.left
+        right = pred.right
+        return false unless left.instance_of?(Arel::Attributes::Attribute) && left.relation.equal?(table)
+        return false unless right.instance_of?(Arel::Nodes::And) && right.children.length == 2
+
+        lo = right.children[0]
+        hi = right.children[1]
+        return false unless lo.instance_of?(Arel::Nodes::BindParam) && hi.instance_of?(Arel::Nodes::BindParam)
+
+        lo_bv = lo.value
+        hi_bv = hi.value
+        return false unless lo_bv.instance_of?(Arel::BindValue) && hi_bv.instance_of?(Arel::BindValue)
+        return false if lo_bv.unboundable? || hi_bv.unboundable?
+
+        lo_val = lo_bv.value_for_database
+        hi_val = hi_bv.value_for_database
+        binds << lo_val
+        lo_idx = binds.length
+        binds << hi_val
+        hi_idx = binds.length
+        sql << quoted_table << "." << quoter.quote_column_name(left.name) << " BETWEEN $" << lo_idx.to_s << " AND $" << hi_idx.to_s
+        (simple_trusted_bind?(lo_val, lo_bv.type) && simple_trusted_bind?(hi_val, hi_bv.type)) ? true : :untrusted
+      end
+
+      def simple_trusted_bind?(val, type)
+        val.nil? || val.equal?(true) || val.equal?(false) || val.is_a?(Integer) || val.is_a?(Float) ||
+          (val.instance_of?(String) && val.frozen? && Types.trusted_builtin_codec?(type))
+      end
+
+      def append_simple_comparison(sql, pred, table, quoted_table, quoter, op, null_op, binds)
+        left = pred.left
+        return false unless left.instance_of?(Arel::Attributes::Attribute) && left.relation.equal?(table)
+
+        right = pred.right
+        if right.nil? || (right.instance_of?(Arel::Nodes::Casted) && right.value.nil?)
+          return false unless null_op
+
+          sql << quoted_table << "." << quoter.quote_column_name(left.name) << null_op
+          return true
+        end
+
+        return false unless right.instance_of?(Arel::Nodes::BindParam)
+
+        bv = right.value
+        return false unless bv.instance_of?(Arel::BindValue)
+        return false if bv.unboundable?
+
+        val = bv.value_for_database
+        binds << val
+        sql << quoted_table << "." << quoter.quote_column_name(left.name) << op << "$" << binds.length.to_s
+        simple_trusted_bind?(val, bv.type) || :untrusted
+      end
+
+      def execute_mapped_first(sql, binds, mapper, relation:, metadata:, preparable: false)
+        if @adapter.respond_to?(:execute_raw)
+          model = relation.model || @model
+          @adapter.execute_raw(sql, binds, category: :select, preparable:) do |pg_result|
+            if table_changed?(relation, metadata, pg_result)
+              @adapter.mark_search_path_dirty! if @adapter.respond_to?(:mark_search_path_dirty!)
+              mapper = reloaded_mapper(relation.table.name, model, :record)
+            end
+            mapper.map_pg_first(pg_result)
+          rescue IncompleteRecordError
+            reloaded_mapper(relation.table.name, model).map_pg_first(pg_result)
+          end
+        else
+          execute_mapped(sql, binds, mapper, relation:, metadata:, preparable:).first
+        end
+      end
+
       def table_metadata(relation)
         @schema_cache.fetch(relation.table.name, primary_key: @primary_key)
+      end
+
+      def execute_mapped_raw_rows(sql, binds, mapper, relation:, metadata:, preparable: false, mode: :record)
+        reload_table = relation.table.name if mode == :record
+        model = relation.model || @model
+        @adapter.execute_raw(sql, binds, category: :select, preparable:) do |pg_result|
+          if table_changed?(relation, metadata, pg_result)
+            @adapter.mark_search_path_dirty! if @adapter.respond_to?(:mark_search_path_dirty!)
+            mapper = reloaded_mapper(relation.table.name, model, mode)
+          end
+          mapper.map_pg_raw_rows(pg_result)
+        rescue IncompleteRecordError
+          raise unless reload_table
+
+          reloaded_mapper(reload_table, model).map_pg_raw_rows(pg_result)
+        end
       end
 
       def execute_mapped(sql, binds, mapper, relation:, metadata:, preparable: false, mode: :record)

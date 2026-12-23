@@ -30,6 +30,21 @@ module ValueRecord
         loaded.merge(additions).freeze
       end
 
+      def self.after_single_update(model, loaded, changed_key, current_val, new_val)
+        return loaded if loaded.empty?
+        return loaded if ValueEquality.eql?(new_val, current_val)
+
+        dropped = nil
+        loaded.each_key do |name|
+          reflection = model.reflect_on_association!(name)
+          key = reflection.belongs_to? ? reflection.foreign_key : reflection.primary_key
+          (dropped ||= []) << name if key.equal?(changed_key)
+        end
+        return loaded unless dropped
+
+        loaded.except(*dropped).freeze
+      end
+
       def self.after_update(model, loaded, attributes, updates)
         return loaded if loaded.empty?
 
