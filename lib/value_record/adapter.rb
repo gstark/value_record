@@ -15,7 +15,7 @@ module ValueRecord
     RETRYABLE_PREPARED_CATEGORIES = %i[select schema].freeze
     SELECT_SQL_PATTERN = /\A\s*SELECT\b/i
     Transaction = Struct.new(:rollback_only, :savepoint_count, :connection, :pid, :thread, :search_path_touched,
-      :backend_pid, :schema_cache_entries, :after_commit_blocks)
+      :backend_pid, :schema_cache_entries, :after_commit_blocks, :after_rollback_blocks)
     TxMarker = Data.define(:frame_ref, :provider_id, :poisoned)
     private_constant :TxMarker
     SAVEPOINT_MUTEX = Mutex.new
@@ -314,6 +314,16 @@ module ValueRecord
       nil
     end
 
+    # Outside a transaction there is nothing to roll back, and the block is dropped.
+    def after_rollback(&block)
+      raise ArgumentError, "A block is required" unless block
+
+      if (stack = transaction_stack)
+        (stack.last.after_rollback_blocks ||= []) << block
+      end
+      nil
+    end
+
     # Joined blocks share a rollback decision. A joined Rollback returns nil
     # immediately, but the enclosing transaction rolls back when it exits.
     def transaction(requires_new: false, isolation: nil, &block)
@@ -332,6 +342,7 @@ module ValueRecord
       end
 
       committed_blocks = []
+      rolled_back_blocks = []
       value = with_connection do |connection|
         external_tx = external_transaction_active?(connection)
         if external_tx && isolation
@@ -346,13 +357,15 @@ module ValueRecord
         begin
           reset_savepoint_counter(connection) unless external_tx
           savepoint = external_tx ? next_savepoint_name(connection) : nil
-          run_transaction(stack, connection:, savepoint:, isolation: (external_tx ? nil : isolation), committed_blocks:, &block)
+          run_transaction(stack, connection:, savepoint:, isolation: (external_tx ? nil : isolation), committed_blocks:, rolled_back_blocks:, &block)
         ensure
           @tx_mutex.synchronize { @tx_stacks.delete(Fiber.current) }
         end
       end
-      run_after_commit_blocks(committed_blocks)
+      run_blocks(committed_blocks)
       value
+    ensure
+      run_after_rollback_blocks(rolled_back_blocks, original: $!) if rolled_back_blocks&.any?
     end
 
     def subscribe(subscriber = nil, &block)
@@ -644,17 +657,24 @@ module ValueRecord
       frame.rollback_only = true unless completed
     end
 
-    def run_after_commit_blocks(blocks)
+    def run_blocks(blocks)
       first_error = nil
       blocks.each do |block|
         block.call
-      rescue Exception => error # standard:disable Lint/RescueException -- Every registered block must run after a successful commit.
+      rescue Exception => error # standard:disable Lint/RescueException -- Every registered block must run.
         first_error ||= error
       end
       raise first_error if first_error
     end
 
-    def run_transaction(stack, connection:, savepoint: nil, isolation: nil, committed_blocks: nil)
+    # The error that rolled the transaction back is more important than one from a block.
+    def run_after_rollback_blocks(blocks, original:)
+      run_blocks(blocks)
+    rescue Exception # standard:disable Lint/RescueException -- An error of a block must not hide the original one.
+      raise unless original
+    end
+
+    def run_transaction(stack, connection:, savepoint: nil, isolation: nil, committed_blocks: nil, rolled_back_blocks: nil)
       tx_pid = Process.pid
       ensure_float_precision(connection) unless savepoint
       started = false
@@ -742,9 +762,21 @@ module ValueRecord
         destination = stack.last ? (stack.last.after_commit_blocks ||= []) : committed_blocks
         destination.concat(frame.after_commit_blocks)
       end
+      if frame.after_rollback_blocks && stack.last
+        (stack.last.after_rollback_blocks ||= []).concat(frame.after_rollback_blocks)
+      end
 
+      finished = true
       value
     ensure
+      if !finished && frame&.after_rollback_blocks && tx_pid == Process.pid
+        # An inner savepoint runs its blocks now, and the outermost frame after the checkin.
+        if stack.empty?
+          rolled_back_blocks.concat(frame.after_rollback_blocks)
+        else
+          run_after_rollback_blocks(frame.after_rollback_blocks, original: $!)
+        end
+      end
       # SET LOCAL expires at commit, and even a session SET can revert on rollback.
       mark_search_path_dirty!(connection) if frame&.search_path_touched && tx_pid == Process.pid
     end

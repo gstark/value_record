@@ -492,6 +492,10 @@ end
 completed.first # => :reviewed
 ```
 
+`adapter.after_rollback` requires a block and returns `nil`. The block runs when the
+transaction or savepoint that holds it rolls back, or when one around it does.
+Outside a transaction the block is dropped.
+
 ## Query instrumentation
 
 Query instrumentation is opt-in and carries zero overhead when no subscribers are attached. Use `adapter.capture_queries` or `adapter.count_queries` to inspect executed statements. Each `ValueRecord::QueryEvent` records `category`, `sql`, `bind_count`, `duration_ms`, `affected_rows`, `schema`, `error_class`, `sqlstate`, and `constraint_name`, and never leaks bind values.

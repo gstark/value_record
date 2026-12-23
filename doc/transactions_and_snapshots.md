@@ -79,6 +79,26 @@ When a borrowed connection already has an open transaction, ValueRecord uses a
 savepoint for its outermost frame. Its blocks run when that savepoint is released.
 The library cannot observe the owner's eventual commit or rollback.
 
+## After-rollback blocks
+
+`adapter.after_rollback { ... }` registers a block on this adapter and fiber.
+It requires a block and returns `nil`. Use it to undo work that the database does
+not hold, such as a stored file. Outside a transaction, the block is dropped.
+
+The block runs once, when its savepoint or a transaction around it rolls back.
+A released savepoint transfers its blocks to its parent. An exception, a
+`Rollback`, a nonlocal exit, a failed COMMIT and a lost connection all count as
+a rollback. A successful outermost commit discards the blocks.
+
+Blocks of the outermost transaction run after the connection is returned to the
+pool. Blocks of a savepoint run at once, inside the transaction around it.
+If a block raises, the other blocks still run. The error that caused the rollback
+keeps its place. Without such an error, the first error of a block is raised.
+
+On a borrowed connection with an open transaction, the blocks are discarded when
+the outermost savepoint is released. The library cannot observe a later rollback
+by the owner.
+
 ## Row locks
 
 Use `Model.lock` or `relation.lock` inside a transaction to retain a row lock
